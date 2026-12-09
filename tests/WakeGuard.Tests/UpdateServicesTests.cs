@@ -112,6 +112,8 @@ public sealed class UpdateServicesTests : IDisposable
     {
         Assert.Equal("WakeGuard.win-x64.exe", UpdatePackage.TryGetAssetName("WakeGuard", Architecture.X64));
         Assert.Equal("WakeGuard.win-arm64.exe", UpdatePackage.TryGetAssetName("WakeGuard", Architecture.Arm64));
+        Assert.Equal("WakeGuard-Installer.win-x64.exe", UpdatePackage.TryGetAssetName("WakeGuard", isInstaller: true, Architecture.X64));
+        Assert.Equal("WakeGuard-Installer.win-arm64.exe", UpdatePackage.TryGetAssetName("WakeGuard", isInstaller: true, Architecture.Arm64));
 
         var sha = new string('b', 64);
         var valid = new ReleaseAsset(

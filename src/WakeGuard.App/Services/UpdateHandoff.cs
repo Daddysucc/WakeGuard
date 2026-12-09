@@ -16,6 +16,58 @@ internal static class UpdateHandoff
 
     internal static string GetBackupExecutablePath(string executableFilePath) => executableFilePath + ".old";
 
+    // Where the installer is downloaded to (and removed from, once the new version has started)
+    internal static string InstallerDirPath { get; } = Path.Combine(Path.GetTempPath(), "WakeGuard-Update");
+
+    // Installs without asking anything (only showing its progress), waits for this process to exit,
+    // and starts the new version afterwards (see Installer\Installer.iss)
+    internal static string GetInstallerArguments(int processId) =>
+        "/SILENT /SUPPRESSMSGBOXES /NORESTART /SP- /UPDATE=1 "
+        + $"/UPDATEPID={processId.ToString(CultureInfo.InvariantCulture)}";
+
+    /// <summary>
+    /// Starts the downloaded installer, which waits for this process to exit, installs the update
+    /// over the existing installation, and starts the new version. WakeGuard already runs elevated,
+    /// so no administrator prompt is shown. If the installer can't be started, this app carries on.
+    /// </summary>
+    public static void StartInstaller(
+        string installerPath,
+        int currentProcessId,
+        Action releaseInstance,
+        Func<bool> tryReacquireInstance)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(installerPath);
+        ArgumentNullException.ThrowIfNull(releaseInstance);
+        ArgumentNullException.ThrowIfNull(tryReacquireInstance);
+
+        if (!File.Exists(installerPath))
+        {
+            throw new FileNotFoundException("Downloaded installer was not found.", installerPath);
+        }
+
+        // The installer won't replace files while WakeGuard holds its single-instance mutex
+        releaseInstance();
+
+        try
+        {
+            using var installer = Process.Start(new ProcessStartInfo(installerPath, GetInstallerArguments(currentProcessId))
+            {
+                UseShellExecute = false,
+                WorkingDirectory = Path.GetDirectoryName(installerPath) ?? string.Empty
+            });
+
+            if (installer is null)
+            {
+                throw new InvalidOperationException("Update installer failed to launch.");
+            }
+        }
+        catch
+        {
+            tryReacquireInstance();
+            throw;
+        }
+    }
+
     internal static int? TryParsePreviousVersionProcessId(string[]? args)
     {
         if (args is null || args.Length == 0)
@@ -45,6 +97,18 @@ internal static class UpdateHandoff
 
         TryDelete(GetBackupExecutablePath(executableFilePath));
         TryDelete(GetNewExecutablePath(executableFilePath));
+
+        try
+        {
+            if (Directory.Exists(InstallerDirPath))
+            {
+                Directory.Delete(InstallerDirPath, recursive: true);
+            }
+        }
+        catch (Exception ex)
+        {
+            CrashLogger.LogException("UpdateHandoff.CleanUpInstaller", ex);
+        }
     }
 
     public static void ReplaceExecutable(

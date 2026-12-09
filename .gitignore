@@ -16,3 +16,4 @@ PROJECT_NOTES.md
 publish/
 dist/
 *.nupkg
+Installer/Source/

@@ -111,6 +111,31 @@ jobs:
           New-Item -ItemType Directory -Force -Path packages | Out-Null
           Move-Item "publish/${{ matrix.rid }}/WakeGuard.App.exe" "packages/WakeGuard.${{ matrix.rid }}.exe"
 
+      # Installs to Program Files with a Start Menu shortcut and an uninstaller (see Installer/Installer.iss)
+      - name: Build installer
+        shell: pwsh
+        env:
+          INSTALLER_APP_VERSION: ${{ needs.version.outputs.value }}
+          INSTALLER_APP_VERSION_NUMBER: ${{ needs.version.outputs.value }}
+        run: |
+          $env:INSTALLER_APP_ARCHITECTURE = '${{ matrix.rid }}'.Replace('win-', '')
+
+          choco install innosetup --no-progress -y
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          New-Item -ItemType Directory -Force -Path Installer/Source | Out-Null
+          Copy-Item "packages/WakeGuard.${{ matrix.rid }}.exe" Installer/Source/WakeGuard.exe
+
+          $compiler = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Inno Setup *\ISCC.exe", "$env:ProgramFiles\Inno Setup *\ISCC.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+          if (-not $compiler) { throw "Inno Setup compiler (ISCC.exe) not found" }
+
+          & $compiler.FullName Installer/Installer.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Move-Item Installer/bin/WakeGuard-Installer.exe "packages/WakeGuard-Installer.${{ matrix.rid }}.exe"
+
       - name: Upload package artifact
         uses: actions/upload-artifact@v4
         with:

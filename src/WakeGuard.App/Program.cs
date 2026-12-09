@@ -30,6 +30,13 @@ public static partial class Program
     public static string ExecutableFilePath { get; } =
         ResolveExecutableFilePath(ExecutableDirPath, "WakeGuard.App", Environment.ProcessPath, File.Exists);
 
+    /// <summary>
+    /// Copies installed by the installer have a <c>.installed</c> marker next to the executable and
+    /// update through the installer; portable copies replace their own executable in place.
+    /// </summary>
+    public static bool IsInstalled =>
+        File.Exists(Path.Combine(Path.GetDirectoryName(ExecutableFilePath) ?? ExecutableDirPath, ".installed"));
+
     internal static SingleInstanceGuard? Instance { get; private set; }
     private static Action? _onActivationRequested;
 

@@ -17,7 +17,14 @@ public static class UpdatePackage
             _ => null
         };
 
-    public static string? TryGetAssetName(string appName, Architecture architecture)
+    /// <summary>
+    /// Gets the release asset name, e.g. <c>WakeGuard.win-x64.exe</c> (portable) or
+    /// <c>WakeGuard-Installer.win-x64.exe</c> (installer), or <c>null</c> for unreleased architectures.
+    /// </summary>
+    public static string? TryGetAssetName(string appName, Architecture architecture) =>
+        TryGetAssetName(appName, isInstaller: false, architecture);
+
+    public static string? TryGetAssetName(string appName, bool isInstaller, Architecture architecture)
     {
         if (string.IsNullOrWhiteSpace(appName))
         {
@@ -25,7 +32,9 @@ public static class UpdatePackage
         }
 
         return TryGetRuntimeId(architecture) is { } rid
-            ? $"{appName}.{rid}.exe"
+            ? isInstaller
+                ? $"{appName}-Installer.{rid}.exe"
+                : $"{appName}.{rid}.exe"
             : null;
     }
 

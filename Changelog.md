@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.1
+
+- Added Windows Installer packages (`WakeGuard-Installer.win-x64.exe` and `WakeGuard-Installer.win-arm64.exe`) that install to `Program Files`, create a Start Menu shortcut and optional Desktop shortcut, register a Windows Installed Apps uninstaller, and clean up the Windows startup task on uninstall while keeping user history and settings intact.
+- Added automatic silent installer handoff when updating installed copies from inside WakeGuard, while portable copies continue replacing themselves in place.
+
 ## 1.0.0
 
 Initial public release of WakeGuard for Windows 11.

@@ -352,6 +352,11 @@ public sealed class StartupSmokeTests(AvaloniaHeadlessFixture fx) : IClassFixtur
         Assert.Null(UpdateHandoff.TryParsePreviousVersionProcessId(["--tray"]));
         Assert.Null(UpdateHandoff.TryParsePreviousVersionProcessId(["--previous-version", "notanumber"]));
 
+        var installerArgs = UpdateHandoff.GetInstallerArguments(4321);
+        Assert.Contains("/SILENT", installerArgs, StringComparison.Ordinal);
+        Assert.Contains("/UPDATE=1", installerArgs, StringComparison.Ordinal);
+        Assert.Contains("/UPDATEPID=4321", installerArgs, StringComparison.Ordinal);
+
         var tempDir = Path.Combine(Path.GetTempPath(), $"wakeguard-handoff-{Guid.NewGuid():N}");
         Directory.CreateDirectory(tempDir);
         try

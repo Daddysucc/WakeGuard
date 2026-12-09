@@ -296,9 +296,31 @@ public sealed partial class UpdateService : ObservableObject, IDisposable
             return;
         }
 
-        var assetName = UpdatePackage.TryGetAssetName(Program.AssetPrefix, RuntimeInformation.ProcessArchitecture);
-        var asset = assetName is not null ? UpdatePackage.TryFindAsset(release, assetName) : null;
-        if (asset is null || !UpdatePackage.CanDownload(asset))
+        var arch = RuntimeInformation.ProcessArchitecture;
+        var isInstalled = Program.IsInstalled;
+
+        // Installed copies update through the installer (so Windows' Installed Apps entry stays current);
+        // portable copies, or releases without an installer, replace the executable in place.
+        ReleaseAsset? asset = null;
+        var useInstaller = false;
+        if (isInstalled
+            && UpdatePackage.TryGetAssetName(Program.AssetPrefix, isInstaller: true, arch) is { } installerName
+            && UpdatePackage.TryFindAsset(release, installerName) is { } installerAsset
+            && UpdatePackage.CanDownload(installerAsset))
+        {
+            asset = installerAsset;
+            useInstaller = true;
+        }
+
+        var assetName = UpdatePackage.TryGetAssetName(Program.AssetPrefix, isInstaller: false, arch);
+        if (asset is null && assetName is not null
+            && UpdatePackage.TryFindAsset(release, assetName) is { } portableAsset
+            && UpdatePackage.CanDownload(portableAsset))
+        {
+            asset = portableAsset;
+        }
+
+        if (asset is null)
         {
             LastErrorMessage = $"Release v{release.Version.ToString(3)} has no verifiable '{assetName ?? "binary"}' asset.";
             InstallState = UpdateInstallState.Failed;
@@ -312,23 +334,36 @@ public sealed partial class UpdateService : ObservableObject, IDisposable
         try
         {
             var executablePath = Program.ExecutableFilePath;
-            var newExecutablePath = UpdateHandoff.GetNewExecutablePath(executablePath);
+            var downloadPath = useInstaller
+                ? Path.Combine(UpdateHandoff.InstallerDirPath, asset.Name)
+                : UpdateHandoff.GetNewExecutablePath(executablePath);
 
             using (var cts = new CancellationTokenSource(TimeSpan.FromMinutes(15)))
             {
                 var progress = new Progress<double>(p => _ = DispatchUiAsync(() => DownloadProgress = p));
-                await UpdatePackage.DownloadAsync(_httpClient, asset, newExecutablePath, progress, cts.Token)
+                await UpdatePackage.DownloadAsync(_httpClient, asset, downloadPath, progress, cts.Token)
                     .ConfigureAwait(false);
             }
 
             await DispatchUiAsync(() => InstallState = UpdateInstallState.Installing).ConfigureAwait(false);
 
-            UpdateHandoff.ReplaceExecutable(
-                executablePath,
-                newExecutablePath,
-                Environment.ProcessId,
-                Program.ReleaseInstance,
-                Program.TryReacquireInstance);
+            if (useInstaller)
+            {
+                UpdateHandoff.StartInstaller(
+                    downloadPath,
+                    Environment.ProcessId,
+                    Program.ReleaseInstance,
+                    Program.TryReacquireInstance);
+            }
+            else
+            {
+                UpdateHandoff.ReplaceExecutable(
+                    executablePath,
+                    downloadPath,
+                    Environment.ProcessId,
+                    Program.ReleaseInstance,
+                    Program.TryReacquireInstance);
+            }
 
             await DispatchUiAsync(_requestShutdown).ConfigureAwait(false);
         }

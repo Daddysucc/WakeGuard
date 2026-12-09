@@ -93,12 +93,14 @@ Full visibility into why your PC woke up, which device armed it, and what Window
 
 ## Download
 
-Get the latest Windows 11 single-file executable from the [Releases](https://github.com/Daddysucc/WakeGuard/releases/latest) page:
+Get the latest Windows 11 build from the [Releases](https://github.com/Daddysucc/WakeGuard/releases/latest) page:
 
-| Package | File | Notes |
+| Package | File (`x64`) | Notes |
 |---|---|---|
-| **Windows 11 (x64)** *(Recommended)* | `WakeGuard.win-x64.exe` | Self-contained single-file portable executable. Automatically checks for updates and replaces itself in place. |
-| **Windows 11 (ARM64)** | `WakeGuard.win-arm64.exe` | Self-contained single-file build for Snapdragon / ARM64 Windows 11 devices. |
+| **Installer** *(Recommended)* | `WakeGuard-Installer.win-x64.exe` | Installs to `Program Files` with a Start Menu shortcut, Windows uninstaller, and automatic silent in-app updates. |
+| **Portable** | `WakeGuard.win-x64.exe` | Self-contained single-file executable. No install required; updates itself in place. |
+
+Also built for `win-arm64` (`WakeGuard-Installer.win-arm64.exe` and `WakeGuard.win-arm64.exe`).
 
 > [!NOTE]
 > WakeGuard embeds an Administrator manifest (`requireAdministrator`) because reading/writing `powercfg` overrides, power schemes, device wake flags, NIC wake properties, and elevated startup tasks requires Administrator privileges.
@@ -119,7 +121,7 @@ dotnet test WakeGuard.sln -c Release --no-build
 To publish a standalone single-file executable:
 
 ```powershell
-dotnet publish src/WakeGuard.App/WakeGuard.App.csproj -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -p:Version=1.0.0 -o publish/win-x64
+dotnet publish src/WakeGuard.App/WakeGuard.App.csproj -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -p:Version=1.0.1 -o publish/win-x64
 ```
 
 Outputs a standalone `WakeGuard.App.exe` to `publish/win-x64/`.
