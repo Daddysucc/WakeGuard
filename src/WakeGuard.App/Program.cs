@@ -1,3 +1,6 @@
+using System.Diagnostics;
+using System.IO;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using Avalonia;
 using WakeGuard.App.Services;
@@ -8,7 +11,78 @@ public static partial class Program
 {
     private const string AppUserModelId = "WakeGuard.Desktop.App";
 
+    public static string DisplayName { get; } = "WakeGuard";
+    public static string AssetPrefix { get; } = "WakeGuard";
+
+    public static Version Version { get; } = NormalizeVersion(Assembly.GetExecutingAssembly().GetName().Version);
+    public static string VersionString { get; } = Version.ToString(3);
+    public static bool IsDevelopmentBuild { get; } = Version.Major is <= 0 or >= 999;
+
+    public static string ProjectUrl { get; } = "https://github.com/Daddysucc/WakeGuard";
+    public static string ProjectReleasesUrl { get; } = $"{ProjectUrl}/releases";
+    public static string LatestReleaseApiUrl { get; } = "https://api.github.com/repos/Daddysucc/WakeGuard/releases/latest";
+
+    public static string GetChangelogUrl(Version version) =>
+        $"https://raw.githubusercontent.com/Daddysucc/WakeGuard/v{version.ToString(3)}/Changelog.md";
+
+    public static string ExecutableDirPath { get; } = AppContext.BaseDirectory;
+
+    public static string ExecutableFilePath { get; } =
+        ResolveExecutableFilePath(ExecutableDirPath, "WakeGuard.App", Environment.ProcessPath, File.Exists);
+
     internal static SingleInstanceGuard? Instance { get; private set; }
+    private static Action? _onActivationRequested;
+
+    internal static string ResolveExecutableFilePath(
+        string baseDirPath,
+        string appName,
+        string? processPath,
+        Func<string, bool> fileExists)
+    {
+        if (!string.IsNullOrWhiteSpace(processPath)
+            && !string.Equals(Path.GetFileNameWithoutExtension(processPath), "dotnet", StringComparison.OrdinalIgnoreCase)
+            && fileExists(processPath))
+        {
+            return processPath;
+        }
+
+        return Path.Combine(baseDirPath, appName + ".exe");
+    }
+
+    internal static void ListenForActivation(Action onActivationRequested)
+    {
+        _onActivationRequested = onActivationRequested;
+        Instance?.StartListening(onActivationRequested);
+    }
+
+    internal static void ReleaseInstance()
+    {
+        Instance?.Dispose();
+        Instance = null;
+    }
+
+    internal static bool TryReacquireInstance()
+    {
+        if (Instance is not null)
+        {
+            return true;
+        }
+
+        var guard = SingleInstanceGuard.Acquire();
+        if (!guard.IsPrimaryInstance)
+        {
+            guard.Dispose();
+            return false;
+        }
+
+        Instance = guard;
+        if (_onActivationRequested is not null)
+        {
+            Instance.StartListening(_onActivationRequested);
+        }
+
+        return true;
+    }
 
     public static AppBuilder BuildAvaloniaApp() =>
         AppBuilder
@@ -30,6 +104,11 @@ public static partial class Program
         CrashLogger.RegisterGlobalHandlers();
         TrySetAppUserModelId();
 
+        if (UpdateHandoff.TryParsePreviousVersionProcessId(args) is { } previousPid)
+        {
+            WaitForPreviousVersionToExit(previousPid);
+        }
+
         Instance = SingleInstanceGuard.Acquire();
         if (!Instance.IsPrimaryInstance)
         {
@@ -41,6 +120,7 @@ public static partial class Program
 
         try
         {
+            UpdateHandoff.CleanUp(ExecutableFilePath);
             return BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
         }
         catch (Exception ex)
@@ -50,8 +130,34 @@ public static partial class Program
         }
         finally
         {
-            Instance?.Dispose();
-            Instance = null;
+            ReleaseInstance();
+        }
+    }
+
+    private static Version NormalizeVersion(Version? version)
+    {
+        if (version is null)
+        {
+            return new Version(1, 0, 0);
+        }
+
+        return new Version(version.Major, Math.Max(version.Minor, 0), Math.Max(version.Build, 0));
+    }
+
+    private static void WaitForPreviousVersionToExit(int processId)
+    {
+        try
+        {
+            using var previous = Process.GetProcessById(processId);
+            using var current = Process.GetCurrentProcess();
+            if (string.Equals(previous.ProcessName, current.ProcessName, StringComparison.OrdinalIgnoreCase))
+            {
+                previous.WaitForExit(TimeSpan.FromSeconds(30));
+            }
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+        {
+            // Previous process already exited
         }
     }
 

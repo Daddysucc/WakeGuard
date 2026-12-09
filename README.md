@@ -1,78 +1,147 @@
-# WakeGuard
+<p align="center">
+    <img src="favicon.png" alt="WakeGuard Icon" width="128" />
+</p>
 
-**WakeGuard** is a Windows 11 desktop utility (`.NET 10` / **Avalonia UI**) for monitoring Windows power requests ("wakelocks"), catching display-off and idle-sleep failures past your active power plan timeout, persistently managing `powercfg /requestsoverride` entries without duplicates, inspecting daily sleep/wake timelines, and managing sleep-related power plan and hardware settings safely.
+<h1 align="center">WakeGuard</h1>
+
+<p align="center">
+    Intelligent sleep automation, persistent power-request overrides, hardware wake auditing, and Wake-on-LAN protection for Windows 11.
+</p>
+
+<p align="center">
+    <a href="https://github.com/Daddysucc/WakeGuard/releases/latest"><img src="https://img.shields.io/github/v/release/Daddysucc/WakeGuard?style=flat-square&color=6C8CD5&label=Release" alt="Latest Release" /></a>
+    <img src="https://img.shields.io/badge/Windows-11-0078D6?style=flat-square" alt="Windows 11" />
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-4CAF50?style=flat-square" alt="MIT License" /></a>
+    <img src="https://img.shields.io/badge/Telemetry-None-2B3037?style=flat-square" alt="No Telemetry" />
+</p>
+
+<p align="center">
+    <a href="#download">Download</a> ·
+    <a href="#live-monitoring-and-persistent-overrides">Monitoring</a> ·
+    <a href="#heuristic-auto-sleep">Heuristic Auto-Sleep</a> ·
+    <a href="#keep-awake-and-auto-sleep-guard">Keep Awake &amp; Guard</a> ·
+    <a href="#timeline-power-settings-and-wol-lock">Timeline &amp; Hardware</a> ·
+    <a href="#how-it-compares">Comparison</a> ·
+    <a href="#privacy">Privacy</a>
+</p>
+
+<p align="center">
+    <em>Built in the same <a href="https://github.com/Daddysucc/Afterglow">Afterglow</a> design language with Windows 11 Mica chrome, ultra-low tray idle overhead, reversible OS changes, and SHA-256-verified in-app updates.</em>
+</p>
 
 ---
 
-## Requirements & Running as Administrator
+## Live Monitoring and Persistent Overrides
 
-- **OS:** Windows 11 (x64) with `.NET 10` SDK / Desktop Runtime (`net10.0-windows`).
-- **Administrator Privileges (`requireAdministrator`):** Modifying power request overrides (`powercfg /requestsoverride`), power schemes (`powercfg /setacvalueindex`), device wake permissions (`powercfg /devicedisablewake`), network adapter wake settings (`Set-NetAdapterAdvancedProperty`), and Task Scheduler registration all require an elevated Administrator token. `WakeGuard.App` embeds `app.manifest` requesting `requireAdministrator`.
+Windows hides why your PC refuses to turn off its screen or go to sleep behind ephemeral `powercfg /requests` output—and driver audio holds never tell you which app actually owns the sound stream. WakeGuard tracks everything live and keeps history clean.
+
+- **Four-state tray indicator:** See at a glance whether the PC **Can sleep** (green), holds only **Ignored** requests covered by overrides (amber), is actively **Blocked** past timeout (red), or is **Paused** (gray).
+- **Offenders-only history:** Normal transient holds appear live on the Dashboard without cluttering persistent history. Callers are archived only when overridden or when blocking past `timeout + grace buffer` (`60 s` default).
+- **Duplicate-free `powercfg /requestsoverride`:** Add or toggle `DISPLAY`, `SYSTEM`, `AWAYMODE`, and `EXECUTION` overrides with exact Windows verification and a single persistent record per caller.
+- **On-demand audio attribution & action toasts:** Whenever a `[DRIVER]` audio stream holds the PC awake, WakeGuard resolves active WASAPI render sessions and pops non-activating alerts with one-click **Block**, **Ignore Once**, or **Allow**.
 
 ---
 
-## Building & Publishing a Release Build
+## Heuristic Auto-Sleep
 
-Build and run all unit tests (zero live OS mutations occur during build or test):
+Adaptive sleep autopilot that learns what *idle* and *real work* actually look like on your machine—so background telemetry doesn't keep your PC awake all night, and long exports, calls, or games never get interrupted.
+
+- **Dynamic quiet baselines & noise pruning:** Tracks rolling quiet baselines and active-work peaks across CPU, GPU, Disk I/O, and Network alongside your learned 24-hour active routine. Consistently chatty idle signals are automatically down-weighted or pruned with shadow recovery if real work resumes.
+- **Afterglow-parity game detection:** Recognizes fullscreen and windowed games via Windows Game Bar and Steam, Epic, EA, Ubisoft, GOG, Riot, and Xbox libraries plus launcher process ancestry. Uses read-only kernel/Win32 queries (safe with anti-cheat), per-monitor occlusion checks, Alt-Tab grace, and an optional unattended game menu fallback.
+- **Media, call & remote protection:** Respects audible audio playback, active camera/microphone sessions, video decode, and native Windows Remote Desktop (RDP) sessions.
+- **Reversible stuck-hold & ghost-wake mitigations:** Detects stuck keep-awakes and repeat ghost-wakers, applies strictly finite-TTL temporary mitigations with automatic Re-Observation Probes (**Undo**, **Probe Now**, **Always Allow**), and shows a cancelable pre-sleep countdown before sleeping.
+
+---
+
+## Keep Awake and Auto-Sleep Guard
+
+Mutually exclusive manual modes let you override sleep policy intentionally with zero mode conflicts.
+
+- **Keep Awake:** Holds the system awake via `SetThreadExecutionState` (with optional display keep-awake and interactive shutdown/sign-out pause via `ShutdownBlockReasonCreate`), paired with `ANY` or `ALL` auto-release rules for timers, CPU load, network traffic, process exit, and battery level—plus Quick Power Actions (`Sleep`, `Hibernate`, `Lock`, `Turn Off Displays`, `Restart`, `Shut Down`).
+- **Auto-Sleep Guard:** Enforces custom Keyboard/Mouse/XInput idle timers (hardened against cursor jitter) protected by WASAPI audio detection, fullscreen & layered game detection, RDP sessions, external power request checks, and optional temporary power plan switching.
+
+---
+
+## Timeline, Power Settings and WoL Lock
+
+Full visibility into why your PC woke up, which device armed it, and what Windows changed behind your back.
+
+- **24-hour cycle chart & Sleep Timeline:** Scrub daily Sleep, Quiet, Active, and Blocked states directly on the Dashboard or drill into Windows Event Log entries (`Kernel-Power`, `Power-Troubleshooter`, `User32`, plan changes, and violation spans) with CSV export.
+- **Power plans & wake-armed hardware:** Inspect and adjust Display, Sleep, Away Mode, and Wake Timers across AC/DC plans, toggle wake permissions on hardware devices, and adjust NIC wake properties (`*WakeOnPattern`, `Wake on Magic Packet`, etc.).
+- **Ethernet Wake-on-LAN hard lock (`WolLockGuard`):** Hard-locks `*WakeOnMagicPacket` on wired Ethernet adapters and `S5WakeOnLan` across all adapters so automated actions and `Revert All` can never break remote wake—plus read-only Fast Startup & Hibernate health diagnostics.
+- **Command previews, Change Log & `seed.json`:** Every OS write previews exact commands before execution, verifies state on read-back, logs to an append-only audit trail, supports reverse-order **Revert All Managed Changes**, and reconciles portable `seed.json` profiles cleanly on first run.
+
+---
+
+## Tray and Interface
+
+- **Native Windows 11 appearance:** Matches Afterglow's dark and light design system on a Windows 11 Mica backdrop (`System`, `Light`, or `Dark` mode).
+- **Minimal idle footprint:** Built on Avalonia UI with `Win32CompositionMode.RedirectionSurface` and software rendering, suspended UI timers while hidden in the tray, and on-demand hardware queries.
+- **Start with Windows (`--tray`) & single-instance:** Registers an elevated Task Scheduler logon task starting silently in the tray; launching again activates the running window cleanly.
+- **Automatic in-app updates:** Checks GitHub Releases on your chosen schedule (`Daily`, `Weekly`, `Every two weeks`, or manual only), shows release notes, verifies SHA-256 checksums, swaps the executable in place, and restarts seamlessly.
+
+---
+
+## How It Compares
+
+| | Windows Power Options | PowerToys Awake | `powercfg` CLI | WakeGuard |
+|---|---|---|---|---|
+| **Blockers & overrides** | Hidden | — | Manual commands, ephemeral `/requests` view | Live dashboard, offenders-only SQLite history, WASAPI audio attribution & persistent overrides |
+| **Keep Awake rules** | — | Manual timer or indefinite hold | — | Session holds + Timer, CPU, Network, Process & Battery `ANY` / `ALL` auto-release rules |
+| **Adaptive auto-sleep** | Fixed idle timer only | — | Fixed timeouts only | Self-learning baselines, noise pruning, 24h routine, game/RDP/call holds & ghost-wake probing |
+| **Sleep/wake diagnostics** | Event Viewer (raw XML) | — | Separate `/lastwake`, `/sleepstudy` dumps | Unified 24-hour chart & filterable Event Log Timeline with CSV export |
+| **Hardware & WoL safety** | Buried Device Manager tabs | — | Raw `/devicedisablewake` flags | Safe NIC/device tables, **Ethernet WoL Hard Lock**, command previews & reverse-order **Revert All** |
+| **UI & updates** | Classic Control Panel / Settings | Fluent mini utility | Console only | Open source (MIT); Windows 11 Mica UI, low idle footprint & SHA-256-verified auto-updates |
+
+---
+
+## Download
+
+Get the latest Windows 11 single-file executable from the [Releases](https://github.com/Daddysucc/WakeGuard/releases/latest) page:
+
+| Package | File | Notes |
+|---|---|---|
+| **Windows 11 (x64)** *(Recommended)* | `WakeGuard.win-x64.exe` | Self-contained single-file portable executable. Automatically checks for updates and replaces itself in place. |
+| **Windows 11 (ARM64)** | `WakeGuard.win-arm64.exe` | Self-contained single-file build for Snapdragon / ARM64 Windows 11 devices. |
+
+> [!NOTE]
+> WakeGuard embeds an Administrator manifest (`requireAdministrator`) because reading/writing `powercfg` overrides, power schemes, device wake flags, NIC wake properties, and elevated startup tasks requires Administrator privileges.
+>
+> Releases are currently unsigned, so Windows SmartScreen may prompt on first launch: click **More info** → **Run anyway**.
+
+---
+
+## Building from Source
+
+Requires the [.NET 10 SDK](https://dotnet.microsoft.com/download) on Windows 11:
 
 ```powershell
-dotnet build WakeGuard.sln
-dotnet test WakeGuard.sln
+dotnet build WakeGuard.sln -c Release
+dotnet test WakeGuard.sln -c Release --no-build
 ```
 
-Publish a Release build before wiring up **Start with Windows** so Task Scheduler does not point at a temporary `bin\Debug` folder:
+To publish a standalone single-file executable:
 
 ```powershell
-dotnet publish src\WakeGuard.App\WakeGuard.App.csproj -c Release -r win-x64 --self-contained false -o C:\Program Files\WakeGuard
+dotnet publish src/WakeGuard.App/WakeGuard.App.csproj -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -p:Version=1.0.0 -o publish/win-x64
 ```
 
-> **Important:** WakeGuard displays the exact target executable path inside the Onboarding wizard and **Settings & Change Log** before registering a scheduled task, and warns you whenever it detects a `bin\Debug` path.
+Outputs a standalone `WakeGuard.App.exe` to `publish/win-x64/`.
 
 ---
 
-## Lightweight Avalonia UI, Theme & System Tray Behavior
+## Privacy
 
-- **Minimal CPU/RAM Footprint:** `WakeGuard.App` uses Avalonia UI with `Win32CompositionMode.RedirectionSurface` and `Win32RenderingMode.Software`, `ShutdownMode.OnExplicitShutdown`, UI-timer suspension while minimized or hidden to tray, and on-demand-only query tabs so background idle overhead remains near zero.
-- **Afterglow Visual Theme & Mica Backdrop:** Supports **System**, **Light**, and **Dark** theme variants (persisted in SQLite and switchable under **Settings & Change Log**) paired with Windows 11 Mica backdrop and `OffScreenMargin` maximized window padding.
-- **Start with Windows (`--tray`):** Enabling **Start with Windows** registers a Task Scheduler logon task named **`WakeGuard`** configured with highest privileges, unlimited execution time (`PT0S`), and `--tray` (starts hidden in the native system tray). Launching `WakeGuard.App.exe` again signals the running instance via a single-instance named pipe to restore and activate.
-- **Close to Tray:** When **Minimize to system tray** is enabled (default `ON`), closing (`X`) or minimizing hides the window to the tray icon so monitoring and sleep automation keep running. Use Tray → **Exit** for clean shutdown and execution-state release.
+WakeGuard collects no personal data, has no analytics, and runs with zero telemetry. Settings, blocker history, learned heuristic baselines, and the audit Change Log stay locally on your machine in `%ProgramData%\WakeGuard\wakeguard.db`.
 
----
+Network requests are made **only** for optional GitHub update checks and downloads (weekly by default; set to **Never** under **Settings → Updates** to run 100% offline):
 
-## Monitoring Model, Sleep Modes & Safety
-
-- **Tray Icon Color States:**
-  - **Green (`Can sleep`):** No active power requests are blocking display turn-off or idle sleep.
-  - **Amber (`Ignored: N request(s)`):** Active power requests exist, but all are matched by Windows `powercfg /requestsoverride` entries.
-  - **Red (`Blocked by ...`):** One or more unignored requests are keeping the display or system awake.
-  - **Gray (`Paused`):** Monitoring is temporarily paused from the tray menu.
-- **Offenders-Only History (`%ProgramData%\WakeGuard\wakeguard.db`):** Normal transient activity is shown live on the Dashboard without cluttering persistent history. Callers are saved to `request_entities` only when already overridden or remaining blocking past `timeout + grace_buffer` (`60 s` default).
-- **Dashboard 24-Hour Cycle Overview:** Visualizes sleeping, quiet/display-off, active, and blocked intervals alongside transition guides and any detected post-wake spurious-wake markers (`SleepCycleChart`, clickable to jump to the full **Timeline**).
-- **Sleep Control Modes (Mutually Exclusive, Manual Override Precedence):**
-  - **Monitor Only:** Passive `powercfg` tracking and audit logging without active holds or forced sleep.
-  - **Heuristic Auto-Sleep (Adaptive):** Learns rolling quiet baselines and active-work highs across CPU, GPU, Disk I/O, and Network (plus an adaptive 24-hour routine), dynamically down-weights/prunes noisy idle signals with shadow recovery, protects active media, webcam/microphone calls, video decode, native Windows RDP sessions, and games (via Game Bar + Steam/Epic/GOG/EA/Ubisoft/Riot/Xbox libraries and launcher process trees with window-occlusion checks, anti-cheat-safe kernel path lookup, Alt-Tab grace, and an **Unattended Game Menu Fallback**), catches stuck keep-awakes and repeat ghost-wakers using strictly reversible finite-TTL mitigations with automatic Re-Observation Probes (`Undo`, `Probe Now`, `Always Allow`), and shows a cancelable pre-sleep countdown once quiet.
-  - **Keep Awake:** Temporary `SetThreadExecutionState` session holds (plus optional `ShutdownBlockReasonCreate` pause on interactive shutdown/sign-out) with Timer, CPU, Network, Process exit, and Battery auto-release rules (`ANY` or `ALL`), startup/wake options, and Quick Power Actions.
-  - **Auto-Sleep Guard:** Custom Keyboard/Mouse/XInput idle timers (with `GetLastInputInfo`-primary + edge-triggered physical-key input hardening and jitter filtering) protected by WASAPI audio detection, fullscreen detection, layered game detection, native Windows RDP session protection, external power requests, and optional power plan switching.
-- **On-Demand WASAPI Audio Attribution & In-App Toasts:** When `powercfg /requests` reports an active audio `[DRIVER]` request, WakeGuard resolves active WASAPI render sessions on demand. Elevated-safe bottom-right toast popups (`ShowActivated="False"`) provide one-click **Block**, **Ignore Once**, and **Allow** actions.
+- **GitHub API** (`api.github.com`): checks the latest stable release version and SHA-256 asset digests (`https://api.github.com/repos/Daddysucc/WakeGuard/releases/latest`).
+- **GitHub Raw Content** (`raw.githubusercontent.com`): fetches `Changelog.md` for the available version to display What's New release notes.
+- **GitHub Releases** (`github.com`): downloads the verified executable binary only when you explicitly click **Update & Restart**.
 
 ---
 
-## Portable First-Run Seed Profiles (`seed.json`)
+## License
 
-`WakeGuard` ships generic and machine-agnostic:
-
-1. On first run (when `setup_completed` is not yet stored in SQLite), the **Onboarding & Discovery** wizard checks for an optional external seed file in order:
-   1. `%ProgramData%\WakeGuard\seed.json`
-   2. `seed.json` next to `WakeGuard.App.exe`
-   3. Any `.json` file selected manually via **Load seed.json...**
-2. When loaded, WakeGuard reconciles every override, managed power setting, and reference note against live Windows state (`Found`, `Missing`, `Drifted`) before importing—without auto-mutating `Missing` or `Drifted` items until you click **Re-apply**.
-3. If no `seed.json` is present, WakeGuard scans existing `powercfg /requestsoverride` entries so you can choose which overrides to adopt as **Managed**.
-4. See [seed.example.json](seed.example.json) for the schema (`seed.json` is gitignored).
-
----
-
-## Ethernet Wake-on-LAN Hard Lock & Safety
-
-- **Generic Ethernet WoL Protection (`WolLockGuard`):** Hard-locks `*WakeOnMagicPacket` on wired Ethernet adapters and `S5WakeOnLan` on any adapter across both Core services and the UI (`LOCKED`), while keeping `*WakeOnPattern` configurable.
-- **Fast Startup & Hibernate Health Check (Read-Only):** Inspects `HiberbootEnabled` and `HibernateEnabled` on **Power Settings** and warns if either may block Wake-on-LAN from shutdown (`S5`).
-- **Command Previews & Reversibility:** Every Windows mutation previews exact commands before execution, performs read-back verification, logs to the append-only `change_log` table, and supports **Revert All Managed Changes** in strict reverse chronological order.
+MIT License — see [LICENSE](LICENSE).

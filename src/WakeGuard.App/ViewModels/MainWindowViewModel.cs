@@ -1,4 +1,4 @@
-using System.Reflection;
+using System.ComponentModel;
 using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
@@ -28,6 +28,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     private readonly MonitoringService _monitoring;
     private readonly WakeGuardStore _store;
     private readonly SleepControlService _sleepControl;
+    private readonly UpdateService? _updateService;
     private readonly UiRuntimePolicy _uiPolicy = new();
 
     public MainWindowViewModel(
@@ -41,7 +42,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         TimelineViewModel timeline,
         PowerSettingsViewModel powerSettings,
         SettingsViewModel settingsLog,
-        SleepControlService sleepControl)
+        SleepControlService sleepControl,
+        UpdateService? updateService = null)
     {
         _monitoring = monitoring;
         _store = store;
@@ -54,10 +56,10 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         PowerSettings = powerSettings;
         SettingsLog = settingsLog;
         _sleepControl = sleepControl;
+        _updateService = updateService;
 
         _isSidebarCollapsed = string.Equals(_store.GetAppSetting(SidebarCollapsedKey), "true", StringComparison.OrdinalIgnoreCase);
-        var ver = Assembly.GetExecutingAssembly().GetName().Version;
-        AppVersionText = ver is not null ? $"v{ver.Major}.{ver.Minor}.{ver.Build}" : "v1.0.0";
+        AppVersionText = $"v{Program.VersionString}";
 
         if (_sleepControl.LatestState is { } initialSleep)
         {
@@ -66,6 +68,10 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
 
         _monitoring.SnapshotUpdated += OnSnapshotUpdated;
         _sleepControl.StateChanged += OnSleepControlStateChanged;
+        if (_updateService is not null)
+        {
+            _updateService.PropertyChanged += OnUpdateServicePropertyChanged;
+        }
     }
 
     public string AppVersionText { get; }
@@ -88,8 +94,67 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     [ObservableProperty] private string _headerModeText = "Monitor Only";
     [ObservableProperty] private SleepControlMode _currentSleepMode = SleepControlMode.MonitorOnly;
     [ObservableProperty] private bool _isSidebarCollapsed;
+    [ObservableProperty] private bool _isUpdateBannerDismissed;
 
     public bool HasFeedback => !string.IsNullOrWhiteSpace(FeedbackMessage);
+
+    public bool IsUpdateAvailable =>
+        _updateService?.Status == UpdateCheckStatus.UpdateAvailable
+        && _updateService.AvailableVersion is not null;
+
+    public bool IsUpdateBannerVisible => IsUpdateAvailable && !IsUpdateBannerDismissed;
+
+    public bool IsUpdateBusy =>
+        _updateService?.InstallState is UpdateInstallState.Downloading or UpdateInstallState.Installing;
+
+    public string UpdateSidebarPillText =>
+        _updateService?.InstallState switch
+        {
+            UpdateInstallState.Downloading => $"Updating {(int)Math.Clamp(_updateService.DownloadProgress * 100, 0, 100)}%",
+            UpdateInstallState.Installing => "Installing...",
+            _ => _updateService?.AvailableVersion is { } ver ? $"Update v{ver.ToString(3)}" : "Update"
+        };
+
+    public string UpdateBannerText
+    {
+        get
+        {
+            if (_updateService?.AvailableVersion is not { } ver)
+            {
+                return string.Empty;
+            }
+
+            return _updateService.InstallState switch
+            {
+                UpdateInstallState.Downloading =>
+                    $"Downloading WakeGuard v{ver.ToString(3)} ({Math.Clamp(_updateService.DownloadProgress * 100, 0, 100):0}%)...",
+                UpdateInstallState.Installing =>
+                    $"Installing WakeGuard v{ver.ToString(3)} and restarting...",
+                UpdateInstallState.Failed =>
+                    $"Automatic update to v{ver.ToString(3)} failed. Click Open Releases to download manually.",
+                _ => $"WakeGuard v{ver.ToString(3)} is available."
+            };
+        }
+    }
+
+    public string UpdateButtonText =>
+        _updateService?.InstallState switch
+        {
+            UpdateInstallState.Downloading => $"{Math.Clamp(_updateService.DownloadProgress * 100, 0, 100):0}%",
+            UpdateInstallState.Installing => "Installing...",
+            UpdateInstallState.Failed => "Open Releases",
+            _ => "Update & Restart"
+        };
+
+    public string UpdateToolTipText =>
+        _updateService?.AvailableVersion is { } ver
+            ? _updateService.InstallState == UpdateInstallState.Failed
+                ? $"Open GitHub Releases to download WakeGuard v{ver.ToString(3)}."
+                : $"WakeGuard v{ver.ToString(3)} is ready. Click to view release notes or install."
+            : "Check for WakeGuard updates in Settings.";
+
+    partial void OnIsUpdateBannerDismissedChanged(bool value) =>
+        OnPropertyChanged(nameof(IsUpdateBannerVisible));
 
     public string SidebarToggleTooltip => IsSidebarCollapsed
         ? "Expand navigation sidebar"
@@ -245,6 +310,42 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     }
 
     [RelayCommand]
+    private void OpenUpdateSettings()
+    {
+        SettingsLog.IsSettingsSelected = true;
+        SelectedTab = AppTab.SettingsLog;
+    }
+
+    [RelayCommand]
+    private void DismissUpdateBanner() => IsUpdateBannerDismissed = true;
+
+    private bool CanInstallUpdate() => IsUpdateAvailable && !IsUpdateBusy;
+
+    [RelayCommand(CanExecute = nameof(CanInstallUpdate))]
+    private async Task InstallUpdateAsync()
+    {
+        if (_updateService is null) return;
+        await _updateService.UpdateAsync();
+    }
+
+    private void OnUpdateServicePropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName == nameof(UpdateService.AvailableVersion))
+        {
+            IsUpdateBannerDismissed = false;
+        }
+
+        OnPropertyChanged(nameof(IsUpdateAvailable));
+        OnPropertyChanged(nameof(IsUpdateBannerVisible));
+        OnPropertyChanged(nameof(IsUpdateBusy));
+        OnPropertyChanged(nameof(UpdateSidebarPillText));
+        OnPropertyChanged(nameof(UpdateBannerText));
+        OnPropertyChanged(nameof(UpdateButtonText));
+        OnPropertyChanged(nameof(UpdateToolTipText));
+        InstallUpdateCommand.NotifyCanExecuteChanged();
+    }
+
+    [RelayCommand]
     private async Task RefreshNowAsync()
     {
         await _monitoring.TriggerRefreshAsync(forceOverrideRefresh: true);
@@ -306,7 +407,12 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     {
         _monitoring.SnapshotUpdated -= OnSnapshotUpdated;
         _sleepControl.StateChanged -= OnSleepControlStateChanged;
+        if (_updateService is not null)
+        {
+            _updateService.PropertyChanged -= OnUpdateServicePropertyChanged;
+        }
         Dashboard.Dispose();
         Timeline.Dispose();
+        SettingsLog.Dispose();
     }
 }

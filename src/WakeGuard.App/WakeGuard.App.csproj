@@ -3,12 +3,22 @@
     <OutputType>WinExe</OutputType>
     <AssemblyName>WakeGuard.App</AssemblyName>
     <RootNamespace>WakeGuard.App</RootNamespace>
+    <Product>WakeGuard</Product>
+    <AssemblyTitle>WakeGuard</AssemblyTitle>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Assets\WakeGuard.ico</ApplicationIcon>
     <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
     <BuiltInComInteropSupport>true</BuiltInComInteropSupport>
+    <CopyOutputSymbolsToPublishDirectory>false</CopyOutputSymbolsToPublishDirectory>
+    <IncludeNativeLibrariesForSelfExtract Condition="'$(PublishSingleFile)' == 'true'">true</IncludeNativeLibrariesForSelfExtract>
   </PropertyGroup>
+
+  <Target Name="ExcludeNativeSymbolsFromPublish" AfterTargets="ComputeResolvedFilesToPublishList">
+    <ItemGroup>
+      <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)" Condition="'%(Extension)' == '.pdb'" />
+    </ItemGroup>
+  </Target>
 
   <ItemGroup>
     <AvaloniaResource Include="Assets\WakeGuard.ico" />
@@ -23,5 +33,9 @@
 
   <ItemGroup>
     <ProjectReference Include="..\WakeGuard.Core\WakeGuard.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="WakeGuard.App.Tests" />
   </ItemGroup>
 </Project>

@@ -329,6 +329,55 @@ public sealed class StartupSmokeTests(AvaloniaHeadlessFixture fx) : IClassFixtur
         Assert.Equal("Warm 45%", warmingPartial.ShortStatusText);
     }
 
+    [Fact]
+    public void Program_ResolveExecutableFilePath_PrefersDirectExeOverDotnetHost()
+    {
+        const string baseDir = @"C:\Apps\WakeGuard\";
+        const string portableExe = @"C:\Downloads\WakeGuard.win-x64.exe";
+        const string dotnetHost = @"C:\Program Files\dotnet\dotnet.exe";
+
+        Assert.Equal(
+            portableExe,
+            Program.ResolveExecutableFilePath(baseDir, "WakeGuard.App", portableExe, p => p == portableExe));
+
+        Assert.Equal(
+            @"C:\Apps\WakeGuard\WakeGuard.App.exe",
+            Program.ResolveExecutableFilePath(baseDir, "WakeGuard.App", dotnetHost, _ => true));
+    }
+
+    [Fact]
+    public void UpdateHandoff_ParsesPreviousPidAndCleansUpLeftoverFiles()
+    {
+        Assert.Equal(4321, UpdateHandoff.TryParsePreviousVersionProcessId(["--tray", "--previous-version", "4321"]));
+        Assert.Null(UpdateHandoff.TryParsePreviousVersionProcessId(["--tray"]));
+        Assert.Null(UpdateHandoff.TryParsePreviousVersionProcessId(["--previous-version", "notanumber"]));
+
+        var tempDir = Path.Combine(Path.GetTempPath(), $"wakeguard-handoff-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var exePath = Path.Combine(tempDir, "WakeGuard.App.exe");
+            var oldPath = UpdateHandoff.GetBackupExecutablePath(exePath);
+            var newPath = UpdateHandoff.GetNewExecutablePath(exePath);
+            File.WriteAllText(exePath, "current");
+            File.WriteAllText(oldPath, "old");
+            File.WriteAllText(newPath, "new");
+
+            UpdateHandoff.CleanUp(exePath);
+
+            Assert.True(File.Exists(exePath));
+            Assert.False(File.Exists(oldPath));
+            Assert.False(File.Exists(newPath));
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
     private static void CollectKeys(IResourceDictionary dict, HashSet<object> keys)
     {
         foreach (var key in dict.Keys)

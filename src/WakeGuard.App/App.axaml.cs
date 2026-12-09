@@ -24,6 +24,7 @@ public partial class App : Application
     private TrayIconService? _trayIcon;
     private MonitoringService? _monitoring;
     private SleepControlService? _sleepControl;
+    private UpdateService? _updateService;
     private MainWindowViewModel? _mainViewModel;
     private MainWindow? _mainWindow;
     private OverrideManagementService? _overrideService;
@@ -79,6 +80,7 @@ public partial class App : Application
 
             _overrideService = new OverrideManagementService(store, runner, overridesParser, normalizer);
             _dialogService = new DialogService(store);
+            _updateService = new UpdateService(store, ExitApplication);
 
             _powerListener = new PowerBroadcastListener();
             _powerListener.SessionEnding += (_, _) => Dispatcher.UIThread.Post(ExitApplication);
@@ -247,7 +249,8 @@ public partial class App : Application
                     _ = powerSettingsVm.RefreshAsync();
                 },
                 ApplyThemePreference,
-                (msg, err) => vmRef?.ShowFeedback(msg, err));
+                (msg, err) => vmRef?.ShowFeedback(msg, err),
+                _updateService);
             settingsVmRef = settingsVm;
 
             var keepAwakeVm = new KeepAwakeViewModel(_sleepControl, _dialogService, (msg, err) => vmRef?.ShowFeedback(msg, err));
@@ -265,7 +268,8 @@ public partial class App : Application
                 timelineVm,
                 powerSettingsVm,
                 settingsVm,
-                _sleepControl);
+                _sleepControl,
+                _updateService);
             vmRef = _mainViewModel;
 
             _mainWindow = new MainWindow(_mainViewModel, store, _dialogService);
@@ -325,7 +329,7 @@ public partial class App : Application
                 Dispatcher.UIThread.Post(() => _trayIcon?.UpdateStatus(snap.StatusColor, snap.StatusLine, snap.IsPaused));
             _monitoring.ToastAlertRequested += (_, alert) => ShowOffenderToast(alert, store);
 
-            Program.Instance?.StartListening(() => Dispatcher.UIThread.Post(() => _mainWindow?.RestoreAndActivate()));
+            Program.ListenForActivation(() => Dispatcher.UIThread.Post(() => _mainWindow?.RestoreAndActivate()));
 
             var args = desktop.Args ?? [];
             var startInTray = args.Any(a => string.Equals(a, "--tray", StringComparison.OrdinalIgnoreCase));
@@ -348,6 +352,7 @@ public partial class App : Application
             }
 
             _monitoring.Start();
+            _updateService.Start();
         }
         catch (Exception ex)
         {
@@ -536,11 +541,12 @@ public partial class App : Application
         if (_disposed) return;
         _disposed = true;
 
+        _updateService?.Dispose();
         _sleepControl?.Dispose();
         _monitoring?.Dispose();
         _trayIcon?.Dispose();
         _powerListener?.Dispose();
         _mainViewModel?.Dispose();
-        Program.Instance?.Dispose();
+        Program.ReleaseInstance();
     }
 }

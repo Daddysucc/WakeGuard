@@ -1,0 +1,176 @@
+name: build
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - "**"
+    tags:
+      - "*"
+  pull_request:
+
+env:
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 15
+
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Build
+        run: dotnet build WakeGuard.sln --configuration Release
+
+      - name: Run tests
+        run: dotnet test WakeGuard.sln --configuration Release --no-build --logger GitHubActions
+
+  version:
+    if: ${{ github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' }}
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+
+    outputs:
+      value: ${{ steps.version.outputs.value }}
+
+    steps:
+      - name: Determine version
+        id: version
+        shell: pwsh
+        run: |
+          if ('${{ github.ref_type }}' -eq 'tag' -and '${{ github.ref_name }}' -cnotmatch '^v\d+\.\d+\.\d+$') {
+            Write-Error "Release tags must look like v1.2.3 (got '${{ github.ref_name }}')."
+            exit 1
+          }
+
+          $version = if ('${{ github.ref_type }}' -eq 'tag') {
+            '${{ github.ref_name }}'.TrimStart('v', 'V')
+          } else {
+            '999.9.9'
+          }
+          "value=$version" >> $env:GITHUB_OUTPUT
+
+  publish:
+    needs: version
+    strategy:
+      matrix:
+        rid:
+          - win-x64
+          - win-arm64
+
+    runs-on: windows-latest
+    timeout-minutes: 20
+
+    permissions:
+      actions: write
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Publish single-file executable
+        run: >
+          dotnet publish src/WakeGuard.App/WakeGuard.App.csproj
+          -p:Version=${{ needs.version.outputs.value }}
+          -p:PublishSingleFile=true
+          -p:DebugType=none
+          --configuration Release
+          --runtime ${{ matrix.rid }}
+          --self-contained
+          --output publish/${{ matrix.rid }}
+
+      - name: Verify single-file output and package name
+        shell: pwsh
+        run: |
+          $files = @(Get-ChildItem -Path "publish/${{ matrix.rid }}" -Recurse -File)
+          if ($files.Count -ne 1 -or $files[0].Name -ne 'WakeGuard.App.exe') {
+            $files | ForEach-Object { Write-Host $_.FullName }
+            throw "Expected a single WakeGuard.App.exe file, but found $($files.Count)."
+          }
+
+          New-Item -ItemType Directory -Force -Path packages | Out-Null
+          Move-Item "publish/${{ matrix.rid }}/WakeGuard.App.exe" "packages/WakeGuard.${{ matrix.rid }}.exe"
+
+      - name: Upload package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WakeGuard.${{ matrix.rid }}
+          path: packages/
+          if-no-files-found: error
+
+  release:
+    if: ${{ !cancelled() && github.ref_type == 'tag' && needs.publish.result == 'success' }}
+    needs:
+      - publish
+
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    permissions:
+      actions: read
+      contents: write
+
+    steps:
+      - name: Download packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: WakeGuard.*
+          path: packages/
+          merge-multiple: true
+
+      - name: Checkout changelog
+        uses: actions/checkout@v4
+        with:
+          path: source
+          sparse-checkout: Changelog.md
+          sparse-checkout-cone-mode: false
+
+      - name: Extract release notes
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          awk -v heading="## $version" '
+            $0 == heading { found = 1; next }
+            found && /^## / { exit }
+            found { print }
+          ' source/Changelog.md > notes.md
+
+          if ! grep -q '[^[:space:]]' notes.md; then
+            echo "::error::Changelog.md has no section for $version (headed \"## $version\")."
+            exit 1
+          fi
+
+          cat notes.md
+
+      - name: Create GitHub Release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '\nWhat changed in earlier versions: [Changelog](%s/blob/%s/Changelog.md)\n' \
+            "${{ github.server_url }}/${{ github.repository }}" "${{ github.ref_name }}" >> notes.md
+
+          gh release create "${{ github.ref_name }}" packages/* \
+            --repo "${{ github.repository }}" \
+            --title "WakeGuard ${{ github.ref_name }}" \
+            --notes-file notes.md \
+            --generate-notes \
+            --verify-tag

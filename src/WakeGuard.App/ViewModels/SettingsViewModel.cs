@@ -1,3 +1,5 @@
+using System.ComponentModel;
+using System.Globalization;
 using System.Collections.ObjectModel;
 using System.IO;
 using System.Security.Principal;
@@ -123,7 +125,7 @@ public sealed class ChangeLogRowViewModel
         };
 }
 
-public sealed partial class SettingsViewModel : ObservableObject
+public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 {
     private readonly WakeGuardStore _store;
     private readonly IProcessRunner _runner;
@@ -144,9 +146,11 @@ public sealed partial class SettingsViewModel : ObservableObject
     private readonly SleepControlConfigStore _configStore;
     private readonly SleepControlService _sleepControl;
     private readonly Action<string?, bool> _showFeedback;
+    private readonly UpdateService? _updateService;
 
     private bool _hasLoadedOnce;
     private bool _isSuppressingSettingSaves;
+    private bool _disposed;
 
     public SettingsViewModel(
         WakeGuardStore store,
@@ -167,7 +171,8 @@ public sealed partial class SettingsViewModel : ObservableObject
         Func<OnboardingDialog> createOnboardingDialog,
         Action onStateMutated,
         Action<AppThemePreference> onThemeChanged,
-        Action<string?, bool> showFeedback)
+        Action<string?, bool> showFeedback,
+        UpdateService? updateService = null)
     {
         _store = store;
         _runner = runner;
@@ -188,6 +193,12 @@ public sealed partial class SettingsViewModel : ObservableObject
         _onStateMutated = onStateMutated;
         _onThemeChanged = onThemeChanged;
         _showFeedback = showFeedback;
+        _updateService = updateService;
+
+        if (_updateService is not null)
+        {
+            _updateService.PropertyChanged += OnUpdateServicePropertyChanged;
+        }
 
         CurrentExecutablePath = Environment.ProcessPath ?? string.Empty;
         IsDebugExecutable = TaskSchedulerService.IsDebugBuildPath(CurrentExecutablePath);
@@ -235,6 +246,175 @@ public sealed partial class SettingsViewModel : ObservableObject
 
     public string DetailToggleLabel => IsDetailPanelVisible ? "Hide Details" : "Details";
     public bool HasSelectedChangeLogEntry => SelectedChangeLogEntry is not null;
+
+    // ---- GitHub Auto-Update ----
+
+    public int UpdateCheckFrequencyIndex
+    {
+        get => _updateService is null || !_updateService.IsAutoCheckEnabled
+            ? 0
+            : (int)_updateService.CheckFrequency + 1;
+        set
+        {
+            if (_updateService is null || value < 0)
+            {
+                return;
+            }
+
+            if (value == 0)
+            {
+                _updateService.IsAutoCheckEnabled = false;
+            }
+            else if (Enum.IsDefined((UpdateCheckFrequency)(value - 1)))
+            {
+                _updateService.CheckFrequency = (UpdateCheckFrequency)(value - 1);
+                _updateService.IsAutoCheckEnabled = true;
+            }
+
+            OnPropertyChanged();
+            NotifyUpdatePropertiesChanged();
+        }
+    }
+
+    public string VersionAndLastCheckText
+    {
+        get
+        {
+            var lastChecked = _updateService?.LastCheckedUtc is { } at
+                ? $"Last checked {at.ToLocalTime().ToString("g", CultureInfo.CurrentCulture)}"
+                : "Never checked";
+            return $"Version {Program.VersionString} \u00B7 {lastChecked}";
+        }
+    }
+
+    public bool IsUpdateAvailable =>
+        _updateService?.Status == UpdateCheckStatus.UpdateAvailable
+        && _updateService.AvailableVersion is not null;
+
+    public bool IsUpdateBusy =>
+        _updateService?.InstallState is UpdateInstallState.Downloading or UpdateInstallState.Installing;
+
+    public bool IsUpdateFailed => _updateService?.InstallState == UpdateInstallState.Failed;
+
+    public double UpdateProgressPercent =>
+        Math.Clamp((_updateService?.DownloadProgress ?? 0d) * 100d, 0d, 100d);
+
+    public string UpdateStatusText
+    {
+        get
+        {
+            if (!UpdateService.IsSupported)
+            {
+                return "Automatic updates are disabled on development builds.";
+            }
+
+            if (_updateService is null)
+            {
+                return "Automatic update checks are ready.";
+            }
+
+            return _updateService.Status switch
+            {
+                UpdateCheckStatus.Checking => "Checking GitHub Releases for updates...",
+                UpdateCheckStatus.UpToDate => $"WakeGuard v{Program.VersionString} is up to date.",
+                UpdateCheckStatus.UpdateAvailable when _updateService.AvailableVersion is { } ver =>
+                    _updateService.InstallState switch
+                    {
+                        UpdateInstallState.Downloading => $"Downloading WakeGuard v{ver.ToString(3)} ({UpdateProgressPercent:0}%)...",
+                        UpdateInstallState.Installing => $"Installing WakeGuard v{ver.ToString(3)} and restarting...",
+                        UpdateInstallState.Failed => !string.IsNullOrWhiteSpace(_updateService.LastErrorMessage)
+                            ? $"Update failed: {_updateService.LastErrorMessage}"
+                            : $"Automatic install failed for v{ver.ToString(3)}. Use Open GitHub Releases to download manually.",
+                        _ => $"WakeGuard v{ver.ToString(3)} is available."
+                    },
+                UpdateCheckStatus.Failed => !string.IsNullOrWhiteSpace(_updateService.LastErrorMessage)
+                    ? $"Update check failed: {_updateService.LastErrorMessage}"
+                    : "Could not reach GitHub Releases.",
+                _ => _updateService.IsAutoCheckEnabled
+                    ? "Automatic update checks are enabled."
+                    : "Automatic checks are off. Click Check Now anytime."
+            };
+        }
+    }
+
+    public string UpdateActionButtonText =>
+        _updateService?.InstallState switch
+        {
+            UpdateInstallState.Downloading => $"Downloading... {UpdateProgressPercent:0}%",
+            UpdateInstallState.Installing => "Installing...",
+            UpdateInstallState.Failed => "Open GitHub Releases",
+            _ => _updateService?.AvailableVersion is { } ver
+                ? $"Update to v{ver.ToString(3)} & Restart"
+                : "Update & Restart"
+        };
+
+    public string UpdateReleaseNotesText => _updateService?.ReleaseNotesText ?? string.Empty;
+    public bool HasUpdateReleaseNotes => !string.IsNullOrWhiteSpace(UpdateReleaseNotesText);
+
+    private bool CanCheckForUpdates() =>
+        UpdateService.IsSupported
+        && _updateService is not null
+        && _updateService.Status != UpdateCheckStatus.Checking
+        && !IsUpdateBusy;
+
+    private bool CanInstallUpdate() =>
+        _updateService is not null
+        && IsUpdateAvailable
+        && !IsUpdateBusy;
+
+    [RelayCommand(CanExecute = nameof(CanCheckForUpdates))]
+    private async Task CheckForUpdatesAsync()
+    {
+        if (_updateService is null) return;
+        await _updateService.CheckNowAsync().ConfigureAwait(true);
+    }
+
+    [RelayCommand(CanExecute = nameof(CanInstallUpdate))]
+    private async Task InstallUpdateAsync()
+    {
+        if (_updateService is null) return;
+        await _updateService.UpdateAsync().ConfigureAwait(true);
+    }
+
+    [RelayCommand]
+    private void OpenReleasesPage()
+    {
+        if (_updateService is not null)
+        {
+            _updateService.OpenReleasePage();
+        }
+    }
+
+    private void OnUpdateServicePropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        NotifyUpdatePropertiesChanged();
+    }
+
+    private void NotifyUpdatePropertiesChanged()
+    {
+        OnPropertyChanged(nameof(UpdateCheckFrequencyIndex));
+        OnPropertyChanged(nameof(VersionAndLastCheckText));
+        OnPropertyChanged(nameof(IsUpdateAvailable));
+        OnPropertyChanged(nameof(IsUpdateBusy));
+        OnPropertyChanged(nameof(IsUpdateFailed));
+        OnPropertyChanged(nameof(UpdateProgressPercent));
+        OnPropertyChanged(nameof(UpdateStatusText));
+        OnPropertyChanged(nameof(UpdateActionButtonText));
+        OnPropertyChanged(nameof(UpdateReleaseNotesText));
+        OnPropertyChanged(nameof(HasUpdateReleaseNotes));
+        CheckForUpdatesCommand.NotifyCanExecuteChanged();
+        InstallUpdateCommand.NotifyCanExecuteChanged();
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        if (_updateService is not null)
+        {
+            _updateService.PropertyChanged -= OnUpdateServicePropertyChanged;
+        }
+    }
 
     partial void OnIsChangeLogSelectedChanged(bool value) => OnPropertyChanged(nameof(IsSettingsSelected));
     partial void OnIsDetailPanelVisibleChanged(bool value) => OnPropertyChanged(nameof(DetailToggleLabel));
