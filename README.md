@@ -25,9 +25,6 @@
     <a href="#privacy">Privacy</a>
 </p>
 
-<p align="center">
-    <em>Built in the same <a href="https://github.com/Daddysucc/Afterglow">Afterglow</a> design language with Windows 11 Mica chrome, ultra-low tray idle overhead, reversible OS changes, and SHA-256-verified in-app updates.</em>
-</p>
 
 ---
 
