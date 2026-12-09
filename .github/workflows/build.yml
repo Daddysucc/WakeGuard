@@ -35,7 +35,7 @@ jobs:
         run: dotnet build WakeGuard.sln --configuration Release
 
       - name: Run tests
-        run: dotnet test WakeGuard.sln --configuration Release --no-build --logger GitHubActions
+        run: dotnet test WakeGuard.sln --configuration Release --no-build --verbosity minimal
 
   version:
     if: ${{ github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' }}
@@ -149,6 +149,7 @@ jobs:
         run: |
           version="${GITHUB_REF_NAME#v}"
           awk -v heading="## $version" '
+            { sub(/\r$/, "") }
             $0 == heading { found = 1; next }
             found && /^## / { exit }
             found { print }
