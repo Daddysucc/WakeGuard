@@ -25,7 +25,6 @@
     <a href="#privacy">Privacy</a>
 </p>
 
-
 ---
 
 ## Live Monitoring and Persistent Overrides
@@ -44,7 +43,7 @@ Windows hides why your PC refuses to turn off its screen or go to sleep behind e
 Adaptive sleep autopilot that learns what *idle* and *real work* actually look like on your machine—so background telemetry doesn't keep your PC awake all night, and long exports, calls, or games never get interrupted.
 
 - **Dynamic quiet baselines & noise pruning:** Tracks rolling quiet baselines and active-work peaks across CPU, GPU, Disk I/O, and Network alongside your learned 24-hour active routine. Consistently chatty idle signals are automatically down-weighted or pruned with shadow recovery if real work resumes.
-- **Afterglow-parity game detection:** Recognizes fullscreen and windowed games via Windows Game Bar and Steam, Epic, EA, Ubisoft, GOG, Riot, and Xbox libraries plus launcher process ancestry. Uses read-only kernel/Win32 queries (safe with anti-cheat), per-monitor occlusion checks, Alt-Tab grace, and an optional unattended game menu fallback.
+- **Automatic game detection:** Recognizes fullscreen and windowed games via Windows Game Bar and Steam, Epic, EA, Ubisoft, GOG, Riot, and Xbox libraries plus launcher process ancestry. Uses read-only kernel/Win32 queries (safe with anti-cheat), per-monitor occlusion checks, Alt-Tab grace, and an optional unattended game menu fallback.
 - **Media, call & remote protection:** Respects audible audio playback, active camera/microphone sessions, video decode, and native Windows Remote Desktop (RDP) sessions.
 - **Reversible stuck-hold & ghost-wake mitigations:** Detects stuck keep-awakes and repeat ghost-wakers, applies strictly finite-TTL temporary mitigations with automatic Re-Observation Probes (**Undo**, **Probe Now**, **Always Allow**), and shows a cancelable pre-sleep countdown before sleeping.
 
@@ -72,7 +71,7 @@ Full visibility into why your PC woke up, which device armed it, and what Window
 
 ## Tray and Interface
 
-- **Native Windows 11 appearance:** Matches Afterglow's dark and light design system on a Windows 11 Mica backdrop (`System`, `Light`, or `Dark` mode).
+- **Native Windows 11 appearance:** Crisp dark and light themes rendered on a Windows 11 Mica backdrop (`System`, `Light`, or `Dark` mode).
 - **Minimal idle footprint:** Built on Avalonia UI with `Win32CompositionMode.RedirectionSurface` and software rendering, suspended UI timers while hidden in the tray, and on-demand hardware queries.
 - **Start with Windows (`--tray`) & single-instance:** Registers an elevated Task Scheduler logon task starting silently in the tray; launching again activates the running window cleanly.
 - **Automatic in-app updates:** Checks GitHub Releases on your chosen schedule (`Daily`, `Weekly`, `Every two weeks`, or manual only), shows release notes, verifies SHA-256 checksums, swaps the executable in place, and restarts seamlessly.
