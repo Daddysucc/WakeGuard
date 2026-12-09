@@ -1,0 +1,219 @@
+using System.Text.Json;
+using WakeGuard.Core.Models;
+using WakeGuard.Core.Storage;
+
+namespace WakeGuard.Core.Services;
+
+/// <summary>
+/// Persists Keep Awake and Auto-Sleep configuration JSON in SQLite <c>app_settings</c>.
+/// </summary>
+public sealed class SleepControlConfigStore
+{
+    public const string SettingsKey = "sleep_control_config";
+    public const string HeuristicBaselineKey = "heuristic_baseline";
+    public const string HeuristicMitigationsKey = "heuristic_mitigations";
+    public const string ThemeSettingKey = "app_theme";
+
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        WriteIndented = false,
+        PropertyNameCaseInsensitive = true
+    };
+
+    private readonly WakeGuardStore _store;
+
+    public SleepControlConfigStore(WakeGuardStore store)
+    {
+        _store = store;
+    }
+
+    public SleepControlSettings Load()
+    {
+        var raw = _store.GetAppSetting(SettingsKey);
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return new SleepControlSettings();
+        }
+
+        try
+        {
+            var parsed = JsonSerializer.Deserialize<SleepControlSettings>(raw, JsonOptions);
+            if (parsed is null)
+            {
+                return new SleepControlSettings();
+            }
+
+            parsed.KeepAwake ??= new KeepAwakeConfig();
+            parsed.AutoSleep ??= new AutoSleepConfig();
+            parsed.Heuristic ??= new HeuristicConfig();
+            parsed.PowerActionCountdownSeconds = Math.Clamp(parsed.PowerActionCountdownSeconds, 3, 60);
+            parsed.AutoSleep.PreSleepWarningSeconds = Math.Clamp(parsed.AutoSleep.PreSleepWarningSeconds, 0, 120);
+            parsed.AutoSleep.AudioGraceHoldSeconds = Math.Clamp(parsed.AutoSleep.AudioGraceHoldSeconds, 0, 120);
+            parsed.AutoSleep.MouseJitterTolerancePx = Math.Clamp(parsed.AutoSleep.MouseJitterTolerancePx, 0, 50);
+            parsed.AutoSleep.DisplayIdleMinutes = Math.Clamp(parsed.AutoSleep.DisplayIdleMinutes, 1, 1440);
+            parsed.AutoSleep.SleepIdleMinutes = Math.Clamp(parsed.AutoSleep.SleepIdleMinutes, 1, 1440);
+            parsed.AutoSleep.PowerPlanIdleMinutes = Math.Clamp(parsed.AutoSleep.PowerPlanIdleMinutes, 1, 240);
+            parsed.AutoSleep.UnattendedGameFallbackMinutes = Math.Clamp(parsed.AutoSleep.UnattendedGameFallbackMinutes, 0, 480);
+            parsed.AutoSleep.GameAltTabGraceSeconds = Math.Clamp(parsed.AutoSleep.GameAltTabGraceSeconds, 0, 300);
+            parsed.AutoSleep.RdpIdleFallbackMinutes = Math.Clamp(parsed.AutoSleep.RdpIdleFallbackMinutes, 0, 480);
+            parsed.Heuristic.PreSleepWarningSeconds = Math.Clamp(parsed.Heuristic.PreSleepWarningSeconds, 0, 120);
+            parsed.Heuristic.MouseJitterTolerancePx = Math.Clamp(parsed.Heuristic.MouseJitterTolerancePx, 0, 50);
+            parsed.Heuristic.StuckRequestThresholdMinutes = Math.Clamp(parsed.Heuristic.StuckRequestThresholdMinutes, 5, 240);
+            parsed.Heuristic.StuckDisplayRequestThresholdMinutes = Math.Clamp(parsed.Heuristic.StuckDisplayRequestThresholdMinutes, 15, 240);
+            parsed.Heuristic.GhostWakeObservationMinutes = Math.Clamp(parsed.Heuristic.GhostWakeObservationMinutes, 1, 15);
+            parsed.Heuristic.RepeatGhostWakeThreshold = Math.Clamp(parsed.Heuristic.RepeatGhostWakeThreshold, 2, 10);
+            parsed.Heuristic.RepeatGhostWakeWindowDays = Math.Clamp(parsed.Heuristic.RepeatGhostWakeWindowDays, 1, 30);
+            parsed.Heuristic.MitigationTtlHours = Math.Clamp(parsed.Heuristic.MitigationTtlHours, 1, 168);
+            parsed.Heuristic.MitigationProbeWindowMinutes = Math.Clamp(parsed.Heuristic.MitigationProbeWindowMinutes, 2, 120);
+            parsed.Heuristic.UnattendedGameFallbackMinutes = Math.Clamp(parsed.Heuristic.UnattendedGameFallbackMinutes, 0, 480);
+            parsed.Heuristic.GameAltTabGraceSeconds = Math.Clamp(parsed.Heuristic.GameAltTabGraceSeconds, 0, 300);
+            parsed.Heuristic.RdpIdleFallbackMinutes = Math.Clamp(parsed.Heuristic.RdpIdleFallbackMinutes, 0, 480);
+            parsed.Heuristic.CustomQuietMinutesAc = Math.Clamp(parsed.Heuristic.CustomQuietMinutesAc, 0, 240);
+            parsed.Heuristic.CustomQuietMinutesBattery = Math.Clamp(parsed.Heuristic.CustomQuietMinutesBattery, 0, 240);
+            parsed.Heuristic.PostGhostWakeFastSleepMinutes = Math.Clamp(parsed.Heuristic.PostGhostWakeFastSleepMinutes, 0, 15);
+            parsed.Heuristic.LowBatteryForceSleepPercent = parsed.Heuristic.LowBatteryForceSleepPercent <= 0
+                ? 0
+                : Math.Clamp(parsed.Heuristic.LowBatteryForceSleepPercent, 5, 40);
+            parsed.GameFilters ??= new GameFilterLists();
+            parsed.GameFilters.Allowlist = GameDetectionClassifier.NormalizeFilterEntries(parsed.GameFilters.Allowlist);
+            parsed.GameFilters.IgnoreList = GameDetectionClassifier.NormalizeFilterEntries(parsed.GameFilters.IgnoreList);
+            return parsed;
+        }
+        catch
+        {
+            return new SleepControlSettings();
+        }
+    }
+
+    public void Save(SleepControlSettings settings, DateTimeOffset nowUtc)
+    {
+        var json = JsonSerializer.Serialize(settings, JsonOptions);
+        _store.SetAppSetting(SettingsKey, json, nowUtc);
+    }
+
+    public HeuristicBaselineState? LoadHeuristicBaseline()
+    {
+        var raw = _store.GetAppSetting(HeuristicBaselineKey);
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return null;
+        }
+
+        try
+        {
+            var parsed = JsonSerializer.Deserialize<HeuristicBaselineState>(raw, JsonOptions);
+            if (parsed is null || parsed.Signals is null)
+            {
+                return null;
+            }
+
+            parsed.Signals = new Dictionary<string, SignalBaselineRecord>(parsed.Signals, StringComparer.OrdinalIgnoreCase);
+            parsed.Routine ??= new HourlyUsageProfile();
+            parsed.Routine.EnsureNormalized();
+            return parsed;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public void SaveHeuristicBaseline(HeuristicBaselineState baseline, DateTimeOffset nowUtc)
+    {
+        baseline.LastSavedUtc = nowUtc;
+        var json = JsonSerializer.Serialize(baseline, JsonOptions);
+        _store.SetAppSetting(HeuristicBaselineKey, json, nowUtc);
+    }
+
+    public HeuristicMitigationStoreState LoadHeuristicMitigations()
+    {
+        var raw = _store.GetAppSetting(HeuristicMitigationsKey);
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return new HeuristicMitigationStoreState();
+        }
+
+        try
+        {
+            var parsed = JsonSerializer.Deserialize<HeuristicMitigationStoreState>(raw, JsonOptions);
+            if (parsed is null)
+            {
+                return new HeuristicMitigationStoreState();
+            }
+
+            parsed.GhostWakeIncidents ??= [];
+            parsed.ActiveMitigations ??= [];
+            parsed.AlwaysAllowedKeys = parsed.AlwaysAllowedKeys is not null
+                ? new HashSet<string>(parsed.AlwaysAllowedKeys, StringComparer.OrdinalIgnoreCase)
+                : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            return parsed;
+        }
+        catch
+        {
+            return new HeuristicMitigationStoreState();
+        }
+    }
+
+    public void SaveHeuristicMitigations(HeuristicMitigationStoreState state, DateTimeOffset nowUtc)
+    {
+        var json = JsonSerializer.Serialize(state, JsonOptions);
+        _store.SetAppSetting(HeuristicMitigationsKey, json, nowUtc);
+    }
+
+    public AppThemePreference LoadThemePreference()
+    {
+        var raw = _store.GetAppSetting(ThemeSettingKey);
+        return Enum.TryParse<AppThemePreference>(raw, ignoreCase: true, out var parsed)
+            ? parsed
+            : AppThemePreference.System;
+    }
+
+    public void SaveThemePreference(AppThemePreference theme, DateTimeOffset nowUtc) =>
+        _store.SetAppSetting(ThemeSettingKey, theme.ToString(), nowUtc);
+
+    public static bool RemoveAlwaysAllowedKeys(
+        WakeGuardStore store,
+        string? canonicalKey,
+        string? canonicalName,
+        DateTimeOffset nowUtc)
+    {
+        var raw = store.GetAppSetting(HeuristicMitigationsKey);
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return false;
+        }
+
+        try
+        {
+            var state = JsonSerializer.Deserialize<HeuristicMitigationStoreState>(raw, JsonOptions);
+            if (state?.AlwaysAllowedKeys is null || state.AlwaysAllowedKeys.Count == 0)
+            {
+                return false;
+            }
+
+            var set = new HashSet<string>(state.AlwaysAllowedKeys, StringComparer.OrdinalIgnoreCase);
+            var changed = false;
+            if (!string.IsNullOrWhiteSpace(canonicalKey) && set.Remove(canonicalKey.Trim()))
+            {
+                changed = true;
+            }
+            if (!string.IsNullOrWhiteSpace(canonicalName) && set.Remove(canonicalName.Trim()))
+            {
+                changed = true;
+            }
+
+            if (!changed)
+            {
+                return false;
+            }
+
+            state.AlwaysAllowedKeys = set;
+            store.SetAppSetting(HeuristicMitigationsKey, JsonSerializer.Serialize(state, JsonOptions), nowUtc);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+}

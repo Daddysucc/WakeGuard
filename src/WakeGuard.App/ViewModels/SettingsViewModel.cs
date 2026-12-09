@@ -1,0 +1,730 @@
+using System.Collections.ObjectModel;
+using System.IO;
+using System.Security.Principal;
+using System.Text;
+using CommunityToolkit.Mvvm.ComponentModel;
+using CommunityToolkit.Mvvm.Input;
+using WakeGuard.App.Services;
+using WakeGuard.App.Views;
+using WakeGuard.Core.Commands;
+using WakeGuard.Core.Interop;
+using WakeGuard.Core.Models;
+using WakeGuard.Core.Parsing;
+using WakeGuard.Core.Seed;
+using WakeGuard.Core.Services;
+using WakeGuard.Core.Storage;
+
+namespace WakeGuard.App.ViewModels;
+
+public sealed class ChangeLogRowViewModel
+{
+    public required ChangeLogEntry Entry { get; init; }
+    public long Id => Entry.Id;
+    public string TimestampText => Entry.TimestampUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss");
+    public string ActionText => FormatActionLabel(Entry.ActionType);
+    public string TargetDescription => Entry.TargetDescription;
+    public string CommandText => string.IsNullOrWhiteSpace(Entry.CommandExecuted) ? "—" : Entry.CommandExecuted!;
+    public string TransitionText => FormatTransition(Entry.PreviousValue, Entry.NewValue);
+    public bool Succeeded => Entry.Succeeded;
+    public bool IsBlockedByLock => Entry.ActionType == ChangeActionType.BlockedByLock;
+    public bool IsStatusOk => Succeeded && !IsBlockedByLock;
+    public bool IsStatusWarn => IsBlockedByLock;
+    public bool IsStatusBad => !Succeeded && !IsBlockedByLock;
+    public string ResultBadgeText => IsBlockedByLock
+        ? "Locked"
+        : Entry.Succeeded
+            ? (string.IsNullOrWhiteSpace(Entry.CommandExecuted) ? "Recorded" : "Verified")
+            : "Failed";
+    public string InitiatorText => FormatInitiator(Entry.Initiator);
+
+    public string ResultToolTip => !Entry.Succeeded && !string.IsNullOrWhiteSpace(Entry.ErrorMessage)
+        ? Entry.ErrorMessage!
+        : Entry.Succeeded
+            ? "Command succeeded and passed verification."
+            : "Operation failed.";
+
+    public string TechnicalDetails
+    {
+        get
+        {
+            var sb = new StringBuilder();
+            sb.AppendLine($"Log Entry ID:   #{Entry.Id}");
+            sb.AppendLine($"Timestamp:      {Entry.TimestampUtc.ToLocalTime():yyyy-MM-dd HH:mm:ss zzz} ({Entry.TimestampUtc:O})");
+            sb.AppendLine($"Action:         {Entry.ActionType} ({ActionText})");
+            sb.AppendLine($"Initiator:      {Entry.Initiator}");
+            sb.AppendLine($"Target:         {Entry.TargetDescription}");
+            if (Entry.EntityId is { } eid) sb.AppendLine($"Entity ID:      {eid}");
+            if (!string.IsNullOrWhiteSpace(Entry.SettingKey)) sb.AppendLine($"Setting Key:    {Entry.SettingKey}");
+            sb.AppendLine($"Previous Value: {Entry.PreviousValue ?? "(none)"}");
+            sb.AppendLine($"New Value:      {Entry.NewValue ?? "(none)"}");
+            sb.AppendLine($"Command:        {Entry.CommandExecuted ?? "(internal store update)"}");
+            if (Entry.ExitCode is { } code) sb.AppendLine($"Exit Code:      {code}");
+            sb.AppendLine($"Succeeded:      {Entry.Succeeded}");
+            if (!string.IsNullOrWhiteSpace(Entry.ErrorMessage))
+            {
+                sb.AppendLine($"Error/Details:  {Entry.ErrorMessage}");
+            }
+            return sb.ToString().TrimEnd();
+        }
+    }
+
+    private static string FormatTransition(string? prev, string? next)
+    {
+        var p = string.IsNullOrWhiteSpace(prev) ? "none" : prev;
+        var n = string.IsNullOrWhiteSpace(next) ? "none" : next;
+        return p == n ? n : $"{p} → {n}";
+    }
+
+    private static string FormatActionLabel(ChangeActionType action) =>
+        action switch
+        {
+            ChangeActionType.OverrideAdded => "Override Added",
+            ChangeActionType.OverrideUpdated => "Override Updated",
+            ChangeActionType.OverrideRemoved => "Override Removed",
+            ChangeActionType.PowerSettingChanged => "Power Plan Changed",
+            ChangeActionType.PowerSettingReverted => "Power Plan Reverted",
+            ChangeActionType.DeviceWakeChanged => "Device Wake Changed",
+            ChangeActionType.NicPropertyChanged => "Adapter Wake Changed",
+            ChangeActionType.ScheduledTaskCreated => "Startup Task Created",
+            ChangeActionType.ScheduledTaskRemoved => "Startup Task Removed",
+            ChangeActionType.DriftDetected => "Drift Detected",
+            ChangeActionType.BlockedByLock => "Blocked by WoL Lock",
+            ChangeActionType.SeedImported => "Seed Imported",
+            ChangeActionType.EntityDeleted => "Entity Deleted",
+            ChangeActionType.EntityStatusChanged => "Status Changed",
+            ChangeActionType.KeepAwakeStarted => "Keep Awake Started",
+            ChangeActionType.KeepAwakeStopped => "Keep Awake Stopped",
+            ChangeActionType.KeepAwakeCompleted => "Keep Awake Completed",
+            ChangeActionType.AutoSleepArmed => "Auto-Sleep Armed",
+            ChangeActionType.AutoSleepDisarmed => "Auto-Sleep Disarmed",
+            ChangeActionType.PowerActionExecuted => "Power Action Executed",
+            ChangeActionType.PowerActionCancelled => "Power Action Cancelled",
+            ChangeActionType.HeuristicArmed => "Heuristic Armed",
+            ChangeActionType.HeuristicDisarmed => "Heuristic Disarmed",
+            ChangeActionType.HeuristicAdapted => "Heuristic Adapted",
+            ChangeActionType.HeuristicGhostWakeDetected => "Ghost Wake Detected",
+            ChangeActionType.HeuristicMitigationApplied => "Heuristic Mitigation Applied",
+            ChangeActionType.HeuristicProbeCompleted => "Heuristic Probe Completed",
+            ChangeActionType.HeuristicMitigationExpired => "Heuristic Mitigation Expired",
+            ChangeActionType.HeuristicMitigationReverted => "Heuristic Mitigation Reverted",
+            _ => action.ToString()
+        };
+
+    private static string FormatInitiator(ChangeInitiator initiator) =>
+        initiator switch
+        {
+            ChangeInitiator.User => "User",
+            ChangeInitiator.SetupDialog => "Setup Wizard",
+            ChangeInitiator.SeedImport => "Seed Import",
+            ChangeInitiator.RevertAll => "Revert All",
+            ChangeInitiator.DriftMonitor => "Drift Monitor",
+            ChangeInitiator.System => "System",
+            _ => initiator.ToString()
+        };
+}
+
+public sealed partial class SettingsViewModel : ObservableObject
+{
+    private readonly WakeGuardStore _store;
+    private readonly IProcessRunner _runner;
+    private readonly PowerOverridesParser _overridesParser;
+    private readonly IPowerPlanValueReader _planValueReader;
+    private readonly CallerNormalizer _normalizer;
+    private readonly MonitoringService _monitoring;
+    private readonly RevertAllService _revertAllService;
+    private readonly StateExportService _stateExportService;
+    private readonly SeedProfileLoader _seedLoader;
+    private readonly SeedReconciliationService _seedReconciliation;
+    private readonly IPowerSettingsInspector _inspector;
+    private readonly ITaskSchedulerService _scheduler;
+    private readonly DialogService _dialogService;
+    private readonly Func<OnboardingDialog> _createOnboardingDialog;
+    private readonly Action _onStateMutated;
+    private readonly Action<AppThemePreference> _onThemeChanged;
+    private readonly SleepControlConfigStore _configStore;
+    private readonly SleepControlService _sleepControl;
+    private readonly Action<string?, bool> _showFeedback;
+
+    private bool _hasLoadedOnce;
+    private bool _isSuppressingSettingSaves;
+
+    public SettingsViewModel(
+        WakeGuardStore store,
+        IProcessRunner runner,
+        PowerOverridesParser overridesParser,
+        IPowerPlanValueReader planValueReader,
+        CallerNormalizer normalizer,
+        MonitoringService monitoring,
+        RevertAllService revertAllService,
+        StateExportService stateExportService,
+        SeedProfileLoader seedLoader,
+        SeedReconciliationService seedReconciliation,
+        IPowerSettingsInspector inspector,
+        ITaskSchedulerService scheduler,
+        DialogService dialogService,
+        SleepControlConfigStore configStore,
+        SleepControlService sleepControl,
+        Func<OnboardingDialog> createOnboardingDialog,
+        Action onStateMutated,
+        Action<AppThemePreference> onThemeChanged,
+        Action<string?, bool> showFeedback)
+    {
+        _store = store;
+        _runner = runner;
+        _overridesParser = overridesParser;
+        _planValueReader = planValueReader;
+        _normalizer = normalizer;
+        _monitoring = monitoring;
+        _revertAllService = revertAllService;
+        _stateExportService = stateExportService;
+        _seedLoader = seedLoader;
+        _seedReconciliation = seedReconciliation;
+        _inspector = inspector;
+        _scheduler = scheduler;
+        _dialogService = dialogService;
+        _configStore = configStore;
+        _sleepControl = sleepControl;
+        _createOnboardingDialog = createOnboardingDialog;
+        _onStateMutated = onStateMutated;
+        _onThemeChanged = onThemeChanged;
+        _showFeedback = showFeedback;
+
+        CurrentExecutablePath = Environment.ProcessPath ?? string.Empty;
+        IsDebugExecutable = TaskSchedulerService.IsDebugBuildPath(CurrentExecutablePath);
+
+        ThemeChoices =
+        [
+            new(AppThemePreference.System, "System (Follow Windows)"),
+            new(AppThemePreference.Light, "Light"),
+            new(AppThemePreference.Dark, "Dark")
+        ];
+        SelectedTheme = _configStore.LoadThemePreference();
+    }
+
+    public IReadOnlyList<EnumChoice<AppThemePreference>> ThemeChoices { get; }
+    public ObservableCollection<ChangeLogRowViewModel> ChangeLogEntries { get; } = [];
+
+    [ObservableProperty] private ChangeLogRowViewModel? _selectedChangeLogEntry;
+    [ObservableProperty] private bool _isChangeLogSelected = true;
+    [ObservableProperty] private bool _isDetailPanelVisible;
+    [ObservableProperty] private string _selectedTechnicalDetails =
+        "Select any Change Log entry to inspect its full before/after values, executed command, exit code, and verification result.";
+
+    // App Settings (persisted in app_settings)
+    [ObservableProperty] private string _pollIntervalSecondsText = "30";
+    [ObservableProperty] private string _graceBufferSecondsText = "60";
+    [ObservableProperty] private string _snapshotRetentionDaysText = "14";
+    [ObservableProperty] private bool _minimizeToTray = true;
+    [ObservableProperty] private bool _toastNotificationsEnabled = true;
+    [ObservableProperty] private bool _skipBlockUnblockConfirmation;
+    [ObservableProperty] private AppThemePreference _selectedTheme = AppThemePreference.System;
+    [ObservableProperty] private string _gameAllowlistText = string.Empty;
+    [ObservableProperty] private string _gameIgnoreListText = string.Empty;
+
+    // Task Scheduler state
+    [ObservableProperty] private bool _isStartWithWindowsEnabled;
+    [ObservableProperty] private string _scheduledTaskStatusText = "Checking Task Scheduler...";
+    [ObservableProperty] private string _currentExecutablePath = string.Empty;
+    [ObservableProperty] private bool _isDebugExecutable;
+
+    public bool IsSettingsSelected
+    {
+        get => !IsChangeLogSelected;
+        set => IsChangeLogSelected = !value;
+    }
+
+    public string DetailToggleLabel => IsDetailPanelVisible ? "Hide Details" : "Details";
+    public bool HasSelectedChangeLogEntry => SelectedChangeLogEntry is not null;
+
+    partial void OnIsChangeLogSelectedChanged(bool value) => OnPropertyChanged(nameof(IsSettingsSelected));
+    partial void OnIsDetailPanelVisibleChanged(bool value) => OnPropertyChanged(nameof(DetailToggleLabel));
+
+    partial void OnSelectedChangeLogEntryChanged(ChangeLogRowViewModel? value)
+    {
+        if (value is not null)
+        {
+            SelectedTechnicalDetails = value.TechnicalDetails;
+        }
+        OnPropertyChanged(nameof(HasSelectedChangeLogEntry));
+    }
+
+    partial void OnMinimizeToTrayChanged(bool value)
+    {
+        if (_isSuppressingSettingSaves) return;
+        _store.SetAppSetting("minimize_to_tray", value ? "true" : "false", DateTimeOffset.UtcNow);
+        _showFeedback($"Minimize to tray {(value ? "enabled" : "disabled")}.", false);
+    }
+
+    partial void OnToastNotificationsEnabledChanged(bool value)
+    {
+        if (_isSuppressingSettingSaves) return;
+        _store.SetAppSetting("toast_notifications_enabled", value ? "true" : "false", DateTimeOffset.UtcNow);
+        _monitoring.ReloadRuntimeSettings();
+        _showFeedback($"In-app alert toast popups {(value ? "enabled" : "disabled")}.", false);
+    }
+
+    partial void OnSkipBlockUnblockConfirmationChanged(bool value)
+    {
+        if (_isSuppressingSettingSaves) return;
+        _store.SetAppSetting(DialogService.SkipBlockUnblockConfirmKey, value ? "true" : "false", DateTimeOffset.UtcNow);
+        _showFeedback(
+            value
+                ? "Confirmation prompt skipped for standard managed Block/Unblock actions."
+                : "Confirmation prompt re-enabled for all Block/Unblock actions.",
+            false);
+    }
+
+    partial void OnSelectedThemeChanged(AppThemePreference value)
+    {
+        if (_isSuppressingSettingSaves) return;
+        _configStore.SaveThemePreference(value, DateTimeOffset.UtcNow);
+        _onThemeChanged(value);
+        _showFeedback($"Theme switched to {value}.", false);
+    }
+
+    [RelayCommand]
+    private void ApplyGameLists()
+    {
+        var allow = GameDetectionClassifier.NormalizeFilterEntries(
+            (GameAllowlistText ?? string.Empty).Split([',', '\r', '\n', ';'], StringSplitOptions.RemoveEmptyEntries));
+        var ignore = GameDetectionClassifier.NormalizeFilterEntries(
+            (GameIgnoreListText ?? string.Empty).Split([',', '\r', '\n', ';'], StringSplitOptions.RemoveEmptyEntries));
+        _sleepControl.UpdateSettings(s =>
+        {
+            s.GameFilters ??= new GameFilterLists();
+            s.GameFilters.Allowlist = allow;
+            s.GameFilters.IgnoreList = ignore;
+        });
+
+        GameAllowlistText = string.Join(", ", allow);
+        GameIgnoreListText = string.Join(", ", ignore);
+        _showFeedback($"Updated game filter lists (Allowlist: {allow.Count}, Ignore List: {ignore.Count}).", false);
+    }
+
+    public async Task EnsureLoadedAsync()
+    {
+        if (!_hasLoadedOnce)
+        {
+            await RefreshAllAsync().ConfigureAwait(true);
+            _hasLoadedOnce = true;
+        }
+        else
+        {
+            ReloadChangeLogAndSettingsFromStore();
+        }
+    }
+
+    [RelayCommand]
+    private void SelectChangeLogSection() => IsChangeLogSelected = true;
+
+    [RelayCommand]
+    private void SelectSettingsSection() => IsChangeLogSelected = false;
+
+    [RelayCommand]
+    private void ToggleDetailPanel() => IsDetailPanelVisible = !IsDetailPanelVisible;
+
+    [RelayCommand]
+    private void CloseDetailPanel() => IsDetailPanelVisible = false;
+
+    [RelayCommand]
+    private async Task CopyTechnicalDetailsAsync()
+    {
+        if (string.IsNullOrWhiteSpace(SelectedTechnicalDetails)) return;
+        if (await _dialogService.CopyToClipboardAsync(SelectedTechnicalDetails))
+        {
+            _showFeedback("Technical details copied to clipboard.", false);
+        }
+    }
+
+    [RelayCommand]
+    public async Task RefreshAllAsync()
+    {
+        ReloadChangeLogAndSettingsFromStore();
+        await RefreshTaskSchedulerStatusAsync().ConfigureAwait(true);
+    }
+
+    public void ReloadChangeLogAndSettingsFromStore()
+    {
+        var previousSelectedId = SelectedChangeLogEntry?.Id;
+        var entries = _store.GetChangeLog(limit: 500);
+        ChangeLogEntries.Clear();
+        foreach (var e in entries)
+        {
+            ChangeLogEntries.Add(new ChangeLogRowViewModel { Entry = e });
+        }
+
+        if (previousSelectedId is { } pid)
+        {
+            SelectedChangeLogEntry = ChangeLogEntries.FirstOrDefault(r => r.Id == pid) ?? ChangeLogEntries.FirstOrDefault();
+        }
+        else
+        {
+            SelectedChangeLogEntry = ChangeLogEntries.FirstOrDefault();
+        }
+
+        _isSuppressingSettingSaves = true;
+        try
+        {
+            PollIntervalSecondsText = _store.GetAppSetting("poll_interval_seconds") ?? "30";
+            GraceBufferSecondsText = _store.GetAppSetting("grace_buffer_seconds") ?? "60";
+            SnapshotRetentionDaysText = _store.GetAppSetting("snapshot_retention_days") ?? "14";
+            MinimizeToTray = !string.Equals(_store.GetAppSetting("minimize_to_tray"), "false", StringComparison.OrdinalIgnoreCase);
+            ToastNotificationsEnabled = !string.Equals(_store.GetAppSetting("toast_notifications_enabled"), "false", StringComparison.OrdinalIgnoreCase);
+            SkipBlockUnblockConfirmation = string.Equals(_store.GetAppSetting(DialogService.SkipBlockUnblockConfirmKey), "true", StringComparison.OrdinalIgnoreCase);
+            SelectedTheme = _configStore.LoadThemePreference();
+            GameAllowlistText = string.Join(", ", _sleepControl.Settings.GameFilters?.Allowlist ?? []);
+            GameIgnoreListText = string.Join(", ", _sleepControl.Settings.GameFilters?.IgnoreList ?? []);
+        }
+        finally
+        {
+            _isSuppressingSettingSaves = false;
+        }
+    }
+
+    private async Task RefreshTaskSchedulerStatusAsync()
+    {
+        try
+        {
+            var status = await _scheduler.QueryStatusAsync().ConfigureAwait(true);
+            IsStartWithWindowsEnabled = status.Exists;
+            if (!status.Exists)
+            {
+                ScheduledTaskStatusText = "Disabled — No scheduled task registered.";
+            }
+            else
+            {
+                var priv = status.RunsWithHighestPrivileges ? "Highest privileges" : "Standard user";
+                var limit = status.HasNoTimeLimit ? "No time limit" : "Limited runtime";
+                var match = status.MatchesExecutable(CurrentExecutablePath) ? "Matches current exe" : "Different exe path";
+                ScheduledTaskStatusText = $"Enabled — {status.RegisteredCommand} {status.RegisteredArguments} ({priv}, {limit}, {match})";
+            }
+        }
+        catch (Exception ex)
+        {
+            ScheduledTaskStatusText = $"Status check failed: {ex.Message}";
+        }
+    }
+
+    [RelayCommand]
+    private void SaveTimingSettings()
+    {
+        if (!int.TryParse(PollIntervalSecondsText.Trim(), out var pollSec) || pollSec < 5 || pollSec > 300)
+        {
+            _showFeedback("Poll interval must be a whole number between 5 and 300 seconds.", true);
+            return;
+        }
+
+        if (!int.TryParse(GraceBufferSecondsText.Trim(), out var graceSec) || graceSec < 0 || graceSec > 600)
+        {
+            _showFeedback("Grace buffer must be a whole number between 0 and 600 seconds.", true);
+            return;
+        }
+
+        if (!int.TryParse(SnapshotRetentionDaysText.Trim(), out var retentionDays) || retentionDays < 1 || retentionDays > 365)
+        {
+            _showFeedback("History retention must be a whole number between 1 and 365 days.", true);
+            return;
+        }
+
+        var now = DateTimeOffset.UtcNow;
+        _store.SetAppSetting("poll_interval_seconds", pollSec.ToString(), now);
+        _store.SetAppSetting("grace_buffer_seconds", graceSec.ToString(), now);
+        _store.SetAppSetting("snapshot_retention_days", retentionDays.ToString(), now);
+        _monitoring.ReloadRuntimeSettings();
+        _showFeedback($"Saved monitoring timing settings (poll {pollSec} s, grace {graceSec} s, retain {retentionDays} d).", false);
+    }
+
+    [RelayCommand]
+    private async Task ToggleStartWithWindowsAsync()
+    {
+        if (string.IsNullOrWhiteSpace(CurrentExecutablePath))
+        {
+            _showFeedback("Could not determine the current executable path.", true);
+            return;
+        }
+
+        var now = DateTimeOffset.UtcNow;
+        var current = await _scheduler.QueryStatusAsync().ConfigureAwait(true);
+
+        if (current.Exists)
+        {
+            var delCmd = CommandBuilder.BuildDeleteScheduledTask(TaskSchedulerService.TaskName);
+            if (!await _dialogService.ConfirmWriteCommandsAsync(
+                    "Disable Start with Windows",
+                    $"Remove the Windows Task Scheduler logon task '{TaskSchedulerService.TaskName}':",
+                    [CommandBuilder.FormatForLog(delCmd)],
+                    isStandardBlockOrUnblock: false,
+                    confirmButtonText: "Remove Task"))
+            {
+                OnPropertyChanged(nameof(IsStartWithWindowsEnabled));
+                return;
+            }
+
+            var delRes = await _scheduler.DeleteTaskAsync(ChangeInitiator.User, now).ConfigureAwait(true);
+            await RefreshAllAsync();
+            _showFeedback(delRes.Succeeded
+                ? "Removed 'Start with Windows' scheduled task."
+                : delRes.ErrorMessage ?? "Failed to remove scheduled task.",
+                !delRes.Succeeded);
+            return;
+        }
+
+        var userId = WindowsIdentity.GetCurrent().Name;
+        var extraWarning = IsDebugExecutable
+            ? "This executable is running from a bin\\Debug folder. Consider registering a Release build instead so the task path stays stable."
+            : null;
+        var previewCmd = $"schtasks /create /tn \"{TaskSchedulerService.TaskName}\" /xml \"<TempTaskXml: {CurrentExecutablePath} --tray>\" /f";
+
+        if (!await _dialogService.ConfirmWriteCommandsAsync(
+                "Enable Start with Windows",
+                $"Create Windows Task Scheduler logon task '{TaskSchedulerService.TaskName}' (Run with highest privileges, no time limit, --tray):",
+                [previewCmd],
+                isStandardBlockOrUnblock: false,
+                extraWarning: extraWarning,
+                confirmButtonText: "Create Task"))
+        {
+            OnPropertyChanged(nameof(IsStartWithWindowsEnabled));
+            return;
+        }
+
+        var createRes = await _scheduler.CreateOrUpdateTaskAsync(CurrentExecutablePath, userId, ChangeInitiator.User, now)
+            .ConfigureAwait(true);
+        await RefreshAllAsync();
+        _showFeedback(createRes.Succeeded
+            ? $"Enabled 'Start with Windows' for {CurrentExecutablePath} --tray."
+            : createRes.ErrorMessage ?? "Failed to create scheduled task.",
+            !createRes.Succeeded);
+    }
+
+    [RelayCommand]
+    private async Task RevertAllManagedChangesAsync()
+    {
+        var plan = _revertAllService.PreviewRevertAll();
+        if (plan.Steps.Count == 0)
+        {
+            var note = plan.SkippedLockedKeys.Count > 0
+                ? $" Locked Ethernet Wake-on-LAN settings ({string.Join(", ", plan.SkippedLockedKeys)}) were preserved."
+                : string.Empty;
+            _showFeedback($"No revertible WakeGuard-managed changes are currently active.{note}", false);
+            return;
+        }
+
+        var commands = plan.Steps.Select(s => CommandBuilder.FormatForLog(s.Command)).ToList();
+        if (plan.Steps.Any(s => s.ActionType == ChangeActionType.PowerSettingReverted))
+        {
+            commands.Add(CommandBuilder.FormatForLog(CommandBuilder.BuildActivateCurrentScheme()));
+        }
+
+        var warning = plan.SkippedLockedKeys.Count > 0
+            ? $"Locked Ethernet Wake-on-LAN settings ({string.Join(", ", plan.SkippedLockedKeys)}) will NOT be touched."
+            : "Locked Ethernet Wake-on-LAN settings (*WakeOnMagicPacket and S5WakeOnLan) are never modified.";
+
+        if (!await _dialogService.ConfirmWriteCommandsAsync(
+                $"Revert All Managed Changes ({plan.Steps.Count} step(s))",
+                "Execute every managed revert below in strict reverse chronological order with read-back verification:",
+                commands,
+                isStandardBlockOrUnblock: false,
+                extraWarning: warning,
+                confirmButtonText: "Revert All"))
+        {
+            return;
+        }
+
+        var result = await _revertAllService.ExecuteRevertAllAsync(
+            DateTimeOffset.UtcNow,
+            readBackVerifier: VerifyRevertStepAsync).ConfigureAwait(true);
+
+        await RefreshAllAsync();
+        _onStateMutated();
+        await _monitoring.TriggerRefreshAsync(forceOverrideRefresh: true);
+
+        if (result.FailedCount > 0)
+        {
+            _showFeedback(
+                $"Revert All completed with errors: {result.SucceededCount}/{result.TotalPlanned} succeeded, {result.FailedCount} failed ({result.Errors.FirstOrDefault()}).",
+                true);
+        }
+        else
+        {
+            _showFeedback(
+                $"Revert All verified: reverted {result.SucceededCount} change(s) in reverse order (locked WoL settings untouched).",
+                false);
+        }
+    }
+
+    private async Task<(bool Verified, string? ObservedValue)> VerifyRevertStepAsync(RevertStep step, CancellationToken ct)
+    {
+        switch (step.ActionType)
+        {
+            case ChangeActionType.OverrideRemoved when step.EntityId is { } eid:
+            {
+                var ovRes = await _runner.RunAsync(CommandBuilder.BuildQueryOverrides(), ct).ConfigureAwait(false);
+                if (!ovRes.IsSuccess) return (false, "powercfg /requestsoverride failed");
+                var live = _overridesParser.Parse(ovRes.StandardOutput);
+                var targetName = step.Command.Arguments.Count >= 3 ? step.Command.Arguments[2] : string.Empty;
+                var stillExists = live.Any(o => string.Equals(o.RawCallerName.Trim(), targetName.Trim(), StringComparison.OrdinalIgnoreCase));
+                return (!stillExists, stillExists ? "still present" : "removed");
+            }
+
+            case ChangeActionType.PowerSettingReverted when !string.IsNullOrWhiteSpace(step.SettingKey):
+            {
+                var setting = _store.GetManagedSettingByKey(step.SettingKey);
+                if (setting is null || !PowerSettingsDriftAnalyzer.TryParseScope(setting.ScopeId, out var planGuid, out var isAc, out var sg))
+                {
+                    return (true, step.NewValue);
+                }
+                var live = isAc
+                    ? _planValueReader.ReadAcValue(planGuid, PowerBroadcastConstants.GuidSleepSubgroup, sg)
+                    : _planValueReader.ReadDcValue(planGuid, PowerBroadcastConstants.GuidSleepSubgroup, sg);
+                var obs = live?.ToString();
+                return (string.Equals(obs, step.NewValue?.Trim(), StringComparison.OrdinalIgnoreCase), obs);
+            }
+
+            case ChangeActionType.DeviceWakeChanged when !string.IsNullOrWhiteSpace(step.SettingKey):
+            {
+                var setting = _store.GetManagedSettingByKey(step.SettingKey);
+                if (setting is null) return (true, step.NewValue);
+                var res = await _runner.RunAsync(CommandBuilder.BuildQueryWakeArmedDevices(), ct).ConfigureAwait(false);
+                if (!res.IsSuccess) return (false, "devicequery failed");
+                var armed = WindowsPowerSettingsInspector.ParseWakeArmedDevices(res.StandardOutput);
+                var obs = armed.Any(d => string.Equals(d.Trim(), setting.ScopeId.Trim(), StringComparison.OrdinalIgnoreCase))
+                    ? "armed"
+                    : "disabled";
+                return (string.Equals(obs, step.NewValue?.Trim(), StringComparison.OrdinalIgnoreCase), obs);
+            }
+
+            case ChangeActionType.NicPropertyChanged when !string.IsNullOrWhiteSpace(step.SettingKey):
+            {
+                var setting = _store.GetManagedSettingByKey(step.SettingKey);
+                if (setting is null) return (true, step.NewValue);
+                var parts = setting.ScopeId.Split('|', 2);
+                if (parts.Length != 2) return (true, step.NewValue);
+                var res = await _runner.RunAsync(CommandBuilder.BuildQueryNicWakeProperties(), ct).ConfigureAwait(false);
+                if (!res.IsSuccess) return (false, "Get-NetAdapterAdvancedProperty failed");
+                var nics = WindowsPowerSettingsInspector.ParseNicWakePropertiesJson(res.StandardOutput);
+                var match = nics.FirstOrDefault(n =>
+                    string.Equals(n.RegistryKeyword.Trim(), parts[1].Trim(), StringComparison.OrdinalIgnoreCase)
+                    && (string.Equals(n.AdapterName, parts[0], StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(n.InterfaceDescription, parts[0], StringComparison.OrdinalIgnoreCase)
+                        || n.AdapterName.Contains(parts[0], StringComparison.OrdinalIgnoreCase)
+                        || n.InterfaceDescription.Contains(parts[0], StringComparison.OrdinalIgnoreCase)));
+                return (string.Equals(match?.CurrentValue?.Trim(), step.NewValue?.Trim(), StringComparison.OrdinalIgnoreCase), match?.CurrentValue);
+            }
+
+            case ChangeActionType.ScheduledTaskRemoved:
+            {
+                var status = await _scheduler.QueryStatusAsync(ct).ConfigureAwait(false);
+                return (!status.Exists, status.Exists ? "still exists" : "removed");
+            }
+
+            default:
+                return (true, step.NewValue);
+        }
+    }
+
+    [RelayCommand]
+    private async Task ExportStateJsonAsync()
+    {
+        var path = await _dialogService.PickSaveFileAsync(
+            "Export WakeGuard Managed State",
+            $"wakeguard-state-{DateTime.Now:yyyyMMdd-HHmm}.json",
+            "json",
+            "JSON files");
+        if (string.IsNullOrWhiteSpace(path)) return;
+
+        try
+        {
+            var json = _stateExportService.ExportToJson(DateTimeOffset.UtcNow);
+            await File.WriteAllTextAsync(path, json);
+            _showFeedback($"Exported WakeGuard managed state to {path}", false);
+        }
+        catch (Exception ex)
+        {
+            _showFeedback($"Export failed: {ex.Message}", true);
+        }
+    }
+
+    [RelayCommand]
+    private async Task ImportStateJsonAsync()
+    {
+        var path = await _dialogService.PickOpenJsonFileAsync("Import WakeGuard State Backup JSON");
+        if (string.IsNullOrWhiteSpace(path)) return;
+
+        try
+        {
+            var json = await File.ReadAllTextAsync(path);
+            var res = _stateExportService.ImportFromJson(json, DateTimeOffset.UtcNow);
+            ReloadChangeLogAndSettingsFromStore();
+            _monitoring.ReloadRuntimeSettings();
+            _onStateMutated();
+            _showFeedback(
+                $"Imported {res.EntitiesImported} entity(ies), {res.ManagedSettingsImported} setting(s), {res.ExternalNotesImported} note(s).",
+                false);
+        }
+        catch (Exception ex)
+        {
+            _showFeedback($"Import failed: {ex.Message}", true);
+        }
+    }
+
+    [RelayCommand]
+    private async Task ImportSeedFileAsync()
+    {
+        var path = await _dialogService.PickOpenJsonFileAsync("Import WakeGuard seed.json Profile");
+        if (string.IsNullOrWhiteSpace(path)) return;
+
+        var loaded = _seedLoader.LoadFromFile(path);
+        if (!loaded.Found || loaded.Profile is null)
+        {
+            _showFeedback(loaded.ErrorMessage ?? "Could not read seed file.", true);
+            return;
+        }
+
+        var ovRes = await _runner.RunAsync(CommandBuilder.BuildQueryOverrides()).ConfigureAwait(true);
+        var liveOv = ovRes.IsSuccess ? _overridesParser.Parse(ovRes.StandardOutput) : [];
+        var snap = await Task.Run(() => _inspector.InspectAsync()).ConfigureAwait(true);
+        var lookup = WindowsPowerSettingsInspector.BuildLiveSettingLookup(snap, loaded.Profile.ManagedPowerSettings);
+        var report = _seedReconciliation.Preview(loaded.Profile, liveOv, lookup);
+
+        var summary =
+            $"Seed '{loaded.Profile.ProfileName ?? Path.GetFileName(path)}' reconciled against Windows:\n" +
+            $"- {report.Overrides.Count} override(s), {report.Settings.Count} power/wake setting(s), {report.ExternalNotes.Count} note(s)\n" +
+            $"- Status: {report.FoundCount} Found, {report.DriftedCount} Drifted, {report.MissingCount} Missing\n\n" +
+            "Import into WakeGuard SQLite? (Windows settings are not modified until you click Re-apply.)";
+
+        if (!await _dialogService.ConfirmWriteCommandsAsync(
+                "Import External Seed Profile",
+                summary,
+                [$"# Read-only SQLite import from {path}"],
+                isStandardBlockOrUnblock: false,
+                confirmButtonText: "Import Seed"))
+        {
+            return;
+        }
+
+        var imported = _seedReconciliation.ApplyImport(report, DateTimeOffset.UtcNow, ChangeInitiator.SeedImport);
+        ReloadChangeLogAndSettingsFromStore();
+        _onStateMutated();
+        _showFeedback(
+            imported.AlreadyImported
+                ? "Seed profile matched existing managed records (reconciliation status refreshed)."
+                : $"Imported {imported.EntitiesImported} entity(ies), {imported.SettingsImported} setting(s), {imported.NotesImported} note(s).",
+            false);
+    }
+
+    [RelayCommand]
+    private async Task RunOnboardingWizardAsync()
+    {
+        var dlg = _createOnboardingDialog();
+        if (_dialogService.PrimaryWindow is { IsVisible: true } owner)
+        {
+            await dlg.ShowDialog<bool>(owner);
+        }
+        else
+        {
+            dlg.Show();
+        }
+        await RefreshAllAsync();
+        _onStateMutated();
+    }
+}

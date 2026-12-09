@@ -1,0 +1,443 @@
+namespace WakeGuard.Core.Models;
+
+public enum SleepControlMode
+{
+    MonitorOnly = 0,
+    KeepAwake = 1,
+    AutoSleep = 2,
+    Heuristic = 3
+}
+
+public enum KeepAwakeRuleMatchMode
+{
+    Any = 0,
+    All = 1
+}
+
+public enum KeepAwakeTimerKind
+{
+    Duration = 0,
+    TargetDateTime = 1
+}
+
+public enum PowerCompletionAction
+{
+    MonitorOnly = 0,
+    SwitchToAutoSleep = 1,
+    TurnOffDisplays = 2,
+    Sleep = 3,
+    Hibernate = 4,
+    LockPc = 5,
+    ShutDown = 6,
+    Restart = 7,
+    LogOff = 8,
+    SwitchToHeuristic = 9
+}
+
+public enum StartupKeepAwakeMode
+{
+    AlwaysMonitorOnly = 0,
+    AutoStartKeepAwake = 1,
+    RestoreHeuristic = 2
+}
+
+public enum HeuristicSensitivity
+{
+    Conservative = 0,
+    Balanced = 1,
+    Responsive = 2
+}
+
+public enum HeuristicPhase
+{
+    Disarmed = 0,
+    ActiveUse = 1,
+    BackgroundWork = 2,
+    QuietObservation = 3,
+    DisplayDimmed = 4,
+    PreSleepCountdown = 5
+}
+
+public enum SignalReliabilityStatus
+{
+    WarmingUp = 0,
+    Active = 1,
+    DownWeighted = 2,
+    Pruned = 3,
+    Unavailable = 4
+}
+
+public enum GameDetectionLayer
+{
+    None = 0,
+    ExclusiveFullscreen = 1,
+    BorderlessWindowed = 2,
+    LibraryPathOrLauncher = 3,
+    UserAllowlist = 4,
+    KnownGame = 5,
+    GameFolder = 6,
+    Launcher = 7
+}
+
+public sealed record GameDetectionSnapshot(
+    bool IsGameDetected,
+    bool IsInAltTabGrace,
+    GameDetectionLayer MatchedLayer,
+    string? ProcessName,
+    string? WindowTitle,
+    string? MatchedRuleReason,
+    bool IsExclusiveOrBorderless,
+    int ProcessId = 0);
+
+public sealed record RemoteSessionSnapshot(
+    bool IsRdpSessionActive,
+    string? SessionProtocol,
+    string? ClientName,
+    int ActiveRdpSessionCount = 0);
+
+public sealed class GameFilterLists
+{
+    public List<string> Allowlist { get; set; } = [];
+    public List<string> IgnoreList { get; set; } = [];
+}
+
+public enum MitigationKind
+{
+    SoftStuckRequest = 0,
+    TemporaryRequestOverride = 1,
+    SoftGhostWakeAlert = 2,
+    TemporaryWakeArmDisable = 3
+}
+
+public enum MitigationState
+{
+    Active = 0,
+    Probing = 1,
+    Cleared = 2,
+    RevertedByUser = 3
+}
+
+public enum HeuristicMitigationEventKind
+{
+    GhostWakeDetected = 0,
+    MitigationApplied = 1,
+    TemporarySystemMitigationRequested = 2,
+    ProbeStarted = 3,
+    ProbeRecovered = 4,
+    ProbeReMitigated = 5,
+    MitigationExpired = 6,
+    MitigationBlockedByWolLock = 7
+}
+
+public sealed record ExternalRequestInfo(
+    string CallerName,
+    PowerRequestTypeFlags RequestFlags,
+    bool IsExplicitlyAllowed,
+    CallerType CallerType = CallerType.Process,
+    string? CanonicalKey = null,
+    string? RawCallerName = null,
+    string? Reason = null,
+    bool IsSilentAudioDriverRequest = false);
+
+public sealed class GhostWakeIncident
+{
+    public DateTimeOffset WakeTimeUtc { get; set; }
+    public string CanonicalWakeSource { get; set; } = string.Empty;
+    public string RawWakeSource { get; set; } = string.Empty;
+    public string EvidenceSummary { get; set; } = string.Empty;
+}
+
+public sealed class TemporaryMitigationRecord
+{
+    public string MitigationId { get; set; } = string.Empty;
+    public MitigationKind Kind { get; set; }
+    public MitigationState State { get; set; }
+    public string TargetName { get; set; } = string.Empty;
+    public string CanonicalKey { get; set; } = string.Empty;
+    public string RawTargetName { get; set; } = string.Empty;
+    public CallerType CallerType { get; set; } = CallerType.Process;
+    public PowerRequestTypeFlags MitigatedRequestFlags { get; set; } = PowerRequestTypeFlags.None;
+    public string? PreviousSystemState { get; set; }
+    public DateTimeOffset CreatedUtc { get; set; }
+    public DateTimeOffset ExpiresUtc { get; set; }
+    public DateTimeOffset? ProbeStartedUtc { get; set; }
+    public DateTimeOffset? ProbeEndsUtc { get; set; }
+    public int RepeatCount { get; set; } = 1;
+    public string EvidenceSummary { get; set; } = string.Empty;
+}
+
+public sealed class HeuristicMitigationStoreState
+{
+    public List<GhostWakeIncident> GhostWakeIncidents { get; set; } = [];
+    public List<TemporaryMitigationRecord> ActiveMitigations { get; set; } = [];
+    public HashSet<string> AlwaysAllowedKeys { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+}
+
+public sealed record HeuristicMitigationEvent(
+    HeuristicMitigationEventKind EventKind,
+    TemporaryMitigationRecord? Mitigation,
+    GhostWakeIncident? GhostWake,
+    string Summary,
+    string Evidence);
+
+public enum IdleInputFilter
+{
+    Off = 0,
+    KeyboardOrMouse = 1,
+    KeyboardOnly = 2,
+    MouseOnly = 3
+}
+
+public sealed class KeepAwakeConfig
+{
+    public bool BlockSleep { get; set; } = true;
+    public bool BlockDisplay { get; set; } = true;
+    public bool BlockInteractiveShutdown { get; set; } = false;
+
+    public KeepAwakeRuleMatchMode MatchMode { get; set; } = KeepAwakeRuleMatchMode.Any;
+
+    public bool TimerEnabled { get; set; } = false;
+    public KeepAwakeTimerKind TimerKind { get; set; } = KeepAwakeTimerKind.Duration;
+    public int TimerDurationMinutes { get; set; } = 60;
+    public DateTimeOffset? TargetDateTimeLocal { get; set; }
+
+    public bool CpuRuleEnabled { get; set; } = false;
+    public int CpuThresholdPercent { get; set; } = 10;
+    public int CpuSustainMinutes { get; set; } = 5;
+
+    public bool NetworkRuleEnabled { get; set; } = false;
+    public int NetworkThresholdKBps { get; set; } = 100;
+    public int NetworkSustainMinutes { get; set; } = 5;
+    /// <summary>Empty string monitors all active non-loopback network adapters combined.</summary>
+    public string NetworkAdapterName { get; set; } = string.Empty;
+
+    public bool ProcessRuleEnabled { get; set; } = false;
+    public string TargetProcessName { get; set; } = string.Empty;
+
+    public bool BatteryRuleEnabled { get; set; } = false;
+    public int BatteryThresholdPercent { get; set; } = 20;
+
+    public PowerCompletionAction CompletionAction { get; set; } = PowerCompletionAction.MonitorOnly;
+
+    public StartupKeepAwakeMode StartupMode { get; set; } = StartupKeepAwakeMode.AlwaysMonitorOnly;
+    /// <summary>0 means indefinite.</summary>
+    public int StartupDurationMinutes { get; set; } = 60;
+
+    public bool AutoStartOnWake { get; set; } = false;
+    /// <summary>0 means indefinite.</summary>
+    public int WakeDurationMinutes { get; set; } = 60;
+}
+
+public sealed class AutoSleepConfig
+{
+    public IdleInputFilter DisplayIdleFilter { get; set; } = IdleInputFilter.Off;
+    public int DisplayIdleMinutes { get; set; } = 5;
+
+    public IdleInputFilter SleepIdleFilter { get; set; } = IdleInputFilter.KeyboardOrMouse;
+    public int SleepIdleMinutes { get; set; } = 15;
+    public PowerCompletionAction SleepAction { get; set; } = PowerCompletionAction.Sleep;
+
+    public int PreSleepWarningSeconds { get; set; } = 30;
+    public int MouseJitterTolerancePx { get; set; } = 12;
+    public bool RespectXInputControllers { get; set; } = true;
+    public bool PauseDuringAudioPlayback { get; set; } = true;
+    public int AudioGraceHoldSeconds { get; set; } = 15;
+    public bool PauseDuringFullscreenApp { get; set; } = true;
+    public bool RespectActivePowerRequests { get; set; } = true;
+
+    public bool AutoPowerPlanSwitchEnabled { get; set; } = false;
+    public string ActivePowerPlanGuid { get; set; } = string.Empty;
+    public string IdlePowerPlanGuid { get; set; } = string.Empty;
+    public int PowerPlanIdleMinutes { get; set; } = 5;
+    public bool RestorePreviousPlanOnDisarm { get; set; } = true;
+
+    public bool EnableGameDetection { get; set; } = true;
+    public bool EnableUnattendedGameFallback { get; set; } = true;
+    public int UnattendedGameFallbackMinutes { get; set; } = 60;
+    public int GameAltTabGraceSeconds { get; set; } = 75;
+    public bool RespectActiveRdpSession { get; set; } = true;
+    public int RdpIdleFallbackMinutes { get; set; } = 0;
+}
+
+public sealed class HeuristicConfig
+{
+    public HeuristicSensitivity Sensitivity { get; set; } = HeuristicSensitivity.Conservative;
+    public PowerCompletionAction SleepAction { get; set; } = PowerCompletionAction.Sleep;
+    public int PreSleepWarningSeconds { get; set; } = 30;
+    public bool AllowDisplayOffDuringBackgroundWork { get; set; } = true;
+    public bool TurnOffDisplaysBeforeSleep { get; set; } = true;
+    public int MouseJitterTolerancePx { get; set; } = 12;
+    public int StuckRequestThresholdMinutes { get; set; } = 45;
+    public int StuckDisplayRequestThresholdMinutes { get; set; } = 60;
+    public bool DownWeightStuckNonAllowedRequests { get; set; } = true;
+    public int GhostWakeObservationMinutes { get; set; } = 4;
+    public int RepeatGhostWakeThreshold { get; set; } = 2;
+    public int RepeatGhostWakeWindowDays { get; set; } = 7;
+    public bool EnableTemporarySystemMitigations { get; set; } = false;
+    public int MitigationTtlHours { get; set; } = 24;
+    public int MitigationProbeWindowMinutes { get; set; } = 15;
+    public bool EnableGpuSignal { get; set; } = true;
+    public bool EnableDiskIoSignal { get; set; } = true;
+
+    public bool EnableGameDetection { get; set; } = true;
+    public int UnattendedGameFallbackMinutes { get; set; } = 60;
+    public int GameAltTabGraceSeconds { get; set; } = 75;
+    public bool RespectActiveRdpSession { get; set; } = true;
+    public int RdpIdleFallbackMinutes { get; set; } = 0;
+
+    public int CustomQuietMinutesAc { get; set; } = 0;
+    public int CustomQuietMinutesBattery { get; set; } = 0;
+    public int PostGhostWakeFastSleepMinutes { get; set; } = 2;
+    public int LowBatteryForceSleepPercent { get; set; } = 12;
+    public bool EnableAdaptiveRoutineLearning { get; set; } = true;
+}
+
+public sealed class SleepControlSettings
+{
+    public SleepControlMode Mode { get; set; } = SleepControlMode.MonitorOnly;
+    public KeepAwakeConfig KeepAwake { get; set; } = new();
+    public AutoSleepConfig AutoSleep { get; set; } = new();
+    public HeuristicConfig Heuristic { get; set; } = new();
+    public GameFilterLists GameFilters { get; set; } = new();
+    public int PowerActionCountdownSeconds { get; set; } = 15;
+}
+
+public sealed record SystemTelemetrySnapshot(
+    DateTimeOffset SampledUtc,
+    double CpuUsagePercent,
+    double TotalNetworkKBps,
+    IReadOnlyDictionary<string, double> AdapterNetworkKBps,
+    bool HasBattery,
+    bool IsOnBattery,
+    int BatteryPercent,
+    IReadOnlySet<string> RunningProcessNames,
+    TimeSpan RawLastInputIdle,
+    TimeSpan KeyboardIdle,
+    TimeSpan MouseIdle,
+    TimeSpan ControllerIdle,
+    bool HasConnectedController,
+    int CursorX,
+    int CursorY,
+    double LastCursorDeltaPx,
+    bool LastMouseMoveIgnoredAsJitter,
+    IReadOnlyList<string> ActiveAudioPlaybackApps,
+    double MaxAudioPeakLevel,
+    bool IsFullscreenAppActive,
+    string? FullscreenAppName,
+    string UserNotificationStateText,
+    bool HasActiveExternalBlockingRequests,
+    IReadOnlyList<string> ActiveExternalRequestCallers,
+    Guid? ActivePowerPlanGuid,
+    string ActivePowerPlanName,
+    double GpuUsagePercent = 0,
+    bool IsGpuTelemetryAvailable = false,
+    double DiskIoMBps = 0,
+    bool IsDiskTelemetryAvailable = false,
+    IReadOnlyList<ExternalRequestInfo>? ExternalRequests = null,
+    GameDetectionSnapshot? GameDetection = null,
+    RemoteSessionSnapshot? RemoteSession = null,
+    IReadOnlyList<string>? ActiveMicCaptureApps = null,
+    int? ActivePowerPlanSleepTimeoutSeconds = null,
+    int? ActivePowerPlanDisplayTimeoutSeconds = null,
+    string? TopCpuProcessName = null,
+    IReadOnlyList<string>? ActiveWebcamApps = null,
+    bool IsSessionLocked = false,
+    double GpuVideoDecodePercent = 0,
+    string? ForegroundAppName = null,
+    DisplayState DisplayPowerState = DisplayState.On);
+
+public sealed record HeuristicSignalScore(
+    string SignalKey,
+    string DisplayName,
+    string CurrentReadingText,
+    string BaselineText,
+    double ActivityScore,
+    double ReliabilityWeight,
+    double EffectiveContribution,
+    SignalReliabilityStatus Status,
+    bool IsRelativeSurge,
+    string ReasonText,
+    double QuietSampleMinutes = 0,
+    double QuietTargetMinutes = 20.0,
+    double WorkSampleMinutes = 0,
+    string? WorkAverageText = null,
+    string? EffectiveThresholdText = null);
+
+public sealed record HeuristicEvaluationResult(
+    HeuristicPhase Phase,
+    bool ShouldHoldSystemAwake,
+    bool ShouldTurnOffDisplays,
+    bool ShouldTriggerSleepWarning,
+    double CompositeWorkScore,
+    double HoldThreshold,
+    double ReleaseThreshold,
+    TimeSpan QuietElapsed,
+    TimeSpan QuietTarget,
+    TimeSpan? DisplayOffRemaining,
+    TimeSpan? SleepRemaining,
+    bool IsWarmingUp,
+    int BaselineMaturityPercent,
+    string PlainEnglishSummary,
+    string HoldOrQuietReason,
+    string? StuckExternalRequestNote,
+    string? AllowedExternalRequestNote,
+    IReadOnlyList<HeuristicSignalScore> Signals,
+    IReadOnlyList<string> AdaptationEvents,
+    IReadOnlyList<TemporaryMitigationRecord>? ActiveMitigations = null,
+    IReadOnlyList<GhostWakeIncident>? RecentGhostWakes = null,
+    string? PostWakeObservationNote = null,
+    IReadOnlyList<HeuristicMitigationEvent>? MitigationEvents = null,
+    bool IsUnattendedGameFallbackActive = false,
+    string? GameStatusNote = null,
+    string? RdpStatusNote = null,
+    string? PowerPlanConflictNote = null,
+    double SessionExtraPatienceMinutes = 0,
+    string? TopWorkProcessHint = null,
+    bool IsGhostWakeFastSleepActive = false,
+    bool IsLowBatterySafetyOverrideActive = false,
+    string? RoutineWindowNote = null,
+    bool IsPostJobCooldownActive = false,
+    bool IsOsMaintenanceDampened = false,
+    string ActivityContextLabel = "Quiet Idle",
+    bool IsLearningQuietBaselineNow = false);
+
+public sealed record RuleEvaluationDetail(
+    string RuleName,
+    bool IsEnabled,
+    bool IsSatisfied,
+    string CurrentReadingText,
+    string ThresholdText,
+    string SustainProgressText,
+    string HoldingReasonText);
+
+public sealed record KeepAwakeEvaluationResult(
+    bool ShouldRelease,
+    TimeSpan? RemainingTimer,
+    IReadOnlyList<RuleEvaluationDetail> RuleDetails,
+    string SummaryStatusText,
+    string HoldingExplanationText);
+
+public sealed record AutoSleepEvaluationResult(
+    bool ShouldTurnOffDisplays,
+    bool ShouldTriggerSleepWarning,
+    TimeSpan? DisplayIdleElapsed,
+    TimeSpan? DisplayRemaining,
+    TimeSpan? SleepIdleElapsed,
+    TimeSpan? SleepRemaining,
+    string EffectiveInputSourceText,
+    string? SuppressedByReason,
+    Guid? DesiredPowerPlanGuid,
+    string SummaryStatusText,
+    bool IsUnattendedGameFallbackActive = false,
+    string? GameStatusNote = null,
+    string? RdpStatusNote = null,
+    string? PowerPlanConflictNote = null,
+    double SessionExtraPatienceMinutes = 0,
+    string? TopWorkProcessHint = null,
+    bool IsGhostWakeFastSleepActive = false,
+    bool IsLowBatterySafetyOverrideActive = false,
+    string? RoutineWindowNote = null,
+    bool IsPostJobCooldownActive = false,
+    bool IsOsMaintenanceDampened = false,
+    string ActivityContextLabel = "Quiet Idle",
+    bool IsLearningQuietBaselineNow = false);

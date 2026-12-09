@@ -1,0 +1,113 @@
+<Window
+    x:Class="WakeGuard.App.Views.WriteConfirmationDialog"
+    xmlns="https://github.com/avaloniaui"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    x:CompileBindings="True"
+    x:DataType="x:Object"
+    Classes="app-window"
+    Title="Confirm Power Configuration Change"
+    Icon="avares://WakeGuard.App/Assets/WakeGuard.ico"
+    Width="580"
+    SizeToContent="Height"
+    WindowStartupLocation="CenterOwner"
+    CanResize="False"
+    ShowInTaskbar="False"
+    ExtendClientAreaToDecorationsHint="True"
+    ExtendClientAreaTitleBarHeightHint="0"
+    WindowDecorations="BorderOnly">
+    <Grid RowDefinitions="32,*">
+        <Border
+            Grid.Row="0"
+            Classes="title-surface"
+            BorderBrush="{DynamicResource TitleBorderBrush}"
+            BorderThickness="0,0,0,1"
+            PointerPressed="OnTitleBarPointerPressed">
+            <Grid ColumnDefinitions="*,Auto">
+                <TextBlock
+                    Margin="12,0,0,0"
+                    VerticalAlignment="Center"
+                    FontSize="12"
+                    FontWeight="SemiBold"
+                    Foreground="{DynamicResource TextSecondaryBrush}"
+                    Text="Confirm Power Configuration Change" />
+                <Button
+                    Grid.Column="1"
+                    Theme="{StaticResource CaptionButton}"
+                    Classes="close"
+                    Content="&#x2715;"
+                    Click="OnCancelClick" />
+            </Grid>
+        </Border>
+
+        <Border Grid.Row="1" Classes="card" CornerRadius="0" BorderThickness="0" Padding="18">
+            <StackPanel>
+                <TextBlock
+                    x:Name="HeaderText"
+                    FontSize="15.5"
+                    FontWeight="SemiBold"
+                    Foreground="{DynamicResource TextPrimaryBrush}"
+                    TextWrapping="Wrap" />
+
+                <TextBlock
+                    x:Name="DescriptionText"
+                    Margin="0,6,0,10"
+                    FontSize="12.5"
+                    Foreground="{DynamicResource TextSecondaryBrush}"
+                    TextWrapping="Wrap" />
+
+                <Border
+                    x:Name="WarningBanner"
+                    Margin="0,0,0,10"
+                    Padding="10,8"
+                    CornerRadius="6"
+                    Background="{DynamicResource StatusWarnBgBrush}"
+                    BorderBrush="{DynamicResource StatusWarnBrush}"
+                    BorderThickness="1"
+                    IsVisible="False">
+                    <TextBlock
+                        x:Name="WarningText"
+                        Foreground="{DynamicResource StatusWarnBrush}"
+                        FontSize="12"
+                        TextWrapping="Wrap" />
+                </Border>
+
+                <StackPanel Spacing="4">
+                    <TextBlock
+                        Text="Exact command(s) to execute:"
+                        FontSize="11.5"
+                        Foreground="{DynamicResource TextMutedBrush}" />
+                    <TextBox
+                        x:Name="CommandsTextBox"
+                        Theme="{StaticResource MonospacePreviewBox}"
+                        MaxHeight="160" />
+                </StackPanel>
+
+                <CheckBox
+                    x:Name="DontAskAgainCheckBox"
+                    Margin="0,12,0,0"
+                    Content="Don't ask again for block/unblock"
+                    IsVisible="False" />
+
+                <StackPanel
+                    Margin="0,16,0,0"
+                    Orientation="Horizontal"
+                    HorizontalAlignment="Right"
+                    Spacing="8">
+                    <Button
+                        Content="Cancel"
+                        Theme="{StaticResource SecondaryButton}"
+                        IsCancel="True"
+                        MinWidth="90"
+                        Click="OnCancelClick" />
+                    <Button
+                        x:Name="ConfirmButton"
+                        Content="Execute"
+                        Theme="{StaticResource AccentButton}"
+                        IsDefault="True"
+                        MinWidth="105"
+                        Click="OnConfirmClick" />
+                </StackPanel>
+            </StackPanel>
+        </Border>
+    </Grid>
+</Window>

@@ -1,0 +1,371 @@
+<UserControl
+    x:Class="WakeGuard.App.Views.TimelineView"
+    xmlns="https://github.com/avaloniaui"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:vm="using:WakeGuard.App.ViewModels"
+    xmlns:controls="using:WakeGuard.App.Controls"
+    xmlns:svc="using:WakeGuard.App.Services"
+    xmlns:conv="using:WakeGuard.App.Converters"
+    x:CompileBindings="True"
+    x:DataType="vm:TimelineViewModel"
+    Classes="window-surface">
+    <Grid Margin="22,18,22,22" RowDefinitions="Auto,Auto,Auto,Auto,Auto,*">
+        <!-- Header & Ghost Actions -->
+        <Grid Grid.Row="0" ColumnDefinitions="*,Auto" ColumnSpacing="12" Margin="0,0,0,10">
+            <StackPanel Grid.Column="0" Spacing="2">
+                <TextBlock Classes="page-title" Text="Sleep Timeline" />
+                <TextBlock
+                    Classes="tnum card-subtitle"
+                    Text="{Binding DaySummaryText}" />
+            </StackPanel>
+
+            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                <StackPanel
+                    Orientation="Horizontal"
+                    Spacing="6"
+                    VerticalAlignment="Center"
+                    Margin="0,0,6,0"
+                    IsVisible="{Binding IsLoading}">
+                    <TextBlock Text="Querying..." FontSize="12" Foreground="{DynamicResource AccentTextBrush}" VerticalAlignment="Center" />
+                    <ProgressBar IsIndeterminate="True" Width="64" Height="4" VerticalAlignment="Center" />
+                </StackPanel>
+
+                <Button
+                    Content="Refresh"
+                    Theme="{StaticResource GhostButton}"
+                    Command="{Binding RefreshCommand}"
+                    ToolTip.Tip="Re-query Windows sleep/wake event logs for the selected date." />
+                <Button
+                    Content="Export CSV"
+                    Theme="{StaticResource GhostButton}"
+                    Command="{Binding ExportCsvCommand}"
+                    ToolTip.Tip="Export the filtered timeline entries to a CSV file." />
+                <Button
+                    Content="{Binding DetailPanelToggleLabel}"
+                    Theme="{StaticResource GhostButton}"
+                    Command="{Binding ToggleDetailPanelCommand}"
+                    ToolTip.Tip="Show or hide Event Technical Details on the right." />
+            </StackPanel>
+        </Grid>
+
+        <!-- Date Navigation & Technical View Toggle -->
+        <Grid Grid.Row="1" ColumnDefinitions="Auto,*,Auto" ColumnSpacing="10" Margin="0,0,0,8">
+            <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                <Button
+                    Content="&#x25C0; Prev"
+                    Theme="{StaticResource SecondaryButton}"
+                    Command="{Binding PrevDayCommand}"
+                    ToolTip.Tip="View the previous day's sleep and wake events." />
+                <CalendarDatePicker
+                    SelectedDate="{Binding SelectedDate}"
+                    Width="136"
+                    ToolTip.Tip="Pick a calendar day to inspect." />
+                <Button
+                    Content="Next &#x25B6;"
+                    Theme="{StaticResource SecondaryButton}"
+                    Command="{Binding NextDayCommand}"
+                    ToolTip.Tip="View the next day's sleep and wake events." />
+                <Button
+                    Content="Today"
+                    Theme="{StaticResource SecondaryButton}"
+                    Command="{Binding TodayCommand}"
+                    ToolTip.Tip="Jump back to today's timeline and reload." />
+            </StackPanel>
+
+            <Button
+                Grid.Column="2"
+                Theme="{StaticResource ChipButton}"
+                Classes.on="{Binding IsTechnicalView}"
+                Content="Technical View"
+                Command="{Binding ToggleTechnicalViewCommand}"
+                VerticalAlignment="Center"
+                ToolTip.Tip="Switch between plain-English summaries and raw Windows Event Log entries." />
+        </Grid>
+
+        <!-- Category Chip Filters -->
+        <WrapPanel Grid.Row="2" Orientation="Horizontal" Margin="0,0,0,10">
+            <Button
+                Theme="{StaticResource ChipButton}"
+                Classes.on="{Binding IsFilterAll}"
+                Content="All"
+                Command="{Binding SelectFilterCommand}"
+                CommandParameter="All"
+                ToolTip.Tip="Show every sleep, wake, display, plan, and boot event for this day."
+                Margin="0,0,6,4" />
+            <Button
+                Theme="{StaticResource ChipButton}"
+                Classes.on="{Binding IsFilterViolations}"
+                Content="Violations Only"
+                Command="{Binding SelectFilterCommand}"
+                CommandParameter="Violations Only"
+                ToolTip.Tip="Show only events where display turn-off or system sleep was blocked past timeout."
+                Margin="0,0,6,4" />
+            <Button
+                Theme="{StaticResource ChipButton}"
+                Classes.on="{Binding IsFilterSleepWake}"
+                Content="Sleep / Wake"
+                Command="{Binding SelectFilterCommand}"
+                CommandParameter="Sleep / Wake"
+                ToolTip.Tip="Filter to sleep entry and wake-up events (with wake sources)."
+                Margin="0,0,6,4" />
+            <Button
+                Theme="{StaticResource ChipButton}"
+                Classes.on="{Binding IsFilterDisplay}"
+                Content="Display"
+                Command="{Binding SelectFilterCommand}"
+                CommandParameter="Display"
+                ToolTip.Tip="Filter to monitor on/off transitions and display-off block events."
+                Margin="0,0,6,4" />
+            <Button
+                Theme="{StaticResource ChipButton}"
+                Classes.on="{Binding IsFilterPlan}"
+                Content="Power Plan"
+                Command="{Binding SelectFilterCommand}"
+                CommandParameter="Power Plan"
+                ToolTip.Tip="Filter to active Windows power plan change events."
+                Margin="0,0,6,4" />
+            <Button
+                Theme="{StaticResource ChipButton}"
+                Classes.on="{Binding IsFilterBoot}"
+                Content="Boot / Shutdown"
+                Command="{Binding SelectFilterCommand}"
+                CommandParameter="Boot / Shutdown"
+                ToolTip.Tip="Filter to Windows startup, shutdown, and unexpected restart events."
+                Margin="0,0,0,4" />
+        </WrapPanel>
+
+        <!-- Event Log Warning -->
+        <Border
+            Grid.Row="3"
+            Margin="0,0,0,10"
+            Classes="hint-box"
+            Background="{DynamicResource StatusWarnBgBrush}"
+            BorderBrush="{DynamicResource StatusWarnBrush}"
+            IsVisible="{Binding EventLogWarning, Converter={x:Static StringConverters.IsNotNullOrEmpty}}">
+            <TextBlock
+                Text="{Binding EventLogWarning}"
+                Foreground="{DynamicResource StatusWarnBrush}"
+                FontSize="12"
+                TextWrapping="Wrap" />
+        </Border>
+
+        <!-- 24-Hour Day Overview -->
+        <Border Grid.Row="4" Classes="card" Margin="0,0,0,12" Padding="16,12">
+            <StackPanel Spacing="8">
+                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                    <TextBlock
+                        Grid.Column="0"
+                        Classes="card-title"
+                        Text="24-Hour Day Overview (Click a bar segment to jump to event)"
+                        VerticalAlignment="Center" />
+                    <WrapPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                        <StackPanel Orientation="Horizontal" Spacing="5" Margin="0,0,12,2" Background="Transparent" ToolTip.Tip="Time the PC spent in system sleep / suspend.">
+                            <Border Width="11" Height="11" CornerRadius="2" Background="{x:Static svc:TimelineBarPalette.AsleepFill}" BorderBrush="{x:Static svc:TimelineBarPalette.AsleepBorder}" BorderThickness="1" />
+                            <TextBlock Text="Asleep" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" />
+                        </StackPanel>
+                        <StackPanel Orientation="Horizontal" Spacing="5" Margin="0,0,12,2" Background="Transparent" ToolTip.Tip="Time the PC spent fully powered off or hibernated.">
+                            <Border Width="11" Height="11" CornerRadius="2" Background="{x:Static svc:TimelineBarPalette.PoweredOffFill}" BorderBrush="{x:Static svc:TimelineBarPalette.PoweredOffBorder}" BorderThickness="1" />
+                            <TextBlock Text="Off" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" />
+                        </StackPanel>
+                        <StackPanel Orientation="Horizontal" Spacing="5" Margin="0,0,12,2" Background="Transparent" ToolTip.Tip="Time monitors stayed turned off while Windows remained awake.">
+                            <Border Width="11" Height="11" CornerRadius="2" Background="{x:Static svc:TimelineBarPalette.DisplayOffFill}" BorderBrush="{x:Static svc:TimelineBarPalette.DisplayOffBorder}" BorderThickness="1" />
+                            <TextBlock Text="Display Off" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" />
+                        </StackPanel>
+                        <StackPanel Orientation="Horizontal" Spacing="5" Margin="0,0,12,2" Background="Transparent" ToolTip.Tip="Spans where a request blocked monitor turn-off past your display timeout.">
+                            <Border Width="11" Height="11" CornerRadius="2" Background="{x:Static svc:TimelineBarPalette.DisplayBlockedFill}" BorderBrush="{x:Static svc:TimelineBarPalette.DisplayBlockedBorder}" BorderThickness="1" />
+                            <TextBlock Text="Display Blocked" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" />
+                        </StackPanel>
+                        <StackPanel Orientation="Horizontal" Spacing="5" Margin="0,0,0,2" Background="Transparent" ToolTip.Tip="Spans where a request blocked system sleep past your sleep timeout.">
+                            <Border Width="11" Height="11" CornerRadius="2" Background="{x:Static svc:TimelineBarPalette.SleepBlockedFill}" BorderBrush="{x:Static svc:TimelineBarPalette.SleepBlockedBorder}" BorderThickness="1" />
+                            <TextBlock Text="Sleep Blocked" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" />
+                        </StackPanel>
+                    </WrapPanel>
+                </Grid>
+
+                <Border Classes="inset" Padding="2" Height="36">
+                    <Canvas x:Name="TimelineBarCanvas" ClipToBounds="True" />
+                </Border>
+
+                <Grid ColumnDefinitions="*,*,*,*">
+                    <TextBlock Grid.Column="0" Classes="tnum" Text="00:00" FontSize="10.5" Foreground="{DynamicResource TextDimBrush}" HorizontalAlignment="Left" />
+                    <TextBlock Grid.Column="1" Classes="tnum" Text="06:00" FontSize="10.5" Foreground="{DynamicResource TextDimBrush}" HorizontalAlignment="Left" />
+                    <TextBlock Grid.Column="2" Classes="tnum" Text="12:00" FontSize="10.5" Foreground="{DynamicResource TextDimBrush}" HorizontalAlignment="Left" />
+                    <Grid Grid.Column="3" ColumnDefinitions="*,Auto">
+                        <TextBlock Grid.Column="0" Classes="tnum" Text="18:00" FontSize="10.5" Foreground="{DynamicResource TextDimBrush}" HorizontalAlignment="Left" />
+                        <TextBlock Grid.Column="1" Classes="tnum" Text="24:00" FontSize="10.5" Foreground="{DynamicResource TextDimBrush}" HorizontalAlignment="Right" />
+                    </Grid>
+                </Grid>
+            </StackPanel>
+        </Border>
+
+        <!-- Timeline Shared Table + TechnicalDetailsDrawer (Default Closed) -->
+        <Grid Grid.Row="5" ColumnDefinitions="*,Auto" ColumnSpacing="14">
+            <Border Grid.Column="0" Classes="table-shell">
+                <ScrollViewer
+                    HorizontalScrollBarVisibility="Auto"
+                    VerticalScrollBarVisibility="Disabled">
+                    <Grid MinWidth="680" RowDefinitions="Auto,*">
+                        <Border Grid.Row="0" Classes="table-header" Padding="12,9">
+                            <Grid ColumnSpacing="10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="88" />
+                                    <ColumnDefinition Width="128" />
+                                    <ColumnDefinition Width="1.35*" MinWidth="160" />
+                                    <ColumnDefinition Width="66" />
+                                    <ColumnDefinition Width="1.25*" MinWidth="150" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Classes="table-col-header" Text="Time" ToolTip.Tip="Local time or time range for this event." />
+                                <TextBlock Grid.Column="1" Classes="table-col-header" Text="Category" ToolTip.Tip="Event type (Sleep/Wake, Display, Power Plan, Violation, Boot/Shutdown)." />
+                                <TextBlock Grid.Column="2" Classes="table-col-header" Text="Event / Details" ToolTip.Tip="Plain-English summary or raw event details (when Technical View is enabled)." />
+                                <TextBlock Grid.Column="3" Classes="table-col-header" HorizontalAlignment="Right" Text="Duration" ToolTip.Tip="Measured duration of the sleep, display-off, or blocked interval." />
+                                <TextBlock Grid.Column="4" Classes="table-col-header" Text="Culprit / Source" ToolTip.Tip="Identified blocker, wake source, or Windows event provider (click links to jump to Blockers)." />
+                            </Grid>
+                        </Border>
+
+                        <Grid Grid.Row="1">
+                            <TextBlock
+                                Text="No matching timeline events for this day."
+                                HorizontalAlignment="Center"
+                                VerticalAlignment="Center"
+                                Margin="20"
+                                Foreground="{DynamicResource TextMutedBrush}"
+                                IsVisible="{Binding HasNoEntries}" />
+
+                            <ListBox
+                                x:Name="TimelineListBox"
+                                Classes="data-table"
+                                ItemsSource="{Binding FilteredEntries}"
+                                SelectedItem="{Binding SelectedEntry}"
+                                IsVisible="{Binding !HasNoEntries}">
+                                <ListBox.ItemTemplate>
+                                    <DataTemplate x:DataType="vm:TimelineEntryRowViewModel">
+                                        <Border
+                                            BorderBrush="{DynamicResource InsetDividerBrush}"
+                                            BorderThickness="0,0,0,1"
+                                            Padding="12,8"
+                                            ToolTip.Tip="{Binding FullSummaryTooltip}">
+                                            <Grid ColumnSpacing="10">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="88" />
+                                                    <ColumnDefinition Width="128" />
+                                                    <ColumnDefinition Width="1.35*" MinWidth="160" />
+                                                    <ColumnDefinition Width="66" />
+                                                    <ColumnDefinition Width="1.25*" MinWidth="150" />
+                                                </Grid.ColumnDefinitions>
+
+                                                <!-- Time -->
+                                                <TextBlock
+                                                    Grid.Column="0"
+                                                    Classes="tnum"
+                                                    Text="{Binding TimeSpanText}"
+                                                    FontSize="11.5"
+                                                    Foreground="{DynamicResource TextSecondaryBrush}"
+                                                    MaxLines="1"
+                                                    VerticalAlignment="Center" />
+
+                                                <!-- Category Pill -->
+                                                <Border
+                                                    Grid.Column="1"
+                                                    Classes="status-chip"
+                                                    Classes.bad="{Binding IsStatusBad}"
+                                                    Classes.accent="{Binding IsStatusAccent}"
+                                                    Classes.ok="{Binding IsStatusOk}"
+                                                    Classes.warn="{Binding IsStatusWarn}"
+                                                    HorizontalAlignment="Left"
+                                                    VerticalAlignment="Center"
+                                                    ToolTip.Tip="{Binding CategoryToolTip, Converter={x:Static conv:NonEmptyToolTipConverter.Instance}}">
+                                                    <StackPanel Orientation="Horizontal" Spacing="5">
+                                                        <Ellipse
+                                                            Classes="status-dot"
+                                                            Classes.bad="{Binding IsStatusBad}"
+                                                            Classes.accent="{Binding IsStatusAccent}"
+                                                            Classes.ok="{Binding IsStatusOk}"
+                                                            Classes.warn="{Binding IsStatusWarn}" />
+                                                        <TextBlock
+                                                            Text="{Binding CategoryBadgeText}"
+                                                            FontSize="11"
+                                                            FontWeight="SemiBold"
+                                                            Foreground="{DynamicResource TextPrimaryBrush}" />
+                                                    </StackPanel>
+                                                </Border>
+
+                                                <!-- Event / Details -->
+                                                <StackPanel Grid.Column="2" VerticalAlignment="Center" Spacing="2">
+                                                    <TextBlock
+                                                        Text="{Binding Headline}"
+                                                        FontSize="12.5"
+                                                        FontWeight="Medium"
+                                                        Foreground="{DynamicResource TextPrimaryBrush}"
+                                                        TextWrapping="WrapWithOverflow" />
+                                                    <TextBlock
+                                                        Text="{Binding Details}"
+                                                        FontSize="11.5"
+                                                        Foreground="{DynamicResource TextSecondaryBrush}"
+                                                        TextWrapping="WrapWithOverflow"
+                                                        IsVisible="{Binding HasDetails}" />
+                                                    <TextBlock
+                                                        Text="{Binding AudioSessionsSummary}"
+                                                        FontSize="11"
+                                                        Foreground="{DynamicResource AccentTextBrush}"
+                                                        TextWrapping="WrapWithOverflow"
+                                                        IsVisible="{Binding HasAudioSummary}" />
+                                                </StackPanel>
+
+                                                <!-- Duration -->
+                                                <TextBlock
+                                                    Grid.Column="3"
+                                                    Classes="tnum"
+                                                    Text="{Binding DurationText}"
+                                                    FontSize="11.5"
+                                                    Foreground="{DynamicResource TextSecondaryBrush}"
+                                                    HorizontalAlignment="Right"
+                                                    VerticalAlignment="Center" />
+
+                                                <!-- Culprit / Source -->
+                                                <StackPanel Grid.Column="4" VerticalAlignment="Center" Spacing="2">
+                                                    <Button
+                                                        Theme="{StaticResource LinkButton}"
+                                                        Content="{Binding CulpritName}"
+                                                        HorizontalAlignment="Left"
+                                                        IsVisible="{Binding CanNavigateToCulprit}"
+                                                        Command="{Binding $parent[UserControl].((vm:TimelineViewModel)DataContext).NavigateToCulpritCommand}"
+                                                        CommandParameter="{Binding}" />
+                                                    <TextBlock
+                                                        Text="{Binding CulpritName}"
+                                                        FontSize="11.5"
+                                                        Foreground="{DynamicResource TextSecondaryBrush}"
+                                                        TextTrimming="CharacterEllipsis"
+                                                        MaxLines="1"
+                                                        ToolTip.Tip="{Binding CulpritName}"
+                                                        IsVisible="{Binding HasCulpritText}" />
+                                                    <TextBlock
+                                                        Text="{Binding SourceText}"
+                                                        FontSize="10.5"
+                                                        Foreground="{DynamicResource TextMutedBrush}"
+                                                        TextTrimming="CharacterEllipsis"
+                                                        MaxLines="1" />
+                                                </StackPanel>
+                                            </Grid>
+                                        </Border>
+                                    </DataTemplate>
+                                </ListBox.ItemTemplate>
+                            </ListBox>
+                        </Grid>
+                    </Grid>
+                </ScrollViewer>
+            </Border>
+
+            <!-- Collapsible Technical Details Drawer (Default Closed) -->
+            <controls:TechnicalDetailsDrawer
+                Grid.Column="1"
+                Title="Event Technical Details"
+                DetailsText="{Binding SelectedTechnicalDetails}"
+                EmptyMessage="Select a timeline event or click a segment on the 24-hour bar to inspect raw Windows Event Log details."
+                HasSelection="{Binding HasSelectedEntry}"
+                CopyCommand="{Binding CopyTechnicalDetailsCommand}"
+                CloseCommand="{Binding CloseDetailPanelCommand}"
+                IsVisible="{Binding IsDetailPanelVisible}"
+                VerticalAlignment="Top" />
+        </Grid>
+    </Grid>
+</UserControl>

@@ -1,0 +1,715 @@
+using System.Collections.ObjectModel;
+using Avalonia.Threading;
+using CommunityToolkit.Mvvm.ComponentModel;
+using CommunityToolkit.Mvvm.Input;
+using WakeGuard.App.Services;
+using WakeGuard.Core.Models;
+using WakeGuard.Core.Services;
+
+namespace WakeGuard.App.ViewModels;
+
+public sealed class HeuristicSignalRowViewModel
+{
+    public required HeuristicSignalScore Score { get; init; }
+    public string DisplayName => Score.DisplayName;
+    public string CurrentReadingText => Score.CurrentReadingText;
+    public string BaselineText => Score.BaselineText;
+    public string FloorEdgeText => FormatFloorEdge(Score.BaselineText);
+    public string WeightText => $"{Score.ReliabilityWeight:F2}";
+    public string ScoreText => Score.IsRelativeSurge ? $"{Score.ActivityScore:F2}*" : $"{Score.ActivityScore:F2}";
+    public string StatusText => Score.Status switch
+    {
+        SignalReliabilityStatus.WarmingUp => "Warming Up",
+        SignalReliabilityStatus.Active => "Active",
+        SignalReliabilityStatus.DownWeighted => "Down-Weighted",
+        SignalReliabilityStatus.Pruned => "Pruned (Noisy)",
+        SignalReliabilityStatus.Unavailable => "Unavailable",
+        _ => Score.Status.ToString()
+    };
+    public string ShortStatusText
+    {
+        get
+        {
+            if (Score.Status == SignalReliabilityStatus.WarmingUp)
+            {
+                var pct = Math.Clamp(
+                    (int)Math.Round(Score.QuietSampleMinutes / Math.Max(1.0, Score.QuietTargetMinutes) * 100.0),
+                    0,
+                    99);
+                return pct > 0 ? $"Warm {pct}%" : "Warming";
+            }
+
+            return Score.Status switch
+            {
+                SignalReliabilityStatus.Active => "Active",
+                SignalReliabilityStatus.DownWeighted => "Down-Wt",
+                SignalReliabilityStatus.Pruned => "Pruned",
+                SignalReliabilityStatus.Unavailable => "Off",
+                _ => StatusText
+            };
+        }
+    }
+    public bool IsStatusOk => Score.Status == SignalReliabilityStatus.Active;
+    public bool IsStatusAccent => Score.Status == SignalReliabilityStatus.WarmingUp;
+    public bool IsStatusWarn => Score.Status == SignalReliabilityStatus.DownWeighted;
+    public bool IsStatusBad => Score.Status == SignalReliabilityStatus.Pruned;
+    public string ReasonText => Score.ReasonText;
+
+    public string RowToolTipText
+    {
+        get
+        {
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine($"{DisplayName} — {StatusText}");
+            sb.AppendLine($"Live Reading: {CurrentReadingText} · Quiet Floor/Edge: {FloorEdgeText}");
+            if (!string.IsNullOrWhiteSpace(Score.EffectiveThresholdText))
+            {
+                sb.AppendLine($"Hold Edge: {Score.EffectiveThresholdText} · Weight: {WeightText} · Score: {ScoreText}");
+            }
+            sb.AppendLine($"Quiet Baseline: {Score.QuietSampleMinutes:F1} / {Score.QuietTargetMinutes:F0} min (learns after 5m idle; saved across reboots)");
+            if (Score.WorkSampleMinutes >= 1.0 && !string.IsNullOrWhiteSpace(Score.WorkAverageText))
+            {
+                sb.AppendLine($"Active Work Highs: {Score.WorkAverageText} typical ({Score.WorkSampleMinutes:F0}m active observed)");
+            }
+            else
+            {
+                sb.AppendLine("Active Work Highs: Gathering during active PC use");
+            }
+            sb.Append($"Notes: {ReasonText}");
+            return sb.ToString();
+        }
+    }
+
+    public static string FormatFloorEdge(string? baselineText)
+    {
+        if (string.IsNullOrWhiteSpace(baselineText))
+        {
+            return "N/A";
+        }
+
+        const string prefix = "floor ";
+        const string middle = " (edge ";
+        if (baselineText.StartsWith(prefix, StringComparison.Ordinal)
+            && baselineText.EndsWith(')')
+            && baselineText.IndexOf(middle, StringComparison.Ordinal) is var midIdx and > 0)
+        {
+            var floor = baselineText[prefix.Length..midIdx];
+            var edgeStart = midIdx + middle.Length;
+            var edge = baselineText[edgeStart..^1];
+            return $"{floor} / {edge}";
+        }
+
+        return baselineText;
+    }
+}
+
+public sealed class HeuristicMitigationRowViewModel
+{
+    public required TemporaryMitigationRecord Record { get; init; }
+    public string MitigationId => Record.MitigationId;
+    public string TargetName => Record.TargetName;
+    public string KindBadgeText => Record.Kind switch
+    {
+        MitigationKind.SoftStuckRequest => "Soft Stuck-Hold Ignore",
+        MitigationKind.TemporaryRequestOverride => "Temp Request Override",
+        MitigationKind.SoftGhostWakeAlert => "Repeat Ghost-Wake Alert",
+        MitigationKind.TemporaryWakeArmDisable => "Temp Wake-Arm Disable",
+        _ => Record.Kind.ToString()
+    };
+    public string StateBadgeText => Record.State == MitigationState.Probing ? "Probing Now" : "Active (Reversible)";
+    public string RemainingText
+    {
+        get
+        {
+            var now = DateTimeOffset.UtcNow;
+            if (Record.State == MitigationState.Probing && Record.ProbeEndsUtc.HasValue)
+            {
+                return $"Probe remaining: {KeepAwakeRuleEvaluator.FormatTimeSpanCompact(Record.ProbeEndsUtc.Value - now)}";
+            }
+            return $"TTL remaining: {KeepAwakeRuleEvaluator.FormatTimeSpanCompact(Record.ExpiresUtc - now)} (repeats: {Record.RepeatCount})";
+        }
+    }
+    public string EvidenceSummary => Record.EvidenceSummary;
+}
+
+public sealed partial class HeuristicViewModel : ObservableObject
+{
+    private readonly SleepControlService _sleepControl;
+    private readonly DialogService _dialogService;
+    private readonly Action<string?, bool> _showFeedback;
+    private bool _isLoadingFromService;
+    private bool _isUiActive = true;
+
+    public HeuristicViewModel(
+        SleepControlService sleepControl,
+        DialogService dialogService,
+        Action<string?, bool> showFeedback)
+    {
+        _sleepControl = sleepControl;
+        _dialogService = dialogService;
+        _showFeedback = showFeedback;
+
+        SensitivityChoices =
+        [
+            new(HeuristicSensitivity.Conservative, "Conservative (15m quiet, patient — Recommended)"),
+            new(HeuristicSensitivity.Balanced, "Balanced (10m quiet)"),
+            new(HeuristicSensitivity.Responsive, "Responsive (5m quiet, earlier sleep)")
+        ];
+
+        SleepActionChoices =
+        [
+            new(PowerCompletionAction.Sleep, "Put PC to Sleep"),
+            new(PowerCompletionAction.Hibernate, "Hibernate PC"),
+            new(PowerCompletionAction.TurnOffDisplays, "Turn Off Displays Only"),
+            new(PowerCompletionAction.LockPc, "Lock PC")
+        ];
+
+        LoadFromSettings(_sleepControl.Settings);
+
+        _sleepControl.StateChanged += (_, live) =>
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (_isUiActive)
+                {
+                    ApplyLiveState(live);
+                }
+            });
+
+        if (_sleepControl.LatestState is { } initial)
+        {
+            ApplyLiveState(initial);
+        }
+    }
+
+    public void SetUiActive(bool isActive)
+    {
+        _isUiActive = isActive;
+        if (isActive && _sleepControl.LatestState is { } latest)
+        {
+            ApplyLiveState(latest);
+        }
+    }
+
+    public IReadOnlyList<EnumChoice<HeuristicSensitivity>> SensitivityChoices { get; }
+    public IReadOnlyList<EnumChoice<PowerCompletionAction>> SleepActionChoices { get; }
+    public ObservableCollection<HeuristicSignalRowViewModel> SignalRows { get; } = [];
+    public ObservableCollection<HeuristicMitigationRowViewModel> ActiveMitigations { get; } = [];
+    public ObservableCollection<GhostWakeIncident> RecentGhostWakes { get; } = [];
+
+    [ObservableProperty] private SleepControlMode _currentMode;
+    [ObservableProperty] private string _modeBannerTitle = "Heuristic Auto-Sleep — Inactive";
+    [ObservableProperty] private string _modeBannerSubtitle = "Select Heuristic Auto-Sleep above for hands-off adaptive hold & auto-sleep decisions.";
+    [ObservableProperty] private string _executionStateBadge = "ES_CONTINUOUS (None)";
+    [ObservableProperty] private string _phaseBadgeText = "Disarmed";
+
+    [ObservableProperty] private HeuristicSensitivity _sensitivity = HeuristicSensitivity.Conservative;
+    [ObservableProperty] private PowerCompletionAction _sleepAction = PowerCompletionAction.Sleep;
+    [ObservableProperty] private int _preSleepWarningSeconds = 30;
+    [ObservableProperty] private int _customQuietMinutesAc;
+    [ObservableProperty] private int _customQuietMinutesBattery;
+    [ObservableProperty] private int _lowBatteryForceSleepPercent = 12;
+    [ObservableProperty] private bool _allowDisplayOffDuringBackgroundWork = true;
+    [ObservableProperty] private bool _turnOffDisplaysBeforeSleep = true;
+    [ObservableProperty] private int _mouseJitterTolerancePx = 12;
+
+    [ObservableProperty] private bool _downWeightStuckNonAllowedRequests = true;
+    [ObservableProperty] private int _stuckRequestThresholdMinutes = 45;
+    [ObservableProperty] private int _stuckDisplayRequestThresholdMinutes = 60;
+    [ObservableProperty] private int _ghostWakeObservationMinutes = 4;
+    [ObservableProperty] private int _repeatGhostWakeThreshold = 2;
+    [ObservableProperty] private int _postGhostWakeFastSleepMinutes = 2;
+    [ObservableProperty] private bool _enableTemporarySystemMitigations;
+    [ObservableProperty] private int _mitigationTtlHours = 24;
+    [ObservableProperty] private bool _enableGpuSignal = true;
+    [ObservableProperty] private bool _enableDiskIoSignal = true;
+    [ObservableProperty] private bool _enableAdaptiveRoutineLearning = true;
+    [ObservableProperty] private bool _restoreHeuristicOnStartup;
+
+    [ObservableProperty] private bool _enableGameDetection = true;
+    [ObservableProperty] private int _unattendedGameFallbackMinutes = 60;
+    [ObservableProperty] private int _gameAltTabGraceSeconds = 75;
+    [ObservableProperty] private bool _respectActiveRdpSession = true;
+    [ObservableProperty] private int _rdpIdleFallbackMinutes = 0;
+    [ObservableProperty] private string _gameAllowlistText = string.Empty;
+    [ObservableProperty] private string _gameIgnoreListText = string.Empty;
+    private string _lastSavedFilterSignature = string.Empty;
+
+    [ObservableProperty] private int _baselineMaturityPercent;
+    [ObservableProperty] private string _baselineStatusText = "Warming up baseline (0%)";
+    [ObservableProperty] private string _baselineHeadlineText = "Warming up (0%)";
+    [ObservableProperty] private string _baselineDetailText = "Learns after 5m idle · Saved across reboots";
+    [ObservableProperty] private string _signalHealthSubtitleText = "Quiet floor learns after 5m idle (saved across reboots) · Active work highs & routine learning now.";
+    [ObservableProperty] private string _compositeScoreText = "0.00";
+    [ObservableProperty] private string _compositeScoreValueText = "0.00";
+    [ObservableProperty] private string _compositeThresholdsText = "Hold ≥ 0.65 · Release ≤ 0.35";
+    [ObservableProperty] private string _quietWindowText = "0s / 15m";
+    [ObservableProperty] private bool _hasSessionPatience;
+    [ObservableProperty] private string _sessionPatienceDetailText = string.Empty;
+
+    [ObservableProperty] private bool _hasAllowedRequestBanner;
+    [ObservableProperty] private string _allowedRequestBannerText = string.Empty;
+    [ObservableProperty] private bool _hasStuckRequestBanner;
+    [ObservableProperty] private string _stuckRequestBannerText = string.Empty;
+    [ObservableProperty] private bool _hasPostWakeBanner;
+    [ObservableProperty] private string _postWakeBannerText = string.Empty;
+    [ObservableProperty] private bool _hasGameStatusBanner;
+    [ObservableProperty] private string _gameStatusBannerText = string.Empty;
+    [ObservableProperty] private bool _hasRdpStatusBanner;
+    [ObservableProperty] private string _rdpStatusBannerText = string.Empty;
+    [ObservableProperty] private bool _hasPowerPlanConflictBanner;
+    [ObservableProperty] private string _powerPlanConflictBannerText = string.Empty;
+    [ObservableProperty] private bool _hasRoutineStatusBanner;
+    [ObservableProperty] private string _routineStatusBannerText = string.Empty;
+    [ObservableProperty] private bool _hasHibernateWarningBanner;
+    [ObservableProperty] private string _hibernateWarningBannerText = string.Empty;
+    [ObservableProperty] private string _liveGameSummaryText = "No active game detected";
+    [ObservableProperty] private string _liveRdpSummaryText = "Local console / No active RDP session";
+    [ObservableProperty] private bool _hasActiveMitigations;
+    [ObservableProperty] private bool _hasRecentGhostWakes;
+
+    [ObservableProperty] private bool _isDetailPanelVisible;
+    [ObservableProperty] private string _selectedTechnicalDetails = "Technical details will populate on the next telemetry sample.";
+
+    public bool IsMonitorOnlySelected => CurrentMode == SleepControlMode.MonitorOnly;
+    public bool IsKeepAwakeSelected => CurrentMode == SleepControlMode.KeepAwake;
+    public bool IsAutoSleepSelected => CurrentMode == SleepControlMode.AutoSleep;
+    public bool IsHeuristicSelected => CurrentMode == SleepControlMode.Heuristic;
+    public string DetailToggleLabel => IsDetailPanelVisible ? "Hide Details" : "Technical Details";
+    public bool HasAnySituationalBanner =>
+        HasAllowedRequestBanner
+        || HasStuckRequestBanner
+        || HasPostWakeBanner
+        || HasGameStatusBanner
+        || HasRdpStatusBanner
+        || HasPowerPlanConflictBanner
+        || HasRoutineStatusBanner
+        || HasHibernateWarningBanner;
+    public bool IsPhaseOk => CurrentMode == SleepControlMode.Heuristic && PhaseBadgeText is "Active Use" or "Quiet Window";
+    public bool IsPhaseAccent => CurrentMode == SleepControlMode.Heuristic && PhaseBadgeText is "Background Work (Hold)" or "Displays Off (Quiet)";
+    public bool IsPhaseWarn => CurrentMode != SleepControlMode.Heuristic || PhaseBadgeText == "Pre-Sleep Countdown";
+
+    partial void OnIsDetailPanelVisibleChanged(bool value) => OnPropertyChanged(nameof(DetailToggleLabel));
+    partial void OnSensitivityChanged(HeuristicSensitivity value) => Persist();
+    partial void OnSleepActionChanged(PowerCompletionAction value)
+    {
+        UpdateHibernateWarningBanner();
+        Persist();
+    }
+    partial void OnPreSleepWarningSecondsChanged(int value) => Persist();
+    partial void OnCustomQuietMinutesAcChanged(int value) => Persist();
+    partial void OnCustomQuietMinutesBatteryChanged(int value) => Persist();
+    partial void OnLowBatteryForceSleepPercentChanged(int value) => Persist();
+    partial void OnAllowDisplayOffDuringBackgroundWorkChanged(bool value) => Persist();
+    partial void OnTurnOffDisplaysBeforeSleepChanged(bool value) => Persist();
+    partial void OnMouseJitterTolerancePxChanged(int value) => Persist();
+    partial void OnDownWeightStuckNonAllowedRequestsChanged(bool value) => Persist();
+    partial void OnStuckRequestThresholdMinutesChanged(int value) => Persist();
+    partial void OnStuckDisplayRequestThresholdMinutesChanged(int value) => Persist();
+    partial void OnGhostWakeObservationMinutesChanged(int value) => Persist();
+    partial void OnRepeatGhostWakeThresholdChanged(int value) => Persist();
+    partial void OnPostGhostWakeFastSleepMinutesChanged(int value) => Persist();
+    partial void OnEnableTemporarySystemMitigationsChanged(bool value) => Persist();
+    partial void OnMitigationTtlHoursChanged(int value) => Persist();
+    partial void OnEnableGpuSignalChanged(bool value) => Persist();
+    partial void OnEnableDiskIoSignalChanged(bool value) => Persist();
+    partial void OnEnableAdaptiveRoutineLearningChanged(bool value) => Persist();
+    partial void OnEnableGameDetectionChanged(bool value) => Persist();
+    partial void OnUnattendedGameFallbackMinutesChanged(int value) => Persist();
+    partial void OnGameAltTabGraceSecondsChanged(int value) => Persist();
+    partial void OnRespectActiveRdpSessionChanged(bool value) => Persist();
+    partial void OnRdpIdleFallbackMinutesChanged(int value) => Persist();
+
+    partial void OnRestoreHeuristicOnStartupChanged(bool value)
+    {
+        if (_isLoadingFromService) return;
+        _sleepControl.UpdateSettings(s =>
+        {
+            s.KeepAwake.StartupMode = value
+                ? StartupKeepAwakeMode.RestoreHeuristic
+                : StartupKeepAwakeMode.AlwaysMonitorOnly;
+        });
+    }
+
+    [RelayCommand]
+    private void SelectMonitorOnly() => _sleepControl.SetMode(SleepControlMode.MonitorOnly, ChangeInitiator.User);
+
+    [RelayCommand]
+    private void SelectKeepAwake() => _sleepControl.SetMode(SleepControlMode.KeepAwake, ChangeInitiator.User);
+
+    [RelayCommand]
+    private void SelectAutoSleep() => _sleepControl.SetMode(SleepControlMode.AutoSleep, ChangeInitiator.User);
+
+    [RelayCommand]
+    private void SelectHeuristic() => _sleepControl.SetMode(SleepControlMode.Heuristic, ChangeInitiator.User);
+
+    [RelayCommand]
+    private void SelectMode(string? modeName)
+    {
+        if (Enum.TryParse<SleepControlMode>(modeName, out var mode))
+        {
+            _sleepControl.SetMode(mode, ChangeInitiator.User);
+        }
+    }
+
+    [RelayCommand]
+    private void ToggleGpuSignal() => EnableGpuSignal = !EnableGpuSignal;
+
+    [RelayCommand]
+    private void ToggleDiskIoSignal() => EnableDiskIoSignal = !EnableDiskIoSignal;
+
+    [RelayCommand]
+    private void CloseDetails() => IsDetailPanelVisible = false;
+
+    [RelayCommand]
+    private void Delay15Min()
+    {
+        _sleepControl.DelayHeuristic(15);
+        _showFeedback("Delayed Heuristic Auto-Sleep by +15 minutes and increased session patience.", false);
+    }
+
+    [RelayCommand]
+    private void ResetBaseline()
+    {
+        _sleepControl.ResetHeuristicBaseline();
+        _showFeedback("Reset Heuristic learned rolling baselines and restored all signal weights.", false);
+    }
+
+    [RelayCommand]
+    private void ToggleDetails() => IsDetailPanelVisible = !IsDetailPanelVisible;
+
+    [RelayCommand]
+    private async Task CopyTechnicalDetailsAsync()
+    {
+        if (await _dialogService.CopyToClipboardAsync(SelectedTechnicalDetails ?? string.Empty))
+        {
+            _showFeedback("Copied Heuristic Technical Details to clipboard.", false);
+        }
+    }
+
+    [RelayCommand]
+    private async Task UndoMitigationAsync(string? mitigationId)
+    {
+        if (string.IsNullOrWhiteSpace(mitigationId)) return;
+        if (await _sleepControl.UndoHeuristicMitigationAsync(mitigationId))
+        {
+            _showFeedback("Reverted temporary mitigation and restored prior behavior.", false);
+        }
+    }
+
+    [RelayCommand]
+    private async Task ProbeMitigationNowAsync(string? mitigationId)
+    {
+        if (string.IsNullOrWhiteSpace(mitigationId)) return;
+        if (await _sleepControl.ProbeHeuristicMitigationNowAsync(mitigationId))
+        {
+            _showFeedback("Started manual Re-Observation Probe for this target.", false);
+        }
+    }
+
+    [RelayCommand]
+    private async Task AlwaysAllowMitigationAsync(string? mitigationId)
+    {
+        if (string.IsNullOrWhiteSpace(mitigationId)) return;
+        if (await _sleepControl.AlwaysAllowHeuristicTargetAsync(mitigationId))
+        {
+            _showFeedback("Marked target Always Allowed; Heuristic will no longer mitigate it.", false);
+        }
+    }
+
+    [RelayCommand]
+    private void ApplyGameLists()
+    {
+        var allow = ParseListText(GameAllowlistText);
+        var ignore = ParseListText(GameIgnoreListText);
+        _sleepControl.UpdateSettings(s =>
+        {
+            s.GameFilters ??= new GameFilterLists();
+            s.GameFilters.Allowlist = allow;
+            s.GameFilters.IgnoreList = ignore;
+        });
+
+        GameAllowlistText = string.Join(", ", allow);
+        GameIgnoreListText = string.Join(", ", ignore);
+        _lastSavedFilterSignature = BuildFilterSignature(_sleepControl.Settings.GameFilters);
+        _showFeedback($"Updated game filter lists (Allowlist: {allow.Count}, Ignore List: {ignore.Count}).", false);
+    }
+
+    private void LoadFromSettings(SleepControlSettings s)
+    {
+        _isLoadingFromService = true;
+        try
+        {
+            var h = s.Heuristic;
+            CurrentMode = s.Mode;
+            Sensitivity = h.Sensitivity;
+            SleepAction = h.SleepAction;
+            PreSleepWarningSeconds = Math.Clamp(h.PreSleepWarningSeconds, 0, 120);
+            CustomQuietMinutesAc = Math.Clamp(h.CustomQuietMinutesAc, 0, 240);
+            CustomQuietMinutesBattery = Math.Clamp(h.CustomQuietMinutesBattery, 0, 240);
+            LowBatteryForceSleepPercent = h.LowBatteryForceSleepPercent <= 0 ? 0 : Math.Clamp(h.LowBatteryForceSleepPercent, 5, 40);
+            AllowDisplayOffDuringBackgroundWork = h.AllowDisplayOffDuringBackgroundWork;
+            TurnOffDisplaysBeforeSleep = h.TurnOffDisplaysBeforeSleep;
+            MouseJitterTolerancePx = Math.Clamp(h.MouseJitterTolerancePx, 0, 50);
+            DownWeightStuckNonAllowedRequests = h.DownWeightStuckNonAllowedRequests;
+            StuckRequestThresholdMinutes = Math.Clamp(h.StuckRequestThresholdMinutes, 5, 240);
+            StuckDisplayRequestThresholdMinutes = Math.Clamp(h.StuckDisplayRequestThresholdMinutes, 15, 240);
+            GhostWakeObservationMinutes = Math.Clamp(h.GhostWakeObservationMinutes, 1, 15);
+            RepeatGhostWakeThreshold = Math.Clamp(h.RepeatGhostWakeThreshold, 2, 10);
+            PostGhostWakeFastSleepMinutes = Math.Clamp(h.PostGhostWakeFastSleepMinutes, 0, 15);
+            EnableTemporarySystemMitigations = h.EnableTemporarySystemMitigations;
+            MitigationTtlHours = Math.Clamp(h.MitigationTtlHours, 1, 168);
+            EnableGpuSignal = h.EnableGpuSignal;
+            EnableDiskIoSignal = h.EnableDiskIoSignal;
+            EnableAdaptiveRoutineLearning = h.EnableAdaptiveRoutineLearning;
+            EnableGameDetection = h.EnableGameDetection;
+            UnattendedGameFallbackMinutes = Math.Clamp(h.UnattendedGameFallbackMinutes, 0, 480);
+            GameAltTabGraceSeconds = Math.Clamp(h.GameAltTabGraceSeconds, 0, 300);
+            RespectActiveRdpSession = h.RespectActiveRdpSession;
+            RdpIdleFallbackMinutes = Math.Clamp(h.RdpIdleFallbackMinutes, 0, 480);
+            GameAllowlistText = string.Join(", ", s.GameFilters?.Allowlist ?? []);
+            GameIgnoreListText = string.Join(", ", s.GameFilters?.IgnoreList ?? []);
+            _lastSavedFilterSignature = BuildFilterSignature(s.GameFilters);
+            RestoreHeuristicOnStartup = s.KeepAwake.StartupMode == StartupKeepAwakeMode.RestoreHeuristic;
+            UpdateHibernateWarningBanner();
+        }
+        finally
+        {
+            _isLoadingFromService = false;
+        }
+    }
+
+    private void Persist()
+    {
+        if (_isLoadingFromService)
+        {
+            return;
+        }
+
+        _sleepControl.UpdateSettings(s =>
+        {
+            var h = s.Heuristic;
+            h.Sensitivity = Sensitivity;
+            h.SleepAction = SleepAction;
+            h.PreSleepWarningSeconds = Math.Clamp(PreSleepWarningSeconds, 0, 120);
+            h.CustomQuietMinutesAc = Math.Clamp(CustomQuietMinutesAc, 0, 240);
+            h.CustomQuietMinutesBattery = Math.Clamp(CustomQuietMinutesBattery, 0, 240);
+            h.LowBatteryForceSleepPercent = LowBatteryForceSleepPercent <= 0 ? 0 : Math.Clamp(LowBatteryForceSleepPercent, 5, 40);
+            h.AllowDisplayOffDuringBackgroundWork = AllowDisplayOffDuringBackgroundWork;
+            h.TurnOffDisplaysBeforeSleep = TurnOffDisplaysBeforeSleep;
+            h.MouseJitterTolerancePx = Math.Clamp(MouseJitterTolerancePx, 0, 50);
+            h.DownWeightStuckNonAllowedRequests = DownWeightStuckNonAllowedRequests;
+            h.StuckRequestThresholdMinutes = Math.Clamp(StuckRequestThresholdMinutes, 5, 240);
+            h.StuckDisplayRequestThresholdMinutes = Math.Clamp(StuckDisplayRequestThresholdMinutes, 15, 240);
+            h.GhostWakeObservationMinutes = Math.Clamp(GhostWakeObservationMinutes, 1, 15);
+            h.RepeatGhostWakeThreshold = Math.Clamp(RepeatGhostWakeThreshold, 2, 10);
+            h.PostGhostWakeFastSleepMinutes = Math.Clamp(PostGhostWakeFastSleepMinutes, 0, 15);
+            h.EnableTemporarySystemMitigations = EnableTemporarySystemMitigations;
+            h.MitigationTtlHours = Math.Clamp(MitigationTtlHours, 1, 168);
+            h.EnableGpuSignal = EnableGpuSignal;
+            h.EnableDiskIoSignal = EnableDiskIoSignal;
+            h.EnableAdaptiveRoutineLearning = EnableAdaptiveRoutineLearning;
+            h.EnableGameDetection = EnableGameDetection;
+            h.UnattendedGameFallbackMinutes = Math.Clamp(UnattendedGameFallbackMinutes, 0, 480);
+            h.GameAltTabGraceSeconds = Math.Clamp(GameAltTabGraceSeconds, 0, 300);
+            h.RespectActiveRdpSession = RespectActiveRdpSession;
+            h.RdpIdleFallbackMinutes = Math.Clamp(RdpIdleFallbackMinutes, 0, 480);
+        });
+    }
+
+    private void ApplyLiveState(SleepControlLiveState live)
+    {
+        if (CurrentMode != live.Mode)
+        {
+            CurrentMode = live.Mode;
+            OnPropertyChanged(nameof(IsMonitorOnlySelected));
+            OnPropertyChanged(nameof(IsKeepAwakeSelected));
+            OnPropertyChanged(nameof(IsAutoSleepSelected));
+            OnPropertyChanged(nameof(IsHeuristicSelected));
+        }
+
+        var expectedRestore = live.Settings.KeepAwake.StartupMode == StartupKeepAwakeMode.RestoreHeuristic;
+        if (RestoreHeuristicOnStartup != expectedRestore)
+        {
+            _isLoadingFromService = true;
+            RestoreHeuristicOnStartup = expectedRestore;
+            _isLoadingFromService = false;
+        }
+
+        ExecutionStateBadge = live.ExecutionStateSummary;
+        SelectedTechnicalDetails = live.HeuristicTechnicalDetails;
+
+        var game = live.Telemetry.GameDetection;
+        LiveGameSummaryText = game is { IsGameDetected: true }
+            ? $"Game detected: {game.ProcessName} ({HeuristicAutoSleepEvaluator.FormatGameDetail(game)})"
+            : EnableGameDetection
+                ? "No active game detected"
+                : "Game detection disabled";
+
+        var rdp = live.Telemetry.RemoteSession;
+        LiveRdpSummaryText = rdp is { IsRdpSessionActive: true }
+            ? $"Active RDP session{(string.IsNullOrWhiteSpace(rdp.ClientName) ? string.Empty : $" ({rdp.ClientName})")}"
+            : RespectActiveRdpSession
+                ? "Local console / No active RDP session"
+                : "RDP awareness disabled";
+
+        var currentFilterSig = BuildFilterSignature(live.Settings.GameFilters);
+        if (!string.Equals(currentFilterSig, _lastSavedFilterSignature, StringComparison.Ordinal))
+        {
+            GameAllowlistText = string.Join(", ", live.Settings.GameFilters?.Allowlist ?? []);
+            GameIgnoreListText = string.Join(", ", live.Settings.GameFilters?.IgnoreList ?? []);
+            _lastSavedFilterSignature = currentFilterSig;
+        }
+
+        SignalRows.Clear();
+        ActiveMitigations.Clear();
+        RecentGhostWakes.Clear();
+        if (live.HeuristicEval is { } eval)
+        {
+            PhaseBadgeText = FormatPhase(eval.Phase);
+            ModeBannerTitle = "Heuristic Auto-Sleep Active (Autopilot)";
+            ModeBannerSubtitle = eval.PlainEnglishSummary;
+            BaselineMaturityPercent = eval.BaselineMaturityPercent;
+            BaselineStatusText = eval.IsWarmingUp
+                ? $"Warming up baseline ({eval.BaselineMaturityPercent}%) — using conservative defaults"
+                : $"Adapted rolling quiet baseline ({eval.BaselineMaturityPercent}%)";
+            BaselineHeadlineText = eval.IsWarmingUp
+                ? $"Warming up ({eval.BaselineMaturityPercent}%)"
+                : $"Adapted ({eval.BaselineMaturityPercent}%)";
+            BaselineDetailText = eval.IsWarmingUp
+                ? (eval.IsLearningQuietBaselineNow
+                    ? $"Learning quiet floor now · {eval.ActivityContextLabel}"
+                    : "Learns after 5m idle · Saved across reboots")
+                : $"Rolling baseline (saved) · {eval.ActivityContextLabel}";
+            SignalHealthSubtitleText = eval.IsWarmingUp
+                ? (eval.IsLearningQuietBaselineNow
+                    ? "Learning quiet floor from idle telemetry now (saved across reboots) · Noisy signals auto-prune."
+                    : "Quiet floor learns after 5m idle (saved across reboots) · Active work highs & routine learning now.")
+                : "Rolling quiet baseline adapted (saved across reboots) · Noisy signals auto-prune.";
+            CompositeScoreText = $"{eval.CompositeWorkScore:F2} (hold ≥ {eval.HoldThreshold:F2} / release ≤ {eval.ReleaseThreshold:F2})";
+            CompositeScoreValueText = $"{eval.CompositeWorkScore:F2}";
+            CompositeThresholdsText = $"Hold ≥ {eval.HoldThreshold:F2} · Release ≤ {eval.ReleaseThreshold:F2}";
+            QuietWindowText = eval.Phase == HeuristicPhase.BackgroundWork
+                ? "Paused during background work"
+                : $"{KeepAwakeRuleEvaluator.FormatTimeSpanCompact(eval.QuietElapsed)} / {KeepAwakeRuleEvaluator.FormatTimeSpanCompact(eval.QuietTarget)}";
+            HasSessionPatience = eval.SessionExtraPatienceMinutes >= 0.5;
+            SessionPatienceDetailText = HasSessionPatience
+                ? $"+{eval.SessionExtraPatienceMinutes:F0}m session patience (decays over active use)"
+                : string.Empty;
+
+            HasAllowedRequestBanner = !string.IsNullOrWhiteSpace(eval.AllowedExternalRequestNote);
+            AllowedRequestBannerText = eval.AllowedExternalRequestNote ?? string.Empty;
+
+            HasStuckRequestBanner = !string.IsNullOrWhiteSpace(eval.StuckExternalRequestNote);
+            StuckRequestBannerText = eval.StuckExternalRequestNote ?? string.Empty;
+
+            HasPostWakeBanner = !string.IsNullOrWhiteSpace(eval.PostWakeObservationNote);
+            PostWakeBannerText = eval.PostWakeObservationNote ?? string.Empty;
+
+            HasGameStatusBanner = !string.IsNullOrWhiteSpace(eval.GameStatusNote);
+            GameStatusBannerText = eval.GameStatusNote ?? string.Empty;
+
+            HasRdpStatusBanner = !string.IsNullOrWhiteSpace(eval.RdpStatusNote);
+            RdpStatusBannerText = eval.RdpStatusNote ?? string.Empty;
+
+            HasPowerPlanConflictBanner = !string.IsNullOrWhiteSpace(eval.PowerPlanConflictNote);
+            PowerPlanConflictBannerText = eval.PowerPlanConflictNote ?? string.Empty;
+
+            var routineParts = new List<string>();
+            if (!string.IsNullOrWhiteSpace(eval.RoutineWindowNote))
+                routineParts.Add(eval.RoutineWindowNote);
+            if (eval.IsPostJobCooldownActive)
+                routineParts.Add("Post-job cooldown active (sleeping sooner after completed workload)");
+            if (eval.IsOsMaintenanceDampened)
+                routineParts.Add("OS background maintenance dampened (10m cap)");
+            HasRoutineStatusBanner = routineParts.Count > 0;
+            RoutineStatusBannerText = string.Join(" · ", routineParts);
+
+            foreach (var sig in eval.Signals)
+            {
+                SignalRows.Add(new HeuristicSignalRowViewModel { Score = sig });
+            }
+
+            if (eval.ActiveMitigations is { Count: > 0 } mits)
+            {
+                foreach (var m in mits)
+                {
+                    ActiveMitigations.Add(new HeuristicMitigationRowViewModel { Record = m });
+                }
+            }
+
+            if (eval.RecentGhostWakes is { Count: > 0 } gws)
+            {
+                foreach (var g in gws)
+                {
+                    RecentGhostWakes.Add(g);
+                }
+            }
+
+            HasActiveMitigations = ActiveMitigations.Count > 0;
+            HasRecentGhostWakes = RecentGhostWakes.Count > 0;
+        }
+        else
+        {
+            PhaseBadgeText = live.Mode == SleepControlMode.MonitorOnly ? "Monitor Only" : $"In {live.Mode}";
+            ModeBannerTitle = live.Mode == SleepControlMode.MonitorOnly
+                ? "Heuristic Auto-Sleep Disarmed (Monitor Only)"
+                : $"Paused — {live.Mode} Mode Is Active";
+            ModeBannerSubtitle = "Activating Heuristic Auto-Sleep automatically turns off manual Keep Awake and Auto-Sleep Guard rules so modes never overlap.";
+            BaselineHeadlineText = $"Baseline ({BaselineMaturityPercent}%)";
+            BaselineDetailText = "Paused while another mode is active";
+            SignalHealthSubtitleText = "Quiet floor learns after 5m idle (saved across reboots) · Noisy signals auto-prune.";
+            CompositeScoreValueText = "—";
+            CompositeThresholdsText = "Paused";
+            QuietWindowText = "Inactive";
+            HasSessionPatience = false;
+            SessionPatienceDetailText = string.Empty;
+            HasAllowedRequestBanner = false;
+            HasStuckRequestBanner = false;
+            HasPostWakeBanner = false;
+            HasGameStatusBanner = false;
+            HasRdpStatusBanner = false;
+            HasPowerPlanConflictBanner = false;
+            PowerPlanConflictBannerText = string.Empty;
+            HasRoutineStatusBanner = false;
+            RoutineStatusBannerText = string.Empty;
+            HasActiveMitigations = false;
+            HasRecentGhostWakes = false;
+        }
+
+        UpdateHibernateWarningBanner();
+        OnPropertyChanged(nameof(HasAnySituationalBanner));
+        OnPropertyChanged(nameof(IsPhaseOk));
+        OnPropertyChanged(nameof(IsPhaseAccent));
+        OnPropertyChanged(nameof(IsPhaseWarn));
+    }
+
+    private void UpdateHibernateWarningBanner()
+    {
+        var showWarn = SleepAction == PowerCompletionAction.Hibernate && !_sleepControl.IsHibernateAvailable;
+        HasHibernateWarningBanner = showWarn;
+        HibernateWarningBannerText = showWarn
+            ? "Hibernate is disabled in Windows (hiberfil.sys unavailable) — Heuristic will automatically fall back to Sleep unless Hibernate is enabled (powercfg /h on)."
+            : string.Empty;
+        OnPropertyChanged(nameof(HasAnySituationalBanner));
+    }
+
+    private static List<string> ParseListText(string? raw) =>
+        GameDetectionClassifier.NormalizeFilterEntries(
+            (raw ?? string.Empty).Split([',', '\r', '\n', ';'], StringSplitOptions.RemoveEmptyEntries));
+
+    private static string BuildFilterSignature(GameFilterLists? filters) =>
+        filters is null
+            ? "|"
+            : $"{string.Join(",", filters.Allowlist)}|{string.Join(",", filters.IgnoreList)}";
+
+    private static string FormatPhase(HeuristicPhase phase) =>
+        phase switch
+        {
+            HeuristicPhase.ActiveUse => "Active Use",
+            HeuristicPhase.BackgroundWork => "Background Work (Hold)",
+            HeuristicPhase.QuietObservation => "Quiet Window",
+            HeuristicPhase.DisplayDimmed => "Displays Off (Quiet)",
+            HeuristicPhase.PreSleepCountdown => "Pre-Sleep Countdown",
+            _ => "Disarmed"
+        };
+}

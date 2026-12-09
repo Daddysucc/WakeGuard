@@ -1,0 +1,214 @@
+using System.Text;
+using WakeGuard.Core.Models;
+
+namespace WakeGuard.Core.Services;
+
+/// <summary>
+/// Builds machine-agnostic, structured monospace Technical Details breakdowns for
+/// Keep Awake and Auto-Sleep state, rules, media/fullscreen/input telemetry, and power commands.
+/// </summary>
+public static class SleepControlTechnicalDetailsFormatter
+{
+    public static string BuildKeepAwakeDetails(
+        SleepControlSettings settings,
+        SystemTelemetrySnapshot telemetry,
+        KeepAwakeEvaluationResult? eval,
+        string executionStateSummary,
+        bool isShutdownBlockActive,
+        string? shutdownBlockReason,
+        string lastCommandText)
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine($"Session Mode:       {settings.Mode}");
+        sb.AppendLine($"Execution State:    {executionStateSummary}");
+        sb.AppendLine($"Shutdown Block:     {(isShutdownBlockActive ? $"Active ({shutdownBlockReason})" : "Inactive")}");
+        sb.AppendLine($"Hold Flags:         Sleep={settings.KeepAwake.BlockSleep}, Display={settings.KeepAwake.BlockDisplay}, InteractiveShutdown={settings.KeepAwake.BlockInteractiveShutdown}");
+        sb.AppendLine($"Rule Match Mode:    {settings.KeepAwake.MatchMode}");
+        sb.AppendLine($"Completion Action:  {settings.KeepAwake.CompletionAction}");
+        sb.AppendLine($"CPU / Network:      CPU={telemetry.CpuUsagePercent:F1}% | Net={KeepAwakeRuleEvaluator.FormatThroughput(telemetry.TotalNetworkKBps)}");
+        sb.AppendLine($"Battery State:      {(telemetry.HasBattery ? $"{(telemetry.IsOnBattery ? "On Battery" : "AC Power")} ({telemetry.BatteryPercent}%)" : "No System Battery")}");
+        sb.AppendLine($"Last Power Command: {lastCommandText}");
+
+        if (eval is not null)
+        {
+            sb.AppendLine($"Evaluation Summary: {eval.SummaryStatusText}");
+            if (eval.RuleDetails.Count > 0)
+            {
+                sb.AppendLine("Rule Breakdown:");
+                foreach (var d in eval.RuleDetails)
+                {
+                    sb.AppendLine($"  • {d.RuleName,-8} | {(d.IsSatisfied ? "MET     " : "HOLDING "),-8} | Now={d.CurrentReadingText} | Target={d.ThresholdText} | Window={d.SustainProgressText}");
+                }
+            }
+        }
+
+        return sb.ToString().TrimEnd();
+    }
+
+    public static string BuildAutoSleepDetails(
+        SleepControlSettings settings,
+        SystemTelemetrySnapshot telemetry,
+        AutoSleepEvaluationResult? eval,
+        string lastCommandText)
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine($"Session Mode:       {settings.Mode}");
+        sb.AppendLine($"Display Filter:     {settings.AutoSleep.DisplayIdleFilter} (target {settings.AutoSleep.DisplayIdleMinutes}m)");
+        sb.AppendLine($"Sleep Filter:       {settings.AutoSleep.SleepIdleFilter} (target {settings.AutoSleep.SleepIdleMinutes}m -> {settings.AutoSleep.SleepAction}, warn {settings.AutoSleep.PreSleepWarningSeconds}s)");
+        sb.AppendLine($"Input Idle Times:   Raw={KeepAwakeRuleEvaluator.FormatTimeSpanCompact(telemetry.RawLastInputIdle)} | Keyboard={KeepAwakeRuleEvaluator.FormatTimeSpanCompact(telemetry.KeyboardIdle)} | Mouse={KeepAwakeRuleEvaluator.FormatTimeSpanCompact(telemetry.MouseIdle)}");
+        sb.AppendLine($"Cursor & Jitter:    Pos=({telemetry.CursorX}, {telemetry.CursorY}) | Delta={telemetry.LastCursorDeltaPx:F1}px | Tolerance={settings.AutoSleep.MouseJitterTolerancePx}px | IgnoredAsJitter={telemetry.LastMouseMoveIgnoredAsJitter}");
+        sb.AppendLine($"XInput Controller:  Connected={telemetry.HasConnectedController} | Idle={(telemetry.HasConnectedController ? KeepAwakeRuleEvaluator.FormatTimeSpanCompact(telemetry.ControllerIdle) : "N/A")}");
+        sb.AppendLine($"WASAPI Audible:     {(telemetry.ActiveAudioPlaybackApps.Count > 0 ? $"{string.Join(", ", telemetry.ActiveAudioPlaybackApps)} (max peak {telemetry.MaxAudioPeakLevel:F4})" : "None playing")}");
+        sb.AppendLine($"Fullscreen / QUNS:  Fullscreen={telemetry.IsFullscreenAppActive} ({telemetry.FullscreenAppName ?? "none"}) | ShellState={telemetry.UserNotificationStateText}");
+        sb.AppendLine($"Game Detection:     {FormatGameLine(telemetry.GameDetection, settings.AutoSleep.EnableGameDetection, settings.AutoSleep.EnableUnattendedGameFallback ? settings.AutoSleep.UnattendedGameFallbackMinutes : 0, settings.AutoSleep.GameAltTabGraceSeconds, settings.GameFilters, eval?.IsUnattendedGameFallbackActive == true)}");
+        sb.AppendLine($"Remote Desktop:     {FormatRdpLine(telemetry.RemoteSession, settings.AutoSleep.RespectActiveRdpSession, settings.AutoSleep.RdpIdleFallbackMinutes)}");
+        sb.AppendLine($"External Requests:  {(telemetry.ActiveExternalRequestCallers.Count > 0 ? string.Join(", ", telemetry.ActiveExternalRequestCallers) : "None active")}");
+        sb.AppendLine($"Active Power Plan:  {telemetry.ActivePowerPlanName} ({telemetry.ActivePowerPlanGuid?.ToString("D") ?? "Unknown"})");
+        sb.AppendLine($"Auto Plan Switcher: {(settings.AutoSleep.AutoPowerPlanSwitchEnabled ? $"Enabled (Active={settings.AutoSleep.ActivePowerPlanGuid}, Idle={settings.AutoSleep.IdlePowerPlanGuid} @ {settings.AutoSleep.PowerPlanIdleMinutes}m)" : "Disabled (default)")}");
+        sb.AppendLine($"Last Power Command: {lastCommandText}");
+
+        if (eval is not null)
+        {
+            sb.AppendLine($"Evaluator Status:   {eval.SummaryStatusText}");
+        }
+
+        return sb.ToString().TrimEnd();
+    }
+
+    public static string BuildHeuristicDetails(
+        SleepControlSettings settings,
+        SystemTelemetrySnapshot telemetry,
+        HeuristicEvaluationResult? eval,
+        HeuristicBaselineTracker tracker,
+        string executionStateSummary,
+        string lastCommandText,
+        bool hibernateAvailable = true,
+        bool isModernStandbyS0ix = false)
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine($"Session Mode:       {settings.Mode}");
+        sb.AppendLine($"Sensitivity Preset: {settings.Heuristic.Sensitivity}");
+        if (settings.Heuristic.CustomQuietMinutesAc > 0 || settings.Heuristic.CustomQuietMinutesBattery > 0)
+        {
+            sb.AppendLine($"Custom Quiet Mins:  AC={(settings.Heuristic.CustomQuietMinutesAc > 0 ? $"{settings.Heuristic.CustomQuietMinutesAc}m" : "Profile")} | Battery={(settings.Heuristic.CustomQuietMinutesBattery > 0 ? $"{settings.Heuristic.CustomQuietMinutesBattery}m" : "Profile")}");
+        }
+        sb.AppendLine($"Execution State:    {executionStateSummary}");
+        sb.AppendLine($"Baseline Maturity:  {(eval is not null ? eval.BaselineMaturityPercent : tracker.GetBaselineMaturityPercent())}% ({(eval is not null ? (eval.IsWarmingUp ? "Warming up with conservative defaults" : "Adapted rolling quiet floor") : (tracker.IsWarmingUp ? "Warming up with conservative defaults" : "Adapted rolling quiet floor"))})");
+        sb.AppendLine($"Display Options:    AllowDisplayOffDuringWork={settings.Heuristic.AllowDisplayOffDuringBackgroundWork}, DimBeforeSleep={settings.Heuristic.TurnOffDisplaysBeforeSleep}");
+        sb.AppendLine($"Sleep Action:       {settings.Heuristic.SleepAction} (warning {settings.Heuristic.PreSleepWarningSeconds}s, low-battery={settings.Heuristic.LowBatteryForceSleepPercent}%)");
+        sb.AppendLine($"Power Capabilities: Hibernate={(hibernateAvailable ? "Available" : "Disabled (no hiberfil.sys)")} | Standby={(isModernStandbyS0ix ? "Modern Standby (S0ix)" : "Classic Sleep (S3)")}");
+        sb.AppendLine($"Stuck Request Rule: System={settings.Heuristic.StuckRequestThresholdMinutes}m, Display={settings.Heuristic.StuckDisplayRequestThresholdMinutes}m (DownWeight={settings.Heuristic.DownWeightStuckNonAllowedRequests})");
+        sb.AppendLine($"Temp System Mit.:   Enabled={settings.Heuristic.EnableTemporarySystemMitigations} (TTL={settings.Heuristic.MitigationTtlHours}h, Probe={settings.Heuristic.MitigationProbeWindowMinutes}m)");
+        sb.AppendLine($"Ghost-Wake Config:  Obs={settings.Heuristic.GhostWakeObservationMinutes}m, Threshold={settings.Heuristic.RepeatGhostWakeThreshold} in {settings.Heuristic.RepeatGhostWakeWindowDays}d, FastReSleep={(settings.Heuristic.PostGhostWakeFastSleepMinutes > 0 ? $"{settings.Heuristic.PostGhostWakeFastSleepMinutes}m" : "Off")}");
+        sb.AppendLine($"Input Idle Times:   Keyboard={KeepAwakeRuleEvaluator.FormatTimeSpanCompact(telemetry.KeyboardIdle)} | Mouse={KeepAwakeRuleEvaluator.FormatTimeSpanCompact(telemetry.MouseIdle)} | Controller={(telemetry.HasConnectedController ? KeepAwakeRuleEvaluator.FormatTimeSpanCompact(telemetry.ControllerIdle) : "N/A")}");
+        sb.AppendLine($"Session / Display:  Locked={telemetry.IsSessionLocked} | Display={telemetry.DisplayPowerState} | Foreground={telemetry.ForegroundAppName ?? "none"}");
+        sb.AppendLine($"Cursor & Jitter:    Pos=({telemetry.CursorX}, {telemetry.CursorY}) | Delta={telemetry.LastCursorDeltaPx:F1}px | Tolerance={settings.Heuristic.MouseJitterTolerancePx}px | IgnoredAsJitter={telemetry.LastMouseMoveIgnoredAsJitter}");
+        sb.AppendLine($"Media & Mic:        Audio={(telemetry.ActiveAudioPlaybackApps.Count > 0 ? string.Join(", ", telemetry.ActiveAudioPlaybackApps) : "None")} (peak {telemetry.MaxAudioPeakLevel:F4}) | Mic={(telemetry.ActiveMicCaptureApps is { Count: > 0 } mics ? string.Join(", ", mics) : "None")} | Webcam={(telemetry.ActiveWebcamApps is { Count: > 0 } webcams ? string.Join(", ", webcams) : "None")} | Fullscreen={telemetry.IsFullscreenAppActive} ({telemetry.FullscreenAppName ?? "none"}) | VideoDecode={telemetry.GpuVideoDecodePercent:F0}%");
+        sb.AppendLine($"Routine Learning:   Enabled={settings.Heuristic.EnableAdaptiveRoutineLearning} | LearnedOffHours={tracker.FormatLearnedOffHoursSummary()}");
+        sb.AppendLine($"Game Detection:     {FormatGameLine(telemetry.GameDetection, settings.Heuristic.EnableGameDetection, settings.Heuristic.UnattendedGameFallbackMinutes, settings.Heuristic.GameAltTabGraceSeconds, settings.GameFilters, eval?.IsUnattendedGameFallbackActive == true)}");
+        sb.AppendLine($"Remote Desktop:     {FormatRdpLine(telemetry.RemoteSession, settings.Heuristic.RespectActiveRdpSession, settings.Heuristic.RdpIdleFallbackMinutes)}");
+        sb.AppendLine($"Top CPU Process:    {(string.IsNullOrWhiteSpace(telemetry.TopCpuProcessName) ? "None" : telemetry.TopCpuProcessName)}");
+        sb.AppendLine($"Last Power Command: {lastCommandText}");
+
+        if (eval is not null)
+        {
+            sb.AppendLine();
+            sb.AppendLine($"Activity Context:   {eval.ActivityContextLabel}");
+            sb.AppendLine($"Phase:              {eval.Phase} (HoldSystemAwake={eval.ShouldHoldSystemAwake})");
+            sb.AppendLine($"Work Score:         {eval.CompositeWorkScore:F2} (Hold >= {eval.HoldThreshold:F2}, Release <= {eval.ReleaseThreshold:F2})");
+            sb.AppendLine($"Quiet Window:       {KeepAwakeRuleEvaluator.FormatTimeSpanCompact(eval.QuietElapsed)} / {KeepAwakeRuleEvaluator.FormatTimeSpanCompact(eval.QuietTarget)}{(eval.SessionExtraPatienceMinutes > 0 ? $" (+{eval.SessionExtraPatienceMinutes:F0}m patience)" : string.Empty)}{(eval.IsGhostWakeFastSleepActive ? " [Ghost-Wake Fast Re-Sleep]" : string.Empty)}");
+            sb.AppendLine($"Decision Summary:   {eval.PlainEnglishSummary}");
+            if (!string.IsNullOrWhiteSpace(eval.RoutineWindowNote))
+                sb.AppendLine($"Routine Window:     {eval.RoutineWindowNote}");
+            if (!string.IsNullOrWhiteSpace(eval.PowerPlanConflictNote))
+                sb.AppendLine($"OS Plan Note:       {eval.PowerPlanConflictNote}");
+            if (!string.IsNullOrWhiteSpace(eval.PostWakeObservationNote))
+                sb.AppendLine($"Post-Wake State:    {eval.PostWakeObservationNote}");
+            if (!string.IsNullOrWhiteSpace(eval.AllowedExternalRequestNote))
+                sb.AppendLine($"Allowed Requests:   {eval.AllowedExternalRequestNote}");
+            if (!string.IsNullOrWhiteSpace(eval.StuckExternalRequestNote))
+                sb.AppendLine($"External Req State: {eval.StuckExternalRequestNote}");
+            if (!string.IsNullOrWhiteSpace(eval.GameStatusNote))
+                sb.AppendLine($"Game Status Note:   {eval.GameStatusNote}");
+            if (!string.IsNullOrWhiteSpace(eval.RdpStatusNote))
+                sb.AppendLine($"RDP Status Note:    {eval.RdpStatusNote}");
+
+            sb.AppendLine("Signals & Learned Baselines:");
+            foreach (var s in eval.Signals)
+            {
+                var workSuffix = tracker.State.Signals.TryGetValue(s.SignalKey, out var rec) && rec.WorkSampleMinutes >= 15.0
+                    ? $" | WorkP50={rec.WorkP50:F1}, WorkP85={rec.WorkP85:F1}"
+                    : string.Empty;
+                sb.AppendLine($"  • {s.DisplayName,-13} | {s.Status,-12} | Wt={s.ReliabilityWeight:F2} | Score={s.ActivityScore:F2} | Now={s.CurrentReadingText} | {s.BaselineText} ({s.ReasonText}){workSuffix}");
+            }
+
+            if (eval.ActiveMitigations is { Count: > 0 } mits)
+            {
+                sb.AppendLine("Active / Probing Reversible Mitigations:");
+                foreach (var m in mits)
+                {
+                    var rem = m.State == MitigationState.Probing && m.ProbeEndsUtc.HasValue
+                        ? $"Probe ends in {KeepAwakeRuleEvaluator.FormatTimeSpanCompact(m.ProbeEndsUtc.Value - telemetry.SampledUtc)}"
+                        : $"TTL left {KeepAwakeRuleEvaluator.FormatTimeSpanCompact(m.ExpiresUtc - telemetry.SampledUtc)}";
+                    sb.AppendLine($"  • {m.TargetName} [{m.Kind}, {m.State}] | {rem} | Repeats={m.RepeatCount} | {m.EvidenceSummary}");
+                }
+            }
+
+            if (eval.RecentGhostWakes is { Count: > 0 } gws)
+            {
+                sb.AppendLine("Recent Ghost-Wake Incidents:");
+                foreach (var g in gws.Take(5))
+                {
+                    sb.AppendLine($"  • {g.WakeTimeUtc.ToLocalTime():yyyy-MM-dd HH:mm} — {g.RawWakeSource}: {g.EvidenceSummary}");
+                }
+            }
+        }
+
+        return sb.ToString().TrimEnd();
+    }
+
+    private static string FormatGameLine(
+        GameDetectionSnapshot? game,
+        bool enabled,
+        int fallbackMinutes,
+        int altTabGraceSec,
+        GameFilterLists filters,
+        bool fallbackActive)
+    {
+        if (!enabled)
+        {
+            return "Disabled in settings";
+        }
+
+        var listSummary = $"Allowlist={filters.Allowlist.Count}, Ignore={filters.IgnoreList.Count}";
+        var fallbackLabel = fallbackMinutes > 0 ? $"{fallbackMinutes}m" : "Off";
+        if (game is null || !game.IsGameDetected)
+        {
+            return $"None detected (AltTabGrace={altTabGraceSec}s, MenuFallback={fallbackLabel}, {listSummary})";
+        }
+
+        var graceTag = game.IsInAltTabGrace ? ", Alt-Tab Grace" : string.Empty;
+        var fbTag = fallbackActive ? ", UnattendedFallback=ACTIVE" : $", MenuFallback={fallbackLabel}";
+        return $"Detected ({game.ProcessName ?? "game"}, Layer={game.MatchedLayer}{graceTag}, BorderlessOrFS={game.IsExclusiveOrBorderless}{fbTag}, {listSummary})";
+    }
+
+    private static string FormatRdpLine(
+        RemoteSessionSnapshot? rdp,
+        bool enabled,
+        int idleFallbackMinutes)
+    {
+        if (!enabled)
+        {
+            return "Disabled in settings";
+        }
+
+        var fbText = idleFallbackMinutes > 0 ? $"{idleFallbackMinutes}m idle fallback" : "Indefinite hold";
+        if (rdp is null || !rdp.IsRdpSessionActive)
+        {
+            return $"Local console / No active RDP ({fbText})";
+        }
+
+        var client = string.IsNullOrWhiteSpace(rdp.ClientName) ? "unknown client" : rdp.ClientName;
+        return $"Active ({rdp.SessionProtocol ?? "RDP"}, Client={client}, Sessions={rdp.ActiveRdpSessionCount}, {fbText})";
+    }
+}

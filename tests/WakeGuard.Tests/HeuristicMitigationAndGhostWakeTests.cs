@@ -1,0 +1,550 @@
+using WakeGuard.Core.Commands;
+using WakeGuard.Core.Interop;
+using WakeGuard.Core.Models;
+using WakeGuard.Core.Services;
+
+namespace WakeGuard.Tests;
+
+public sealed class HeuristicMitigationAndGhostWakeTests
+{
+    private static readonly DateTimeOffset T0 = new(2026, 12, 7, 16, 0, 0, TimeSpan.Zero);
+
+    private sealed class FakeTelemetryProvider : ISystemTelemetryProvider
+    {
+        public double CpuPercent { get; set; } = 2.0;
+        public double GpuPercent { get; set; } = 1.5;
+        public double TotalNetworkKBps { get; set; } = 10.0;
+        public double DiskIoMBps { get; set; } = 0.2;
+        public TimeSpan KeyboardIdle { get; set; } = TimeSpan.FromMinutes(15);
+        public TimeSpan MouseIdle { get; set; } = TimeSpan.FromMinutes(15);
+        public TimeSpan ControllerIdle { get; set; } = TimeSpan.MaxValue;
+        public bool HasConnectedController { get; set; }
+        public List<string> AudibleAudioApps { get; set; } = [];
+        public bool IsFullscreenAppActive { get; set; }
+
+        public SystemTelemetrySnapshot Sample(
+            int mouseJitterTolerancePx,
+            bool pollXInput,
+            bool includeProcesses,
+            bool pollAudioPlayback,
+            bool pollFullscreen,
+            bool pollSystemResources,
+            IReadOnlyList<ExternalRequestInfo> activeExternalRequests,
+            ActivePowerPlanInfo? activePlan,
+            bool pollGameDetection = false,
+            GameFilterLists? gameFilters = null,
+            int gameAltTabGraceSeconds = 75,
+            bool pollRemoteSession = false)
+        {
+            var raw = KeyboardIdle < MouseIdle ? KeyboardIdle : MouseIdle;
+            var callers = activeExternalRequests.Select(r => r.CallerName).ToList();
+            return new SystemTelemetrySnapshot(
+                SampledUtc: DateTimeOffset.UtcNow,
+                CpuUsagePercent: CpuPercent,
+                TotalNetworkKBps: TotalNetworkKBps,
+                AdapterNetworkKBps: new Dictionary<string, double>(),
+                HasBattery: false,
+                IsOnBattery: false,
+                BatteryPercent: 100,
+                RunningProcessNames: new HashSet<string>(),
+                RawLastInputIdle: raw,
+                KeyboardIdle: KeyboardIdle,
+                MouseIdle: MouseIdle,
+                ControllerIdle: pollXInput ? ControllerIdle : TimeSpan.MaxValue,
+                HasConnectedController: pollXInput && HasConnectedController,
+                CursorX: 100,
+                CursorY: 100,
+                LastCursorDeltaPx: 0,
+                LastMouseMoveIgnoredAsJitter: false,
+                ActiveAudioPlaybackApps: pollAudioPlayback ? AudibleAudioApps.ToList() : [],
+                MaxAudioPeakLevel: pollAudioPlayback && AudibleAudioApps.Count > 0 ? 0.3 : 0,
+                IsFullscreenAppActive: pollFullscreen && IsFullscreenAppActive,
+                FullscreenAppName: pollFullscreen && IsFullscreenAppActive ? "video-app" : null,
+                UserNotificationStateText: IsFullscreenAppActive ? "RunningD3DFullScreen" : "AcceptsNotifications",
+                HasActiveExternalBlockingRequests: callers.Count > 0,
+                ActiveExternalRequestCallers: callers,
+                ActivePowerPlanGuid: activePlan?.SchemeGuid,
+                ActivePowerPlanName: activePlan?.SchemeName ?? "Balanced",
+                GpuUsagePercent: pollSystemResources ? GpuPercent : 0,
+                IsGpuTelemetryAvailable: pollSystemResources,
+                DiskIoMBps: pollSystemResources ? DiskIoMBps : 0,
+                IsDiskTelemetryAvailable: pollSystemResources,
+                ExternalRequests: activeExternalRequests);
+        }
+
+        public IReadOnlyList<string> GetNetworkAdapterNames() => [];
+        public IReadOnlyList<string> GetRunningProcessNames() => [];
+    }
+
+    private sealed class FakePowerController : ISystemPowerController
+    {
+        public string CurrentExecutionStateSummary { get; private set; } = "ES_CONTINUOUS (None)";
+        public bool IsShutdownBlockActive => false;
+        public string? ShutdownBlockReason => null;
+
+        public PowerCommandResult ApplyKeepAwakeHold(bool blockSleep, bool blockDisplay, bool blockInteractiveShutdown, string reason)
+        {
+            CurrentExecutionStateSummary = blockSleep ? "ES_CONTINUOUS | ES_SYSTEM_REQUIRED" : "ES_CONTINUOUS";
+            return new PowerCommandResult(true, $"FAKE_Hold({CurrentExecutionStateSummary})");
+        }
+
+        public PowerCommandResult ClearKeepAwakeHold()
+        {
+            CurrentExecutionStateSummary = "ES_CONTINUOUS (None)";
+            return new PowerCommandResult(true, "FAKE_ClearHold");
+        }
+
+        public PowerCommandResult TurnOffDisplays() => new(true, "FAKE_DisplayOff");
+        public PowerCommandResult ExecutePowerAction(PowerCompletionAction action) => new(true, $"FAKE_{action}");
+        public Task<PowerCommandResult> SetActivePowerPlanAsync(Guid schemeGuid, CancellationToken ct = default) =>
+            Task.FromResult(new PowerCommandResult(true, $"FAKE_Plan({schemeGuid:D})"));
+        public void Dispose() { }
+    }
+
+    private sealed class FakeMitigationController : ISystemMitigationController
+    {
+        public List<(CallerType Type, string Raw, PowerRequestTypeFlags Flags)> AppliedOverrides { get; } = [];
+        public List<(CallerType Type, string Raw)> RemovedOverrides { get; } = [];
+        public List<string> DisabledWakeDevices { get; } = [];
+        public List<string> RestoredWakeDevices { get; } = [];
+
+        public Task<PowerCommandResult> ApplyTemporaryRequestOverrideAsync(
+            CallerType callerType,
+            string rawCallerName,
+            PowerRequestTypeFlags flags,
+            CancellationToken ct = default)
+        {
+            AppliedOverrides.Add((callerType, rawCallerName, flags));
+            return Task.FromResult(new PowerCommandResult(true, $"FAKE_powercfg /requestsoverride {callerType} \"{rawCallerName}\" {flags}"));
+        }
+
+        public Task<PowerCommandResult> RemoveTemporaryRequestOverrideAsync(
+            CallerType callerType,
+            string rawCallerName,
+            CancellationToken ct = default)
+        {
+            RemovedOverrides.Add((callerType, rawCallerName));
+            return Task.FromResult(new PowerCommandResult(true, $"FAKE_powercfg /requestsoverride {callerType} \"{rawCallerName}\""));
+        }
+
+        public Task<PowerCommandResult> ApplyTemporaryDisableDeviceWakeAsync(
+            string deviceName,
+            CancellationToken ct = default)
+        {
+            DisabledWakeDevices.Add(deviceName);
+            return Task.FromResult(new PowerCommandResult(true, $"FAKE_powercfg /devicedisablewake \"{deviceName}\""));
+        }
+
+        public Task<PowerCommandResult> RestoreDeviceWakeAsync(
+            string deviceName,
+            CancellationToken ct = default)
+        {
+            RestoredWakeDevices.Add(deviceName);
+            return Task.FromResult(new PowerCommandResult(true, $"FAKE_powercfg /deviceenablewake \"{deviceName}\""));
+        }
+    }
+
+    private static SystemTelemetrySnapshot QuietSnapshot(
+        IReadOnlyList<ExternalRequestInfo>? externalReqs = null,
+        TimeSpan? kbIdle = null,
+        TimeSpan? mouseIdle = null,
+        double cpu = 2.0,
+        double gpu = 1.5,
+        double net = 10.0,
+        double disk = 0.2,
+        IEnumerable<string>? audio = null,
+        bool isFullscreen = false)
+    {
+        var kb = kbIdle ?? TimeSpan.FromMinutes(15);
+        var ms = mouseIdle ?? TimeSpan.FromMinutes(15);
+        var reqs = externalReqs ?? [];
+        var audioList = audio?.ToList() ?? [];
+        return new SystemTelemetrySnapshot(
+            SampledUtc: T0,
+            CpuUsagePercent: cpu,
+            TotalNetworkKBps: net,
+            AdapterNetworkKBps: new Dictionary<string, double>(),
+            HasBattery: false,
+            IsOnBattery: false,
+            BatteryPercent: 100,
+            RunningProcessNames: new HashSet<string>(),
+            RawLastInputIdle: kb < ms ? kb : ms,
+            KeyboardIdle: kb,
+            MouseIdle: ms,
+            ControllerIdle: TimeSpan.MaxValue,
+            HasConnectedController: false,
+            CursorX: 100,
+            CursorY: 100,
+            LastCursorDeltaPx: 0,
+            LastMouseMoveIgnoredAsJitter: false,
+            ActiveAudioPlaybackApps: audioList,
+            MaxAudioPeakLevel: audioList.Count > 0 ? 0.3 : 0,
+            IsFullscreenAppActive: isFullscreen,
+            FullscreenAppName: isFullscreen ? "video-app" : null,
+            UserNotificationStateText: isFullscreen ? "RunningD3DFullScreen" : "AcceptsNotifications",
+            HasActiveExternalBlockingRequests: reqs.Count > 0,
+            ActiveExternalRequestCallers: reqs.Select(r => r.CallerName).ToList(),
+            ActivePowerPlanGuid: null,
+            ActivePowerPlanName: "Balanced",
+            GpuUsagePercent: gpu,
+            IsGpuTelemetryAvailable: true,
+            DiskIoMBps: disk,
+            IsDiskTelemetryAvailable: true,
+            ExternalRequests: reqs);
+    }
+
+    [Fact]
+    public void StuckExecutionOrAwayModeRequest_DownWeightsAfterThreshold()
+    {
+        var eval = new HeuristicAutoSleepEvaluator(new HeuristicBaselineTracker(null, T0));
+        var cfg = new HeuristicConfig { StuckRequestThresholdMinutes = 45 };
+        eval.Reset(T0);
+
+        var reqs = new[] { new ExternalRequestInfo("background-sync.exe", PowerRequestTypeFlags.Execution | PowerRequestTypeFlags.AwayMode, false) };
+        Assert.Equal(HeuristicPhase.BackgroundWork, eval.Evaluate(cfg, QuietSnapshot(reqs), T0.AddMinutes(30)).Phase);
+
+        var after = eval.Evaluate(cfg, QuietSnapshot(reqs), T0.AddMinutes(46));
+        Assert.Equal(HeuristicPhase.QuietObservation, after.Phase);
+        Assert.Single(after.ActiveMitigations!);
+        Assert.Equal(MitigationKind.SoftStuckRequest, after.ActiveMitigations![0].Kind);
+    }
+
+    [Fact]
+    public void RepeatedIdleRenewals_AccelerateStuckDetectionAcrossQuietCycles()
+    {
+        var eval = new HeuristicAutoSleepEvaluator(new HeuristicBaselineTracker(null, T0));
+        var cfg = new HeuristicConfig { StuckRequestThresholdMinutes = 45 };
+        eval.Reset(T0);
+
+        var req = new[] { new ExternalRequestInfo("periodic-agent.exe", PowerRequestTypeFlags.System, false) };
+
+        // Renewal #1 (6m quiet) -> disappears -> Renewal #2 (6m) -> disappears -> Renewal #3 (6m) -> cumulative 18m >= 15m triggers early
+        eval.Evaluate(cfg, QuietSnapshot(req), T0.AddMinutes(6));
+        eval.Evaluate(cfg, QuietSnapshot([]), T0.AddMinutes(7));
+        eval.Evaluate(cfg, QuietSnapshot(req), T0.AddMinutes(13));
+        eval.Evaluate(cfg, QuietSnapshot([]), T0.AddMinutes(14));
+        eval.Evaluate(cfg, QuietSnapshot(req), T0.AddMinutes(15));
+        var r3 = eval.Evaluate(cfg, QuietSnapshot(req), T0.AddMinutes(21));
+
+        Assert.Equal(HeuristicPhase.QuietObservation, r3.Phase);
+        Assert.Single(r3.ActiveMitigations!);
+    }
+
+    [Fact]
+    public void StuckDisplayGuardrail_ProtectsVideoAndWork_AndOnlyFlagsAfterLongFlatQuiet()
+    {
+        var eval = new HeuristicAutoSleepEvaluator(new HeuristicBaselineTracker(null, T0));
+        var cfg = new HeuristicConfig { StuckRequestThresholdMinutes = 45, StuckDisplayRequestThresholdMinutes = 60 };
+        eval.Reset(T0);
+
+        var dispReq = new[] { new ExternalRequestInfo("viewer-app.exe", PowerRequestTypeFlags.Display, false) };
+
+        // 1. At 50m of quiet, DISPLAY still protects screen (stricter 60m guardrail)
+        var r50 = eval.Evaluate(cfg, QuietSnapshot(dispReq), T0.AddMinutes(50));
+        Assert.Equal(HeuristicPhase.ActiveUse, r50.Phase);
+        Assert.Empty(r50.ActiveMitigations!);
+
+        // 2. Active GPU/audio playback resets the DISPLAY quiet timer cleanly
+        var rMedia = eval.Evaluate(cfg, QuietSnapshot(dispReq, gpu: 55.0), T0.AddMinutes(55));
+        Assert.Equal(HeuristicPhase.ActiveUse, rMedia.Phase);
+
+        // 3. Past 60m of flat quiet with zero media, GPU, CPU, Net, Disk, and input -> DISPLAY lock mitigated
+        eval.Evaluate(cfg, QuietSnapshot(dispReq), T0.AddMinutes(56));
+        var r65 = eval.Evaluate(cfg, QuietSnapshot(dispReq), T0.AddMinutes(120));
+        Assert.Equal(HeuristicPhase.QuietObservation, r65.Phase);
+        Assert.Single(r65.ActiveMitigations!);
+    }
+
+    [Fact]
+    public void GhostWake_ZeroActivityAcrossObservationWindow_RecordsIncident()
+    {
+        var eval = new HeuristicAutoSleepEvaluator(new HeuristicBaselineTracker(null, T0));
+        var cfg = new HeuristicConfig { GhostWakeObservationMinutes = 4, RepeatGhostWakeThreshold = 2 };
+        eval.Reset(T0);
+
+        eval.BeginPostWakeObservation(new LastWakeInfo(T0, "USB Receiver", "Wake Details", "EventLog"), T0, cfg);
+        eval.Evaluate(cfg, QuietSnapshot(), T0.AddMinutes(2));
+        var res = eval.Evaluate(cfg, QuietSnapshot(), T0.AddMinutes(5));
+
+        Assert.Single(res.RecentGhostWakes!);
+        Assert.Contains(res.MitigationEvents!, e => e.EventKind == HeuristicMitigationEventKind.GhostWakeDetected);
+        Assert.Empty(res.ActiveMitigations!); // Single isolated ghost wake does NOT trigger repeat probation yet
+    }
+
+    [Fact]
+    public void LegitimateWake_InputOrAudioOrWorkDuringObservation_DoesNotRecordGhostWake()
+    {
+        var eval = new HeuristicAutoSleepEvaluator(new HeuristicBaselineTracker(null, T0));
+        var cfg = new HeuristicConfig { GhostWakeObservationMinutes = 4 };
+        eval.Reset(T0);
+
+        // Input makes wake legitimate
+        eval.BeginPostWakeObservation(new LastWakeInfo(T0, "HID Keyboard", "", "EventLog"), T0, cfg);
+        var rInput = eval.Evaluate(cfg, QuietSnapshot(kbIdle: TimeSpan.FromSeconds(5)), T0.AddMinutes(1));
+        Assert.Contains("legitimate", rInput.PostWakeObservationNote, StringComparison.OrdinalIgnoreCase);
+
+        // Audible audio makes wake legitimate
+        eval.BeginPostWakeObservation(new LastWakeInfo(T0, "Audio Timer", "", "EventLog"), T0.AddMinutes(2), cfg);
+        eval.Evaluate(cfg, QuietSnapshot(audio: ["media-player"]), T0.AddMinutes(3));
+        var rAfterAudio = eval.Evaluate(cfg, QuietSnapshot(), T0.AddMinutes(8));
+        Assert.Empty(rAfterAudio.RecentGhostWakes!);
+    }
+
+    [Fact]
+    public void RepeatGhostWaker_EscalatesOnThreshold_AndRespectsEthernetWolHardLock()
+    {
+        var eval = new HeuristicAutoSleepEvaluator(new HeuristicBaselineTracker(null, T0));
+        var cfg = new HeuristicConfig
+        {
+            GhostWakeObservationMinutes = 4,
+            RepeatGhostWakeThreshold = 2,
+            EnableTemporarySystemMitigations = true
+        };
+        eval.Reset(T0);
+
+        var ethWake = new LastWakeInfo(T0, "Ethernet GbE Controller", "PCI Express Root Port", "EventLog");
+
+        // Ghost wake #1
+        eval.BeginPostWakeObservation(ethWake, T0, cfg);
+        eval.Evaluate(cfg, QuietSnapshot(), T0.AddMinutes(5));
+        Assert.Empty(eval.Mitigations.ActiveMitigations);
+
+        // Ghost wake #2 within 7 days -> escalates, but Ethernet WoL lock blocks TemporaryWakeArmDisable!
+        eval.BeginPostWakeObservation(ethWake, T0.AddHours(2), cfg);
+        var res = eval.Evaluate(cfg, QuietSnapshot(), T0.AddHours(2).AddMinutes(5));
+
+        Assert.Contains(res.MitigationEvents!, e => e.EventKind == HeuristicMitigationEventKind.MitigationBlockedByWolLock);
+        Assert.Single(res.ActiveMitigations!);
+        Assert.Equal(MitigationKind.SoftGhostWakeAlert, res.ActiveMitigations![0].Kind);
+    }
+
+    [Fact]
+    public void OptInTemporarySystemMitigation_AppliesOverrideAndWakeDisableForNonEthernet()
+    {
+        var eval = new HeuristicAutoSleepEvaluator(new HeuristicBaselineTracker(null, T0));
+        var cfg = new HeuristicConfig
+        {
+            GhostWakeObservationMinutes = 4,
+            RepeatGhostWakeThreshold = 2,
+            EnableTemporarySystemMitigations = true
+        };
+        eval.Reset(T0);
+
+        var usbWake = new LastWakeInfo(T0, "USB Optical Mouse (001)", "HID-compliant mouse", "EventLog");
+        eval.BeginPostWakeObservation(usbWake, T0, cfg);
+        eval.Evaluate(cfg, QuietSnapshot(), T0.AddMinutes(5));
+        eval.BeginPostWakeObservation(usbWake, T0.AddHours(1), cfg);
+        var res = eval.Evaluate(cfg, QuietSnapshot(), T0.AddHours(1).AddMinutes(5));
+
+        Assert.Single(res.ActiveMitigations!);
+        Assert.Equal(MitigationKind.TemporaryWakeArmDisable, res.ActiveMitigations![0].Kind);
+        Assert.Contains(res.MitigationEvents!, e => e.EventKind == HeuristicMitigationEventKind.TemporarySystemMitigationRequested);
+    }
+
+    [Fact]
+    public void TtlExpiration_EntersProbe_AndClearsOnRecovery_OrReMitigatesIfStillMisbehaving()
+    {
+        var eval = new HeuristicAutoSleepEvaluator(new HeuristicBaselineTracker(null, T0));
+        var cfg = new HeuristicConfig
+        {
+            StuckRequestThresholdMinutes = 45,
+            MitigationTtlHours = 24,
+            MitigationProbeWindowMinutes = 15
+        };
+        eval.Reset(T0);
+
+        var req = new[] { new ExternalRequestInfo("stuck-svc", PowerRequestTypeFlags.System, false, CallerType.Service, "SERVICE:stuck-svc", "stuck-svc") };
+        eval.Evaluate(cfg, QuietSnapshot(req), T0.AddMinutes(46));
+        Assert.Single(eval.Mitigations.ActiveMitigations);
+
+        // Jump to 24h TTL expiry -> enters Probing
+        var probeStartRes = eval.Evaluate(cfg, QuietSnapshot(req), T0.AddHours(24).AddMinutes(46));
+        Assert.Contains(probeStartRes.MitigationEvents!, e => e.EventKind == HeuristicMitigationEventKind.ProbeStarted);
+        Assert.Equal(MitigationState.Probing, eval.Mitigations.ActiveMitigations[0].State);
+
+        // Caller is still holding quietly after 3m of probing -> re-mitigates with fresh finite TTL
+        var reMitRes = eval.Evaluate(cfg, QuietSnapshot(req), T0.AddHours(24).AddMinutes(49));
+        Assert.Contains(reMitRes.MitigationEvents!, e => e.EventKind == HeuristicMitigationEventKind.ProbeReMitigated);
+        Assert.Equal(MitigationState.Active, eval.Mitigations.ActiveMitigations[0].State);
+        Assert.Equal(2, eval.Mitigations.ActiveMitigations[0].RepeatCount);
+
+        // Next TTL expires and caller has exited -> ProbeRecovered removes mitigation automatically!
+        eval.Evaluate(cfg, QuietSnapshot([]), T0.AddHours(48).AddMinutes(50));
+        var recRes = eval.Evaluate(cfg, QuietSnapshot([]), T0.AddHours(49).AddMinutes(10));
+        Assert.Contains(recRes.MitigationEvents!, e => e.EventKind == HeuristicMitigationEventKind.ProbeRecovered);
+        Assert.Empty(eval.Mitigations.ActiveMitigations);
+    }
+
+    [Fact]
+    public async Task Coordinator_StartupReconcilesOverdueMitigations_AndModeSwitchTearsDownOsMitigations()
+    {
+        using var db = new TempDatabaseFixture();
+        var configStore = new SleepControlConfigStore(db.Store);
+        var telemetry = new FakeTelemetryProvider();
+        var power = new FakePowerController();
+        var mitController = new FakeMitigationController();
+        var plan = new ActivePowerPlanInfo(PowerBroadcastConstants.SchemeBalanced, "Balanced", 600, 1800);
+
+        // Seed an expired temporary OS mitigation persisted before a crash
+        configStore.SaveHeuristicMitigations(new HeuristicMitigationStoreState
+        {
+            ActiveMitigations =
+            [
+                new TemporaryMitigationRecord
+                {
+                    MitigationId = "stale_1",
+                    Kind = MitigationKind.TemporaryRequestOverride,
+                    State = MitigationState.Active,
+                    TargetName = "stale-app.exe",
+                    CanonicalKey = "PROCESS:stale-app.exe",
+                    RawTargetName = "stale-app.exe",
+                    CallerType = CallerType.Process,
+                    MitigatedRequestFlags = PowerRequestTypeFlags.System,
+                    CreatedUtc = T0.AddHours(-30),
+                    ExpiresUtc = T0.AddHours(-6)
+                }
+            ]
+        }, T0.AddHours(-30));
+
+        var cfg = configStore.Load();
+        cfg.Mode = SleepControlMode.Heuristic;
+        cfg.Heuristic.EnableTemporarySystemMitigations = true;
+        configStore.Save(cfg, T0.AddMinutes(-1));
+
+        // 1. Startup must revert the expired OS override immediately
+        using var coord = new SleepControlCoordinator(
+            configStore, db.Store, telemetry, power, () => [], () => plan,
+            initialNowUtc: T0, mitigationController: mitController);
+
+        Assert.Contains((CallerType.Process, "stale-app.exe"), mitController.RemovedOverrides);
+        Assert.Empty(configStore.LoadHeuristicMitigations().ActiveMitigations);
+
+        // 2. Apply a live non-Ethernet wake disable mitigation then switch mode -> teardown must restore device wake!
+        var activeState = configStore.LoadHeuristicMitigations();
+        activeState.ActiveMitigations.Add(new TemporaryMitigationRecord
+        {
+            MitigationId = "usb_1",
+            Kind = MitigationKind.TemporaryWakeArmDisable,
+            State = MitigationState.Active,
+            TargetName = "USB Mouse",
+            CanonicalKey = "USB Mouse",
+            RawTargetName = "USB Mouse",
+            CreatedUtc = T0,
+            ExpiresUtc = T0.AddHours(24)
+        });
+        configStore.SaveHeuristicMitigations(activeState, T0);
+
+        using var coord2 = new SleepControlCoordinator(
+            configStore, db.Store, telemetry, power, () => [], () => plan,
+            initialNowUtc: T0.AddMinutes(1), mitigationController: mitController);
+        coord2.SetMode(SleepControlMode.MonitorOnly, ChangeInitiator.User, nowOverrideUtc: T0.AddMinutes(2));
+
+        Assert.Contains("USB Mouse", mitController.RestoredWakeDevices);
+        Assert.Contains(db.Store.GetChangeLog(50), e => e.ActionType == ChangeActionType.HeuristicMitigationExpired);
+    }
+
+    [Fact]
+    public async Task ExplicitAllowedCallerAndActiveManualKeepAwake_NeverMitigatedOrSuppressed()
+    {
+        using var db = new TempDatabaseFixture();
+        var configStore = new SleepControlConfigStore(db.Store);
+        var telemetry = new FakeTelemetryProvider();
+        var power = new FakePowerController();
+        var mitController = new FakeMitigationController();
+        var plan = new ActivePowerPlanInfo(PowerBroadcastConstants.SchemeBalanced, "Balanced", 600, 1800);
+
+        var allowedReqs = new List<ExternalRequestInfo>
+        {
+            new("media-server.exe", PowerRequestTypeFlags.System | PowerRequestTypeFlags.Display, true, CallerType.Process, "PROCESS:media-server.exe", "media-server.exe")
+        };
+
+        var cfg = configStore.Load();
+        cfg.Mode = SleepControlMode.Heuristic;
+        cfg.Heuristic.EnableTemporarySystemMitigations = true;
+        configStore.Save(cfg, T0);
+
+        using var coord = new SleepControlCoordinator(
+            configStore, db.Store, telemetry, power, () => allowedReqs, () => plan,
+            initialNowUtc: T0, mitigationController: mitController);
+
+        // 1. Even after 120 minutes, Allowed caller stays honored and receives zero mitigations
+        await coord.TickAsync(T0.AddMinutes(1));
+        var tick120 = await coord.TickAsync(T0.AddMinutes(120));
+        Assert.Equal(HeuristicPhase.ActiveUse, tick120.HeuristicEval!.Phase);
+        Assert.Empty(tick120.HeuristicEval.ActiveMitigations!);
+        Assert.Empty(mitController.AppliedOverrides);
+
+        // 2. Switching to manual Keep Awake disarms Heuristic completely and holds manual session cleanly
+        coord.SetMode(SleepControlMode.KeepAwake, ChangeInitiator.User, nowOverrideUtc: T0.AddMinutes(121));
+        var tickKa = await coord.TickAsync(T0.AddMinutes(122));
+        Assert.Equal(SleepControlMode.KeepAwake, tickKa.Mode);
+        Assert.Null(tickKa.HeuristicEval);
+        Assert.Empty(mitController.AppliedOverrides);
+    }
+
+    [Fact]
+    public async Task Coordinator_UserActions_Undo_ProbeNow_And_AlwaysAllow_UpdateEntitiesAndChangeLog()
+    {
+        using var db = new TempDatabaseFixture();
+        var configStore = new SleepControlConfigStore(db.Store);
+        var telemetry = new FakeTelemetryProvider();
+        var power = new FakePowerController();
+        var mitController = new FakeMitigationController();
+        var plan = new ActivePowerPlanInfo(PowerBroadcastConstants.SchemeBalanced, "Balanced", 600, 1800);
+
+        // Seed existing request entity in Blockers & Overrides
+        db.Store.UpsertEntity(new RequestEntity
+        {
+            CallerType = CallerType.Process,
+            CanonicalName = "tool.exe",
+            CanonicalKey = "PROCESS:tool.exe",
+            Status = EntityStatus.Unblocked,
+            DateAddedUtc = T0,
+            FirstSeenUtc = T0,
+            LastSeenUtc = T0
+        });
+
+        var extList = new List<ExternalRequestInfo>
+        {
+            new("tool.exe", PowerRequestTypeFlags.System, false, CallerType.Process, "PROCESS:tool.exe", "tool.exe")
+        };
+
+        var cfg = configStore.Load();
+        cfg.Mode = SleepControlMode.Heuristic;
+        cfg.Heuristic.EnableTemporarySystemMitigations = true;
+        cfg.Heuristic.StuckRequestThresholdMinutes = 45;
+        configStore.Save(cfg, T0);
+
+        using var coord = new SleepControlCoordinator(
+            configStore, db.Store, telemetry, power, () => extList, () => plan,
+            initialNowUtc: T0, mitigationController: mitController);
+
+        await coord.TickAsync(T0.AddMinutes(1));
+        var tickApplied = await coord.TickAsync(T0.AddMinutes(47));
+        var mitId = Assert.Single(tickApplied.HeuristicEval!.ActiveMitigations!).MitigationId;
+        Assert.Single(mitController.AppliedOverrides);
+
+        // Probe Now steps back OS override and sets Probing state
+        Assert.True(await coord.ProbeHeuristicMitigationNowAsync(mitId, T0.AddMinutes(48)));
+        Assert.Single(mitController.RemovedOverrides);
+
+        // Undo removes mitigation cleanly
+        Assert.True(await coord.UndoHeuristicMitigationAsync(mitId, T0.AddMinutes(49)));
+        Assert.Empty(configStore.LoadHeuristicMitigations().ActiveMitigations);
+
+        // Re-trigger then click Always Allow -> promotes entity to Allowed and remembers in AlwaysAllowedKeys
+        await coord.TickAsync(T0.AddMinutes(50));
+        var tickRe = await coord.TickAsync(T0.AddMinutes(96));
+        var mitId2 = Assert.Single(tickRe.HeuristicEval!.ActiveMitigations!).MitigationId;
+        Assert.True(await coord.AlwaysAllowHeuristicTargetAsync(mitId2, T0.AddMinutes(97)));
+
+        var updatedEntity = db.Store.GetEntityByCanonicalKey("PROCESS:tool.exe", includeInstances: false);
+        Assert.Equal(EntityStatus.Allowed, updatedEntity?.Status);
+        Assert.Contains("PROCESS:tool.exe", configStore.LoadHeuristicMitigations().AlwaysAllowedKeys);
+
+        var actions = db.Store.GetChangeLog(100).Select(e => e.ActionType).ToHashSet();
+        Assert.Contains(ChangeActionType.HeuristicMitigationApplied, actions);
+        Assert.Contains(ChangeActionType.HeuristicProbeCompleted, actions);
+        Assert.Contains(ChangeActionType.HeuristicMitigationReverted, actions);
+    }
+}

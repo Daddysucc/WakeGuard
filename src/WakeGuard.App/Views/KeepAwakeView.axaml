@@ -1,0 +1,657 @@
+<UserControl
+    x:Class="WakeGuard.App.Views.KeepAwakeView"
+    xmlns="https://github.com/avaloniaui"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:vm="using:WakeGuard.App.ViewModels"
+    xmlns:controls="using:WakeGuard.App.Controls"
+    xmlns:svc="using:WakeGuard.App.Services"
+    x:CompileBindings="True"
+    x:DataType="vm:KeepAwakeViewModel"
+    Classes="window-surface">
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
+        <StackPanel Margin="22,18,22,22" MaxWidth="1160" Spacing="14">
+            <!-- Header -->
+            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                <StackPanel Grid.Column="0" Spacing="2">
+                    <TextBlock Classes="page-title" Text="Keep Awake" />
+                    <TextBlock
+                        Classes="card-subtitle"
+                        Text="Temporarily prevent idle sleep, monitor power-off, or interactive sign-out with smart auto-release rules — without changing persistent Windows overrides." />
+                </StackPanel>
+                <Button
+                    Grid.Column="1"
+                    Theme="{StaticResource GhostButton}"
+                    Content="{Binding DetailToggleLabel}"
+                    Command="{Binding ToggleDetailsCommand}"
+                    VerticalAlignment="Center"
+                    ToolTip.Tip="Show or hide full Keep Awake telemetry and active rule diagnostics." />
+            </Grid>
+
+            <!-- Hero Status & Mode Switcher -->
+            <Border Classes="card" Padding="18,16">
+                <StackPanel Spacing="12">
+                    <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                        <StackPanel Grid.Column="0" Spacing="3">
+                            <TextBlock
+                                Text="{Binding ModeBannerTitle}"
+                                FontSize="16"
+                                FontWeight="SemiBold"
+                                Foreground="{DynamicResource TextPrimaryBrush}"
+                                MaxLines="1"
+                                TextTrimming="CharacterEllipsis"
+                                ToolTip.Tip="{Binding ModeBannerTitle}" />
+                            <TextBlock
+                                Text="{Binding ModeBannerSubtitle}"
+                                FontSize="12.5"
+                                Foreground="{DynamicResource TextMutedBrush}"
+                                MaxLines="1"
+                                TextTrimming="CharacterEllipsis"
+                                IsVisible="{Binding !IsOtherModeActive}"
+                                ToolTip.Tip="{Binding ModeBannerSubtitle}" />
+                        </StackPanel>
+
+                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Top">
+                            <Border
+                                Classes="status-chip"
+                                Classes.ok="{Binding IsStatusOk}"
+                                Classes.warn="{Binding IsStatusWarn}"
+                                ToolTip.Tip="Current Keep Awake hold status.">
+                                <StackPanel Orientation="Horizontal" Spacing="6">
+                                    <Ellipse
+                                        Classes="status-dot"
+                                        Classes.ok="{Binding IsStatusOk}"
+                                        Classes.warn="{Binding IsStatusWarn}" />
+                                    <TextBlock
+                                        Text="{Binding ModeStatusPillText}"
+                                        FontSize="11.5"
+                                        FontWeight="SemiBold"
+                                        Foreground="{DynamicResource TextPrimaryBrush}" />
+                                </StackPanel>
+                            </Border>
+
+                            <Border
+                                Classes="value-pill"
+                                ToolTip.Tip="Active Windows SetThreadExecutionState hold requested by Keep Awake.">
+                                <TextBlock
+                                    Text="{Binding ExecutionStateBadge}"
+                                    FontFamily="{DynamicResource MonoFont}"
+                                    FontSize="11"
+                                    Foreground="{DynamicResource AccentTextBrush}" />
+                            </Border>
+                        </StackPanel>
+                    </Grid>
+
+                    <Border Classes="divider" />
+
+                    <controls:ModeSwitcherControl
+                        HorizontalAlignment="Left"
+                        CurrentMode="{Binding CurrentMode}"
+                        SelectModeCommand="{Binding SelectModeCommand}" />
+
+                    <!-- Single Non-Duplicate Situational Banner -->
+                    <Border Classes="hint-box" IsVisible="{Binding IsOtherModeActive}">
+                        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                            <TextBlock
+                                Grid.Column="0"
+                                Text="{Binding OtherModeBannerText}"
+                                FontSize="12.5"
+                                Foreground="{DynamicResource TextSecondaryBrush}"
+                                TextWrapping="Wrap"
+                                VerticalAlignment="Center" />
+                            <Button
+                                Grid.Column="1"
+                                Theme="{StaticResource AccentButton}"
+                                Content="Switch to Keep Awake"
+                                Command="{Binding SelectKeepAwakeCommand}"
+                                ToolTip.Tip="Switch sleep control to Keep Awake immediately (pauses Heuristic / Auto-Sleep Guard)." />
+                        </Grid>
+                    </Border>
+
+                    <Border Classes="inset" Padding="12,9" IsVisible="{Binding ShowSessionStatusBanner}">
+                        <TextBlock
+                            Text="{Binding HoldingBannerText}"
+                            FontSize="12.5"
+                            Foreground="{DynamicResource TextPrimaryBrush}"
+                            TextWrapping="Wrap" />
+                    </Border>
+
+                    <Border
+                        Classes="hint-box"
+                        Background="{DynamicResource StatusWarnBgBrush}"
+                        BorderBrush="{DynamicResource StatusWarnBrush}"
+                        IsVisible="{Binding ShowHoldingWarningBanner}">
+                        <TextBlock
+                            Text="{Binding HoldingBannerText, StringFormat='Holding Back Auto-Release (ALL rules required): {0}'}"
+                            FontSize="12.5"
+                            FontWeight="SemiBold"
+                            Foreground="{DynamicResource StatusWarnBrush}"
+                            TextWrapping="Wrap" />
+                    </Border>
+                </StackPanel>
+            </Border>
+
+            <!-- Plain-English What to Keep Awake -->
+            <Border
+                Classes="card"
+                Padding="16,14"
+                IsEnabled="{Binding AreManualRulesEnabled}"
+                Classes.paused-section="{Binding !AreManualRulesEnabled}">
+                <StackPanel Spacing="12">
+                    <TextBlock Classes="card-title" Text="What to Keep Awake" />
+
+                    <controls:SettingRowControl
+                        Title="Prevent computer sleep and hibernation"
+                        IsChecked="{Binding BlockSleep}"
+                        ToggleToolTip="{x:Static svc:PlainEnglishTooltips.KeepAwakeBlockSleepTooltip}" />
+
+                    <Border Classes="divider" />
+
+                    <controls:SettingRowControl
+                        Title="Keep displays awake and prevent screensaver"
+                        IsChecked="{Binding BlockDisplay}"
+                        ToggleToolTip="{x:Static svc:PlainEnglishTooltips.KeepAwakeBlockDisplayTooltip}" />
+
+                    <Border Classes="divider" />
+
+                    <controls:SettingRowControl
+                        Title="Pause interactive shutdown, restart, and sign-out"
+                        Description="Asks Windows to pause user-session prompts; cannot block forced updates or system services."
+                        IsChecked="{Binding BlockInteractiveShutdown}"
+                        ToggleToolTip="{x:Static svc:PlainEnglishTooltips.KeepAwakeBlockShutdownTooltip}" />
+                </StackPanel>
+            </Border>
+
+            <!-- Flattened Auto-Release Rules (Single Card, No Box-in-Box Nesting) -->
+            <Border
+                Classes="card"
+                Padding="16,14"
+                IsEnabled="{Binding AreManualRulesEnabled}"
+                Classes.paused-section="{Binding !AreManualRulesEnabled}">
+                <StackPanel Spacing="14">
+                    <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                        <StackPanel Grid.Column="0" Spacing="2">
+                            <TextBlock Classes="card-title" Text="Auto-Release Rules" />
+                            <TextBlock
+                                Classes="card-subtitle"
+                                Text="Choose whether any single condition or all enabled conditions must be met before Keep Awake stops." />
+                        </StackPanel>
+                        <Border Grid.Column="1" Classes="segmented" VerticalAlignment="Center">
+                            <StackPanel Orientation="Horizontal" Spacing="2">
+                                <Button
+                                    Theme="{StaticResource SegmentButton}"
+                                    Classes.on="{Binding MatchAnyRule}"
+                                    Content="Release on ANY"
+                                    Command="{Binding SelectMatchAnyCommand}"
+                                    ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.MatchModeAnyTooltip}" />
+                                <Button
+                                    Theme="{StaticResource SegmentButton}"
+                                    Classes.on="{Binding MatchAllRules}"
+                                    Content="Require ALL"
+                                    Command="{Binding SelectMatchAllCommand}"
+                                    ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.MatchModeAllTooltip}" />
+                            </StackPanel>
+                        </Border>
+                    </Grid>
+
+                    <Border Classes="divider" />
+
+                    <!-- Timer Section -->
+                    <StackPanel Spacing="10">
+                        <controls:SettingRowControl
+                            Title="Timer"
+                            Description="Release after a set duration or at a scheduled local time."
+                            IsChecked="{Binding TimerEnabled}"
+                            ToggleToolTip="{x:Static svc:PlainEnglishTooltips.TimerRuleTooltip}" />
+
+                        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                            <WrapPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                                <Button
+                                    Theme="{StaticResource ChipButton}"
+                                    Classes.on="{Binding IsPreset15Active}"
+                                    Content="15m"
+                                    Command="{Binding ApplyTimerPresetCommand}"
+                                    CommandParameter="15"
+                                    ToolTip.Tip="Set Timer rule to 15 minutes and start Keep Awake."
+                                    Margin="0,0,6,4" />
+                                <Button
+                                    Theme="{StaticResource ChipButton}"
+                                    Classes.on="{Binding IsPreset30Active}"
+                                    Content="30m"
+                                    Command="{Binding ApplyTimerPresetCommand}"
+                                    CommandParameter="30"
+                                    ToolTip.Tip="Set Timer rule to 30 minutes and start Keep Awake."
+                                    Margin="0,0,6,4" />
+                                <Button
+                                    Theme="{StaticResource ChipButton}"
+                                    Classes.on="{Binding IsPreset60Active}"
+                                    Content="1h"
+                                    Command="{Binding ApplyTimerPresetCommand}"
+                                    CommandParameter="60"
+                                    ToolTip.Tip="Set Timer rule to 1 hour and start Keep Awake."
+                                    Margin="0,0,6,4" />
+                                <Button
+                                    Theme="{StaticResource ChipButton}"
+                                    Classes.on="{Binding IsPreset120Active}"
+                                    Content="2h"
+                                    Command="{Binding ApplyTimerPresetCommand}"
+                                    CommandParameter="120"
+                                    ToolTip.Tip="Set Timer rule to 2 hours and start Keep Awake."
+                                    Margin="0,0,6,4" />
+                                <Button
+                                    Theme="{StaticResource ChipButton}"
+                                    Classes.on="{Binding IsPreset240Active}"
+                                    Content="4h"
+                                    Command="{Binding ApplyTimerPresetCommand}"
+                                    CommandParameter="240"
+                                    ToolTip.Tip="Set Timer rule to 4 hours and start Keep Awake."
+                                    Margin="0,0,6,4" />
+                                <Button
+                                    Theme="{StaticResource ChipButton}"
+                                    Classes.on="{Binding IsPreset480Active}"
+                                    Content="8h"
+                                    Command="{Binding ApplyTimerPresetCommand}"
+                                    CommandParameter="480"
+                                    ToolTip.Tip="Set Timer rule to 8 hours and start Keep Awake."
+                                    Margin="0,0,0,4" />
+                            </WrapPanel>
+
+                            <Button
+                                Grid.Column="1"
+                                Theme="{StaticResource GhostButton}"
+                                Content="+15 min"
+                                Command="{Binding ExtendTimer15MinCommand}"
+                                VerticalAlignment="Center"
+                                ToolTip.Tip="Add 15 minutes to the active Keep Awake timer." />
+                        </Grid>
+
+                        <Grid
+                            ColumnDefinitions="*,Auto"
+                            ColumnSpacing="12"
+                            Background="Transparent"
+                            ToolTip.Tip="Keep Awake releases automatically after this many minutes.">
+                            <RadioButton
+                                Grid.Column="0"
+                                GroupName="TimerKindGroup"
+                                IsChecked="{Binding UseDurationTimer}"
+                                Content="Release after fixed duration"
+                                VerticalAlignment="Center" />
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                <TextBox Theme="{StaticResource ValueTextBox}" Width="68" Text="{Binding TimerDurationMinutes}" />
+                                <TextBlock Classes="control-label" Width="26" Text="min" />
+                            </StackPanel>
+                        </Grid>
+
+                        <Grid
+                            ColumnDefinitions="*,Auto"
+                            ColumnSpacing="12"
+                            Background="Transparent"
+                            ToolTip.Tip="Keep Awake releases automatically at this exact local calendar date and 24-hour clock time.">
+                            <RadioButton
+                                Grid.Column="0"
+                                GroupName="TimerKindGroup"
+                                IsChecked="{Binding UseDateTimeTimer}"
+                                Content="Release at local date &amp; time"
+                                VerticalAlignment="Center" />
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                <CalendarDatePicker SelectedDate="{Binding TargetDate}" />
+                                <TextBox Width="72" Text="{Binding TargetTimeText}" ToolTip.Tip="24-hour local time (HH:mm), e.g. 22:30." />
+                            </StackPanel>
+                        </Grid>
+                    </StackPanel>
+
+                    <Border Classes="divider" />
+
+                    <!-- CPU Load Section -->
+                    <StackPanel Spacing="10">
+                        <controls:SettingRowControl
+                            Title="CPU Load"
+                            Description="Keep awake while busy; release once CPU stays below the threshold."
+                            IsChecked="{Binding CpuRuleEnabled}"
+                            ToggleToolTip="{x:Static svc:PlainEnglishTooltips.CpuRuleTooltip}" />
+
+                        <Grid
+                            ColumnDefinitions="*,Auto"
+                            ColumnSpacing="12"
+                            Background="Transparent"
+                            ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.CpuRuleTooltip}">
+                            <WrapPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                                <TextBlock Classes="control-label" Text="Release when CPU is below" Margin="0,0,8,4" />
+                                <TextBox Theme="{StaticResource ValueTextBox}" Width="68" Text="{Binding CpuThresholdPercent}" Margin="0,0,6,4" />
+                                <TextBlock Classes="control-label" Text="% for" Margin="0,0,8,4" />
+                                <TextBox Theme="{StaticResource ValueTextBox}" Width="68" Text="{Binding CpuSustainMinutes}" Margin="0,0,6,4" />
+                                <TextBlock Classes="control-label" Text="min" Margin="0,0,0,4" />
+                            </WrapPanel>
+
+                            <Border
+                                Grid.Column="1"
+                                Classes="value-pill"
+                                VerticalAlignment="Center"
+                                ToolTip.Tip="Current total Windows CPU utilization across all cores.">
+                                <TextBlock
+                                    Classes="tnum"
+                                    Text="{Binding LiveCpuText, StringFormat='Live CPU: {0}'}"
+                                    FontSize="12"
+                                    FontWeight="SemiBold"
+                                    Foreground="{DynamicResource TextPrimaryBrush}" />
+                            </Border>
+                        </Grid>
+                    </StackPanel>
+
+                    <Border Classes="divider" />
+
+                    <!-- Network Traffic Section -->
+                    <StackPanel Spacing="10">
+                        <controls:SettingRowControl
+                            Title="Network Traffic"
+                            Description="Release once download/upload throughput stays below threshold."
+                            IsChecked="{Binding NetworkRuleEnabled}"
+                            ToggleToolTip="{x:Static svc:PlainEnglishTooltips.NetworkRuleTooltip}" />
+
+                        <Grid
+                            ColumnDefinitions="*,Auto"
+                            ColumnSpacing="12"
+                            Background="Transparent"
+                            ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.NetworkRuleTooltip}">
+                            <WrapPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                                <TextBlock Classes="control-label" Text="Release when speed is below" Margin="0,0,8,4" />
+                                <TextBox Theme="{StaticResource ValueTextBox}" Width="68" Text="{Binding NetworkThresholdKBps}" Margin="0,0,6,4" />
+                                <TextBlock Classes="control-label" Text="KB/s for" Margin="0,0,8,4" />
+                                <TextBox Theme="{StaticResource ValueTextBox}" Width="68" Text="{Binding NetworkSustainMinutes}" Margin="0,0,6,4" />
+                                <TextBlock Classes="control-label" Text="min" Margin="0,0,0,4" />
+                            </WrapPanel>
+
+                            <Border
+                                Grid.Column="1"
+                                Classes="value-pill"
+                                VerticalAlignment="Center"
+                                ToolTip.Tip="Current combined or per-adapter download + upload throughput.">
+                                <TextBlock
+                                    Classes="tnum"
+                                    Text="{Binding LiveNetworkText, StringFormat='Live: {0}'}"
+                                    FontSize="12"
+                                    FontWeight="SemiBold"
+                                    Foreground="{DynamicResource AccentTextBrush}" />
+                            </Border>
+                        </Grid>
+
+                        <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="8">
+                            <TextBlock Grid.Column="0" Classes="control-label" Text="Adapter" VerticalAlignment="Center" />
+                            <ComboBox
+                                Grid.Column="1"
+                                HorizontalAlignment="Stretch"
+                                ItemsSource="{Binding NetworkAdapters}"
+                                SelectedValue="{Binding SelectedNetworkAdapter}"
+                                SelectedValueBinding="{ReflectionBinding AdapterName}"
+                                ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.NetworkAdapterTooltip}" />
+                            <Button
+                                Grid.Column="2"
+                                Theme="{StaticResource GhostButton}"
+                                Content="Refresh"
+                                Command="{Binding RefreshNetworkAdaptersCommand}"
+                                ToolTip.Tip="Refresh active Windows network adapter list." />
+                        </Grid>
+                    </StackPanel>
+
+                    <Border Classes="divider" />
+
+                    <!-- Process Exit Section -->
+                    <StackPanel Spacing="10">
+                        <controls:SettingRowControl
+                            Title="Process Exit"
+                            Description="Release automatically once a selected application closes."
+                            IsChecked="{Binding ProcessRuleEnabled}"
+                            ToggleToolTip="{x:Static svc:PlainEnglishTooltips.ProcessRuleTooltip}" />
+
+                        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                            <AutoCompleteBox
+                                Grid.Column="0"
+                                HorizontalAlignment="Stretch"
+                                ItemsSource="{Binding ProcessNames}"
+                                Text="{Binding TargetProcessName}"
+                                FilterMode="ContainsOrdinal"
+                                PlaceholderText="e.g. setup.exe"
+                                ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.ProcessRuleTooltip}" />
+                            <Button
+                                Grid.Column="1"
+                                Theme="{StaticResource GhostButton}"
+                                Content="Refresh"
+                                Command="{Binding RefreshProcessesCommand}"
+                                ToolTip.Tip="Refresh running Windows process names." />
+                        </Grid>
+                    </StackPanel>
+
+                    <Border Classes="divider" />
+
+                    <!-- Battery Threshold Section -->
+                    <StackPanel Spacing="10">
+                        <controls:SettingRowControl
+                            Title="Battery Threshold"
+                            Description="{Binding LiveBatteryText}"
+                            IsChecked="{Binding BatteryRuleEnabled}"
+                            ToggleToolTip="{x:Static svc:PlainEnglishTooltips.BatteryRuleTooltip}" />
+
+                        <Grid
+                            ColumnDefinitions="*,Auto"
+                            ColumnSpacing="12"
+                            Background="Transparent"
+                            ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.BatteryRuleTooltip}">
+                            <TextBlock
+                                Grid.Column="0"
+                                Text="Release at &#x2264;"
+                                FontSize="12.5"
+                                Foreground="{DynamicResource TextSecondaryBrush}"
+                                VerticalAlignment="Center" />
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                <TextBox Theme="{StaticResource ValueTextBox}" Width="68" Text="{Binding BatteryThresholdPercent}" />
+                                <TextBlock Classes="control-label" Width="26" Text="%" />
+                            </StackPanel>
+                        </Grid>
+                    </StackPanel>
+
+                    <Border Classes="divider" />
+
+                    <!-- Completion Action -->
+                    <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                        <TextBlock
+                            Grid.Column="0"
+                            Text="When Keep Awake finishes"
+                            FontSize="13"
+                            FontWeight="SemiBold"
+                            Foreground="{DynamicResource TextPrimaryBrush}"
+                            VerticalAlignment="Center" />
+                        <ComboBox
+                            Grid.Column="1"
+                            Width="250"
+                            ItemsSource="{Binding CompletionActionChoices}"
+                            SelectedValue="{Binding CompletionAction}"
+                            SelectedValueBinding="{ReflectionBinding Value}"
+                            ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.CompletionActionTooltip}" />
+                    </Grid>
+                </StackPanel>
+            </Border>
+
+            <!-- Bottom Cards: Startup & Wake Behavior + Quick Power Actions -->
+            <Grid ColumnDefinitions="*,14,*">
+                <Border
+                    Grid.Column="0"
+                    Classes="card"
+                    Padding="16,14"
+                    IsEnabled="{Binding AreManualRulesEnabled}"
+                    Classes.paused-section="{Binding !AreManualRulesEnabled}">
+                    <StackPanel Spacing="10">
+                        <TextBlock Classes="card-title" Text="Startup &amp; Wake Behavior" />
+
+                        <RadioButton
+                            GroupName="StartupKeepAwakeGroup"
+                            IsChecked="{Binding AlwaysMonitorOnlyOnStartup}"
+                            Content="Always start in Monitor Only mode (Recommended)"
+                            ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.StartupModeTooltip}" />
+                        <RadioButton
+                            GroupName="StartupKeepAwakeGroup"
+                            IsChecked="{Binding RestoreHeuristicOnLaunch}"
+                            Content="Restore Heuristic Auto-Sleep on app launch"
+                            ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.ModeHeuristicTooltip}" />
+                        <StackPanel Spacing="6">
+                            <RadioButton
+                                GroupName="StartupKeepAwakeGroup"
+                                IsChecked="{Binding AutoStartOnLaunch}"
+                                Content="Auto-start Keep Awake on app launch"
+                                ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.StartupModeTooltip}" />
+                            <ComboBox
+                                Margin="26,0,0,0"
+                                HorizontalAlignment="Stretch"
+                                IsEnabled="{Binding AutoStartOnLaunch}"
+                                ItemsSource="{Binding PresetDurationChoices}"
+                                SelectedValue="{Binding StartupDurationMinutes}"
+                                SelectedValueBinding="{ReflectionBinding Minutes}"
+                                ToolTip.Tip="Default Keep Awake duration when auto-starting on WakeGuard launch." />
+                        </StackPanel>
+
+                        <Border Classes="divider" />
+
+                        <StackPanel Spacing="8">
+                            <controls:SettingRowControl
+                                Title="Auto-start Keep Awake on wake"
+                                IsChecked="{Binding AutoStartOnWake}"
+                                ToggleToolTip="{x:Static svc:PlainEnglishTooltips.WakeAutoStartTooltip}" />
+                            <ComboBox
+                                HorizontalAlignment="Stretch"
+                                IsEnabled="{Binding AutoStartOnWake}"
+                                ItemsSource="{Binding PresetDurationChoices}"
+                                SelectedValue="{Binding WakeDurationMinutes}"
+                                SelectedValueBinding="{ReflectionBinding Minutes}"
+                                ToolTip.Tip="Duration to hold the PC awake automatically after waking from sleep." />
+                        </StackPanel>
+                    </StackPanel>
+                </Border>
+
+                <Border Grid.Column="2" Classes="card" Padding="16,14">
+                    <StackPanel Spacing="12">
+                        <StackPanel Spacing="2">
+                            <TextBlock Classes="card-title" Text="Quick Power Actions" />
+                            <TextBlock
+                                Classes="card-subtitle"
+                                Text="Active Keep Awake holds are released first; sleep and shutdown actions show a cancelable countdown." />
+                        </StackPanel>
+
+                        <StackPanel Spacing="6">
+                            <TextBlock
+                                Text="DISPLAY &amp; SESSION"
+                                FontSize="10.5"
+                                FontWeight="SemiBold"
+                                Foreground="{DynamicResource TextMutedBrush}" />
+                            <Grid ColumnDefinitions="1.35*,*,*" ColumnSpacing="8">
+                                <Button
+                                    Grid.Column="0"
+                                    HorizontalAlignment="Stretch"
+                                    Content="Turn Off Displays"
+                                    Theme="{StaticResource SecondaryButton}"
+                                    ToolTip.Tip="Release any active Keep Awake display hold and turn off monitors immediately."
+                                    Command="{Binding ExecuteQuickActionCommand}"
+                                    CommandParameter="TurnOffDisplays" />
+                                <Button
+                                    Grid.Column="1"
+                                    HorizontalAlignment="Stretch"
+                                    Content="Lock PC"
+                                    Theme="{StaticResource SecondaryButton}"
+                                    ToolTip.Tip="Lock the active Windows user session immediately (releases Keep Awake hold)."
+                                    Command="{Binding ExecuteQuickActionCommand}"
+                                    CommandParameter="LockPc" />
+                                <Button
+                                    Grid.Column="2"
+                                    HorizontalAlignment="Stretch"
+                                    Content="Sign Out"
+                                    Theme="{StaticResource SecondaryButton}"
+                                    ToolTip.Tip="Release Keep Awake holds and sign out of the current Windows session after a cancelable countdown."
+                                    Command="{Binding ExecuteQuickActionCommand}"
+                                    CommandParameter="LogOff" />
+                            </Grid>
+                        </StackPanel>
+
+                        <Border Classes="divider" />
+
+                        <StackPanel Spacing="6">
+                            <TextBlock
+                                Text="POWER STATE"
+                                FontSize="10.5"
+                                FontWeight="SemiBold"
+                                Foreground="{DynamicResource TextMutedBrush}" />
+                            <Grid ColumnDefinitions="*,*" RowDefinitions="Auto,Auto" ColumnSpacing="8" RowSpacing="8">
+                                <Button
+                                    Grid.Row="0"
+                                    Grid.Column="0"
+                                    HorizontalAlignment="Stretch"
+                                    Content="Sleep Now"
+                                    Theme="{StaticResource SecondaryButton}"
+                                    ToolTip.Tip="Release Keep Awake holds and put the PC to sleep after a cancelable countdown."
+                                    Command="{Binding ExecuteQuickActionCommand}"
+                                    CommandParameter="Sleep" />
+                                <Button
+                                    Grid.Row="0"
+                                    Grid.Column="1"
+                                    HorizontalAlignment="Stretch"
+                                    Content="Hibernate"
+                                    Theme="{StaticResource SecondaryButton}"
+                                    ToolTip.Tip="Release Keep Awake holds and hibernate the PC after a cancelable countdown."
+                                    Command="{Binding ExecuteQuickActionCommand}"
+                                    CommandParameter="Hibernate" />
+                                <Button
+                                    Grid.Row="1"
+                                    Grid.Column="0"
+                                    HorizontalAlignment="Stretch"
+                                    Content="Restart"
+                                    Theme="{StaticResource SecondaryButton}"
+                                    Classes="danger"
+                                    ToolTip.Tip="Release Keep Awake holds and restart Windows after a cancelable countdown."
+                                    Command="{Binding ExecuteQuickActionCommand}"
+                                    CommandParameter="Restart" />
+                                <Button
+                                    Grid.Row="1"
+                                    Grid.Column="1"
+                                    HorizontalAlignment="Stretch"
+                                    Content="Shut Down"
+                                    Theme="{StaticResource SecondaryButton}"
+                                    Classes="danger"
+                                    ToolTip.Tip="Release Keep Awake holds and shut down Windows after a cancelable countdown."
+                                    Command="{Binding ExecuteQuickActionCommand}"
+                                    CommandParameter="ShutDown" />
+                            </Grid>
+                        </StackPanel>
+                    </StackPanel>
+                </Border>
+            </Grid>
+
+            <!-- Collapsible Technical Details (Default Closed) -->
+            <Border Classes="card" Padding="16,14" IsVisible="{Binding IsDetailPanelVisible}">
+                <StackPanel Spacing="10">
+                    <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="4">
+                        <TextBlock
+                            Grid.Column="0"
+                            Classes="card-title"
+                            Text="Technical Details — Keep Awake &amp; Active Rules"
+                            VerticalAlignment="Center" />
+                        <Button
+                            Grid.Column="1"
+                            Theme="{StaticResource GhostButton}"
+                            Content="Copy"
+                            Command="{Binding CopyTechnicalDetailsCommand}" />
+                        <Button
+                            Grid.Column="2"
+                            Theme="{StaticResource IconButton}"
+                            Width="26"
+                            Height="26"
+                            Content="&#x2715;"
+                            Command="{Binding CloseDetailsCommand}"
+                            ToolTip.Tip="Close technical details" />
+                    </Grid>
+                    <TextBox
+                        Theme="{StaticResource MonospacePreviewBox}"
+                        Text="{Binding TechnicalDetailsText, Mode=OneWay}"
+                        Padding="10,8,16,8"
+                        MinHeight="150"
+                        MaxHeight="280" />
+                </StackPanel>
+            </Border>
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>

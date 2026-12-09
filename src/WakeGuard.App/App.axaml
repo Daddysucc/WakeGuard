@@ -1,0 +1,304 @@
+<Application
+    x:Class="WakeGuard.App.App"
+    xmlns="https://github.com/avaloniaui"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Name="WakeGuard"
+>
+    <Application.Styles>
+        <FluentTheme />
+
+        <Style Selector="Window, PopupRoot, OverlayPopupHost">
+            <Setter Property="FontFamily" Value="{DynamicResource UiFont}" />
+        </Style>
+
+        <Style Selector="CheckBox TextBlock">
+            <Setter Property="TextWrapping" Value="Wrap" />
+        </Style>
+        <Style Selector="ToggleSwitch TextBlock">
+            <Setter Property="TextWrapping" Value="Wrap" />
+        </Style>
+
+        <!--  Plain-English Tooltip with crisp wrapping  -->
+        <Style Selector="ToolTip">
+            <Setter Property="Background" Value="{DynamicResource ToolTipBackground}" />
+            <Setter Property="Foreground" Value="{DynamicResource ToolTipForeground}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource ToolTipBorderBrush}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="CornerRadius" Value="6" />
+            <Setter Property="Padding" Value="10,6" />
+            <Setter Property="MaxWidth" Value="360" />
+            <Setter Property="TextElement.FontSize" Value="12.5" />
+            <Setter Property="Template">
+                <ControlTemplate>
+                    <Border
+                        Padding="{TemplateBinding Padding}"
+                        Background="{TemplateBinding Background}"
+                        BorderBrush="{TemplateBinding BorderBrush}"
+                        BorderThickness="{TemplateBinding BorderThickness}"
+                        CornerRadius="{TemplateBinding CornerRadius}"
+                    >
+                        <ContentPresenter
+                            Content="{TemplateBinding Content}"
+                            ContentTemplate="{TemplateBinding ContentTemplate}"
+                            Foreground="{TemplateBinding Foreground}"
+                            TextWrapping="Wrap"
+                        />
+                    </Border>
+                </ControlTemplate>
+            </Setter>
+            <Style Selector="^ TextBlock">
+                <Setter Property="TextWrapping" Value="Wrap" />
+            </Style>
+        </Style>
+
+        <!--  Mica / Solid surface helpers matching Afterglow 1:1  -->
+        <Style Selector=":is(Window).app-window">
+            <Setter Property="Background" Value="{DynamicResource WindowBrush}" />
+            <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
+        </Style>
+        <Style Selector=":is(Window).app-window.mica">
+            <Setter Property="Background" Value="Transparent" />
+        </Style>
+        <Style Selector="Border.title-surface">
+            <Setter Property="Background" Value="{DynamicResource TitleBarBrush}" />
+        </Style>
+        <Style Selector="UserControl.window-surface">
+            <Setter Property="Background" Value="{DynamicResource WindowBrush}" />
+        </Style>
+        <Style Selector="Border.sidebar-surface">
+            <Setter Property="Background" Value="{DynamicResource SidebarBrush}" />
+        </Style>
+        <Style Selector=":is(Window).mica Border.title-surface">
+            <Setter Property="Background" Value="Transparent" />
+        </Style>
+        <Style Selector=":is(Window).mica UserControl.window-surface">
+            <Setter Property="Background" Value="Transparent" />
+        </Style>
+        <Style Selector=":is(Window).mica Border.sidebar-surface">
+            <Setter Property="Background" Value="Transparent" />
+        </Style>
+
+        <!--  Cards, Hairline Rows, Segmented Containers & Semantic Pills  -->
+        <Style Selector="Border.card">
+            <Setter Property="Background" Value="{DynamicResource CardBrush}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource CardBorderBrush}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="CornerRadius" Value="10" />
+            <Setter Property="Padding" Value="16,14" />
+        </Style>
+
+        <Style Selector="Border.inset">
+            <Setter Property="Background" Value="{DynamicResource InsetBrush}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource InsetBorderBrush}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="CornerRadius" Value="8" />
+        </Style>
+
+        <Style Selector="Border.list">
+            <Setter Property="Background" Value="{DynamicResource InsetBrush}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource CardBorderBrush}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="CornerRadius" Value="8" />
+            <Setter Property="ClipToBounds" Value="True" />
+        </Style>
+
+        <Style Selector="Border.segmented">
+            <Setter Property="Padding" Value="2" />
+            <Setter Property="CornerRadius" Value="8" />
+            <Setter Property="Background" Value="{DynamicResource InsetBrush}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource CardBorderBrush}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+        </Style>
+
+        <Style Selector="Border.hint-box">
+            <Setter Property="Padding" Value="10,8" />
+            <Setter Property="CornerRadius" Value="7" />
+            <Setter Property="Background" Value="{DynamicResource HintBrush}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource HintBorderBrush}" />
+            <Setter Property="BorderThickness" Value="1" />
+        </Style>
+
+        <Style Selector="Border.row">
+            <Setter Property="BorderBrush" Value="{DynamicResource DividerBrush}" />
+            <Setter Property="BorderThickness" Value="0,1,0,0" />
+            <Setter Property="Padding" Value="0,8" />
+        </Style>
+        <Style Selector="Border.row.first">
+            <Setter Property="BorderThickness" Value="0" />
+        </Style>
+
+        <Style Selector="Border.divider">
+            <Setter Property="Height" Value="1" />
+            <Setter Property="Background" Value="{DynamicResource DividerBrush}" />
+        </Style>
+
+        <Style Selector="Border.v-divider">
+            <Setter Property="Width" Value="1" />
+            <Setter Property="Background" Value="{DynamicResource DividerBrush}" />
+        </Style>
+
+        <Style Selector="Border.value-pill">
+            <Setter Property="Padding" Value="9,3" />
+            <Setter Property="CornerRadius" Value="999" />
+            <Setter Property="Background" Value="{DynamicResource InsetBrush}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource InsetBorderBrush}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+        </Style>
+
+        <Style Selector="TextBlock.page-title">
+            <Setter Property="FontSize" Value="21" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
+            <Setter Property="LetterSpacing" Value="-0.3" />
+        </Style>
+
+        <Style Selector="TextBlock.card-title">
+            <Setter Property="FontSize" Value="14" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
+        </Style>
+
+        <Style Selector="TextBlock.card-subtitle">
+            <Setter Property="FontSize" Value="12" />
+            <Setter Property="Foreground" Value="{DynamicResource TextMutedBrush}" />
+            <Setter Property="TextWrapping" Value="Wrap" />
+        </Style>
+
+        <Style Selector="TextBlock.control-label">
+            <Setter Property="FontSize" Value="12" />
+            <Setter Property="Foreground" Value="{DynamicResource TextMutedBrush}" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+        </Style>
+
+        <Style Selector="TextBlock.tnum">
+            <Setter Property="FontFeatures" Value="tnum" />
+        </Style>
+
+        <Style Selector=":is(Control).dimmed">
+            <Setter Property="Opacity" Value="0.45" />
+        </Style>
+
+        <Style Selector="Border.paused-section">
+            <Setter Property="Opacity" Value="0.78" />
+        </Style>
+
+        <!--  Navigation Rail Icon Tinting  -->
+        <Style Selector="Button.nav-item Path">
+            <Setter Property="Fill" Value="{DynamicResource TextMutedBrush}" />
+        </Style>
+        <Style Selector="Button.nav-item:pointerover Path">
+            <Setter Property="Fill" Value="{DynamicResource TextPrimaryBrush}" />
+        </Style>
+        <Style Selector="Button.nav-item.on Path">
+            <Setter Property="Fill" Value="{DynamicResource AccentBrush}" />
+        </Style>
+
+        <!--  Status Chips, Semantic Dots & Request Tags  -->
+        <Style Selector="Border.status-chip">
+            <Setter Property="Padding" Value="9,3" />
+            <Setter Property="CornerRadius" Value="999" />
+            <Setter Property="Background" Value="{DynamicResource InsetBrush}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource CardBorderBrush}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+        </Style>
+        <Style Selector="Border.status-chip.ok">
+            <Setter Property="Background" Value="{DynamicResource StatusOkBgBrush}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource StatusOkBrush}" />
+        </Style>
+        <Style Selector="Border.status-chip.warn">
+            <Setter Property="Background" Value="{DynamicResource StatusWarnBgBrush}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource StatusWarnBrush}" />
+        </Style>
+        <Style Selector="Border.status-chip.bad">
+            <Setter Property="Background" Value="{DynamicResource StatusBadBgBrush}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource StatusBadBrush}" />
+        </Style>
+        <Style Selector="Border.status-chip.accent">
+            <Setter Property="Background" Value="{DynamicResource StatusAccentBgBrush}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource AccentBorderBrush}" />
+        </Style>
+
+        <Style Selector="Ellipse.status-dot">
+            <Setter Property="Width" Value="7" />
+            <Setter Property="Height" Value="7" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+            <Setter Property="Fill" Value="{DynamicResource StatusOffBrush}" />
+        </Style>
+        <Style Selector="Ellipse.status-dot.ok">
+            <Setter Property="Fill" Value="{DynamicResource StatusOkBrush}" />
+        </Style>
+        <Style Selector="Ellipse.status-dot.warn">
+            <Setter Property="Fill" Value="{DynamicResource StatusWarnBrush}" />
+        </Style>
+        <Style Selector="Ellipse.status-dot.bad">
+            <Setter Property="Fill" Value="{DynamicResource StatusBadBrush}" />
+        </Style>
+        <Style Selector="Ellipse.status-dot.accent">
+            <Setter Property="Fill" Value="{DynamicResource AccentBrush}" />
+        </Style>
+
+        <Style Selector="Border.req-tag">
+            <Setter Property="Padding" Value="6,2" />
+            <Setter Property="CornerRadius" Value="4" />
+            <Setter Property="Background" Value="{DynamicResource InsetBrush}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource CardBorderBrush}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+        </Style>
+
+        <!--  Shared Data Table Primitives  -->
+        <Style Selector="Border.table-shell">
+            <Setter Property="Background" Value="{DynamicResource CardBrush}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource CardBorderBrush}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="CornerRadius" Value="10" />
+            <Setter Property="ClipToBounds" Value="True" />
+        </Style>
+        <Style Selector="Border.table-header">
+            <Setter Property="Background" Value="{DynamicResource InsetHeaderBrush}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource InsetDividerBrush}" />
+            <Setter Property="BorderThickness" Value="0,0,0,1" />
+            <Setter Property="Padding" Value="14,9" />
+        </Style>
+        <Style Selector="TextBlock.table-col-header">
+            <Setter Property="FontSize" Value="11.5" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="Foreground" Value="{DynamicResource TextMutedBrush}" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+            <Setter Property="TextTrimming" Value="CharacterEllipsis" />
+        </Style>
+        <Style Selector="ListBox.data-table">
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="Padding" Value="0" />
+        </Style>
+        <Style Selector="ListBox.data-table > ListBoxItem">
+            <Setter Property="Padding" Value="0" />
+            <Setter Property="Margin" Value="0" />
+            <Setter Property="MinHeight" Value="46" />
+            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+            <Setter Property="VerticalContentAlignment" Value="Stretch" />
+            <Setter Property="Background" Value="Transparent" />
+        </Style>
+        <Style Selector="ListBox.data-table > ListBoxItem:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+            <Setter Property="Background" Value="{DynamicResource RowHoverBrush}" />
+        </Style>
+        <Style Selector="ListBox.data-table > ListBoxItem:selected /template/ ContentPresenter#PART_ContentPresenter">
+            <Setter Property="Background" Value="{DynamicResource AccentSoftBrush}" />
+        </Style>
+        <Style Selector="ListBox.data-table > ListBoxItem:selected:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+            <Setter Property="Background" Value="{DynamicResource AccentSoftBrush}" />
+        </Style>
+    </Application.Styles>
+
+    <Application.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <ResourceInclude Source="avares://WakeGuard.App/Styles/AfterglowTheme.axaml" />
+            </ResourceDictionary.MergedDictionaries>
+        </ResourceDictionary>
+    </Application.Resources>
+</Application>

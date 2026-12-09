@@ -1,0 +1,42 @@
+<UserControl
+    x:Class="WakeGuard.App.Controls.ModeSwitcherControl"
+    x:Name="Root"
+    xmlns="https://github.com/avaloniaui"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:controls="using:WakeGuard.App.Controls"
+    xmlns:svc="using:WakeGuard.App.Services"
+    x:CompileBindings="True"
+    x:DataType="controls:ModeSwitcherControl">
+    <Border Classes="segmented">
+        <StackPanel Orientation="Horizontal" Spacing="2">
+            <Button
+                x:Name="MonitorOnlyBtn"
+                Theme="{StaticResource SegmentButton}"
+                Content="Monitor Only"
+                Command="{Binding #Root.SelectModeCommand}"
+                CommandParameter="MonitorOnly"
+                ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.ModeMonitorOnlyTooltip}" />
+            <Button
+                x:Name="HeuristicBtn"
+                Theme="{StaticResource SegmentButton}"
+                Content="Heuristic"
+                Command="{Binding #Root.SelectModeCommand}"
+                CommandParameter="Heuristic"
+                ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.ModeHeuristicTooltip}" />
+            <Button
+                x:Name="KeepAwakeBtn"
+                Theme="{StaticResource SegmentButton}"
+                Content="Keep Awake"
+                Command="{Binding #Root.SelectModeCommand}"
+                CommandParameter="KeepAwake"
+                ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.ModeKeepAwakeTooltip}" />
+            <Button
+                x:Name="AutoSleepBtn"
+                Theme="{StaticResource SegmentButton}"
+                Content="Auto-Sleep Guard"
+                Command="{Binding #Root.SelectModeCommand}"
+                CommandParameter="AutoSleep"
+                ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.ModeAutoSleepTooltip}" />
+        </StackPanel>
+    </Border>
+</UserControl>

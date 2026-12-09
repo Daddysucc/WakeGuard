@@ -1,0 +1,952 @@
+<UserControl
+    x:Class="WakeGuard.App.Views.HeuristicView"
+    xmlns="https://github.com/avaloniaui"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:vm="using:WakeGuard.App.ViewModels"
+    xmlns:controls="using:WakeGuard.App.Controls"
+    xmlns:svc="using:WakeGuard.App.Services"
+    xmlns:models="using:WakeGuard.Core.Models"
+    x:CompileBindings="True"
+    x:DataType="vm:HeuristicViewModel"
+    Classes="window-surface">
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
+        <StackPanel Margin="22,18,22,22" MaxWidth="1160" Spacing="14">
+            <!-- Page Header -->
+            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                <StackPanel Grid.Column="0" Spacing="2">
+                    <TextBlock Classes="page-title" Text="Heuristic Auto-Sleep" />
+                    <TextBlock
+                        Classes="card-subtitle"
+                        Text="Learns rolling quiet baselines, prunes noisy signals dynamically, handles stuck power holds &amp; ghost wakes reversibly, and prevents mode overlap." />
+                </StackPanel>
+                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                    <Button
+                        Theme="{StaticResource GhostButton}"
+                        Content="Delay +15m"
+                        Command="{Binding Delay15MinCommand}"
+                        ToolTip.Tip="Push sleep out by 15 minutes and increase current-session patience." />
+                    <Button
+                        Theme="{StaticResource GhostButton}"
+                        Content="Reset Baseline"
+                        Command="{Binding ResetBaselineCommand}"
+                        ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.HeuristicResetBaselineTooltip}" />
+                    <Button
+                        Theme="{StaticResource GhostButton}"
+                        Content="{Binding DetailToggleLabel}"
+                        Command="{Binding ToggleDetailsCommand}"
+                        ToolTip.Tip="Show or hide full Heuristic signal baselines, telemetry, and mitigation diagnostics." />
+                </StackPanel>
+            </Grid>
+
+            <!-- Hero Status, Mode Switcher & 3-Column KPI Strip -->
+            <Border Classes="card" Padding="18,16">
+                <StackPanel Spacing="12">
+                    <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                        <StackPanel Grid.Column="0" Spacing="3">
+                            <TextBlock
+                                Text="{Binding ModeBannerTitle}"
+                                FontSize="16"
+                                FontWeight="SemiBold"
+                                Foreground="{DynamicResource TextPrimaryBrush}"
+                                MaxLines="1"
+                                TextTrimming="CharacterEllipsis"
+                                ToolTip.Tip="{Binding ModeBannerTitle}" />
+                            <TextBlock
+                                Text="{Binding ModeBannerSubtitle}"
+                                FontSize="12.5"
+                                Foreground="{DynamicResource TextMutedBrush}"
+                                MaxLines="1"
+                                TextTrimming="CharacterEllipsis"
+                                ToolTip.Tip="{Binding ModeBannerSubtitle}" />
+                        </StackPanel>
+
+                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Top">
+                            <Border
+                                Classes="status-chip"
+                                Classes.ok="{Binding IsPhaseOk}"
+                                Classes.accent="{Binding IsPhaseAccent}"
+                                Classes.warn="{Binding IsPhaseWarn}"
+                                ToolTip.Tip="Current Heuristic Auto-Sleep decision phase.">
+                                <StackPanel Orientation="Horizontal" Spacing="6">
+                                    <Ellipse
+                                        Classes="status-dot"
+                                        Classes.ok="{Binding IsPhaseOk}"
+                                        Classes.accent="{Binding IsPhaseAccent}"
+                                        Classes.warn="{Binding IsPhaseWarn}" />
+                                    <TextBlock
+                                        Text="{Binding PhaseBadgeText}"
+                                        FontSize="11.5"
+                                        FontWeight="SemiBold"
+                                        Foreground="{DynamicResource TextPrimaryBrush}" />
+                                </StackPanel>
+                            </Border>
+
+                            <Border
+                                Classes="value-pill"
+                                ToolTip.Tip="Active Windows SetThreadExecutionState hold requested by WakeGuard.">
+                                <TextBlock
+                                    Text="{Binding ExecutionStateBadge}"
+                                    FontFamily="{DynamicResource MonoFont}"
+                                    FontSize="11"
+                                    Foreground="{DynamicResource TextSecondaryBrush}" />
+                            </Border>
+                        </StackPanel>
+                    </Grid>
+
+                    <Border Classes="divider" />
+
+                    <controls:ModeSwitcherControl
+                        HorizontalAlignment="Left"
+                        CurrentMode="{Binding CurrentMode}"
+                        SelectModeCommand="{Binding SelectModeCommand}" />
+
+                    <!-- 3-Column Summary Strip -->
+                    <Border Classes="inset" Padding="14,12">
+                        <Grid ColumnDefinitions="*,Auto,*,Auto,*">
+                            <StackPanel
+                                Grid.Column="0"
+                                Spacing="4"
+                                VerticalAlignment="Center"
+                                Background="Transparent"
+                                ToolTip.Tip="Progress toward learning your PC's rolling quiet baseline floors from idle samples.">
+                                <TextBlock Text="BASELINE MATURITY" FontSize="10.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" />
+                                <TextBlock
+                                    Classes="tnum"
+                                    Text="{Binding BaselineHeadlineText}"
+                                    FontSize="15"
+                                    FontWeight="SemiBold"
+                                    Foreground="{DynamicResource TextPrimaryBrush}" />
+                                <TextBlock
+                                    Text="{Binding BaselineDetailText}"
+                                    FontSize="11.5"
+                                    Foreground="{DynamicResource TextMutedBrush}"
+                                    TextWrapping="Wrap" />
+                                <ProgressBar
+                                    Minimum="0"
+                                    Maximum="100"
+                                    Value="{Binding BaselineMaturityPercent}"
+                                    MinHeight="4"
+                                    Height="4"
+                                    Margin="0,3,0,0"
+                                    Foreground="{DynamicResource AccentBrush}"
+                                    Background="{DynamicResource CardBrush}" />
+                            </StackPanel>
+
+                            <Border Grid.Column="1" Classes="v-divider" Margin="14,2" />
+
+                            <StackPanel
+                                Grid.Column="2"
+                                Spacing="4"
+                                VerticalAlignment="Center"
+                                Background="Transparent"
+                                ToolTip.Tip="Weighted sum of CPU, GPU, Disk I/O, and Network above quiet floors. Holds awake above the Hold threshold and resets below Release.">
+                                <TextBlock Text="COMPOSITE WORK SCORE" FontSize="10.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" />
+                                <TextBlock
+                                    Classes="tnum"
+                                    Text="{Binding CompositeScoreValueText}"
+                                    FontSize="16"
+                                    FontWeight="SemiBold"
+                                    Foreground="{DynamicResource TextPrimaryBrush}" />
+                                <TextBlock
+                                    Classes="tnum"
+                                    Text="{Binding CompositeThresholdsText}"
+                                    FontSize="11.5"
+                                    Foreground="{DynamicResource TextMutedBrush}"
+                                    TextWrapping="Wrap" />
+                            </StackPanel>
+
+                            <Border Grid.Column="3" Classes="v-divider" Margin="14,2" />
+
+                            <StackPanel
+                                Grid.Column="4"
+                                Spacing="4"
+                                VerticalAlignment="Center"
+                                Background="Transparent"
+                                ToolTip.Tip="Continuous quiet idle time accumulated toward starting the pre-sleep countdown.">
+                                <TextBlock Text="QUIET OBSERVATION" FontSize="10.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" />
+                                <TextBlock
+                                    Classes="tnum"
+                                    Text="{Binding QuietWindowText}"
+                                    FontSize="15"
+                                    FontWeight="SemiBold"
+                                    Foreground="{DynamicResource AccentTextBrush}"
+                                    TextWrapping="Wrap" />
+                                <TextBlock
+                                    Text="{Binding SessionPatienceDetailText}"
+                                    FontSize="11"
+                                    Foreground="{DynamicResource TextMutedBrush}"
+                                    TextWrapping="Wrap"
+                                    IsVisible="{Binding HasSessionPatience}" />
+                            </StackPanel>
+                        </Grid>
+                    </Border>
+
+                    <!-- Situational Banners -->
+                    <StackPanel Spacing="6" IsVisible="{Binding HasAnySituationalBanner}">
+                        <Border Classes="hint-box" Background="{DynamicResource StatusAccentBgBrush}" BorderBrush="{DynamicResource AccentBorderBrush}" IsVisible="{Binding HasAllowedRequestBanner}">
+                            <TextBlock Text="{Binding AllowedRequestBannerText}" FontSize="12" Foreground="{DynamicResource TextPrimaryBrush}" TextWrapping="Wrap" />
+                        </Border>
+                        <Border Classes="hint-box" Background="{DynamicResource StatusWarnBgBrush}" BorderBrush="{DynamicResource StatusWarnBrush}" IsVisible="{Binding HasStuckRequestBanner}">
+                            <TextBlock Text="{Binding StuckRequestBannerText}" FontSize="12" Foreground="{DynamicResource StatusWarnBrush}" TextWrapping="Wrap" />
+                        </Border>
+                        <Border Classes="hint-box" Background="{DynamicResource StatusWarnBgBrush}" BorderBrush="{DynamicResource StatusWarnBrush}" IsVisible="{Binding HasPostWakeBanner}">
+                            <TextBlock Text="{Binding PostWakeBannerText}" FontSize="12" Foreground="{DynamicResource StatusWarnBrush}" TextWrapping="Wrap" />
+                        </Border>
+                        <Border Classes="hint-box" Background="{DynamicResource StatusOkBgBrush}" BorderBrush="{DynamicResource StatusOkBrush}" IsVisible="{Binding HasGameStatusBanner}">
+                            <TextBlock Text="{Binding GameStatusBannerText}" FontSize="12" Foreground="{DynamicResource StatusOkBrush}" TextWrapping="Wrap" />
+                        </Border>
+                        <Border Classes="hint-box" Background="{DynamicResource StatusAccentBgBrush}" BorderBrush="{DynamicResource AccentBorderBrush}" IsVisible="{Binding HasRdpStatusBanner}">
+                            <TextBlock Text="{Binding RdpStatusBannerText}" FontSize="12" Foreground="{DynamicResource AccentTextBrush}" TextWrapping="Wrap" />
+                        </Border>
+                        <Border Classes="hint-box" Background="{DynamicResource StatusAccentBgBrush}" BorderBrush="{DynamicResource AccentBorderBrush}" IsVisible="{Binding HasPowerPlanConflictBanner}">
+                            <TextBlock Text="{Binding PowerPlanConflictBannerText}" FontSize="12" Foreground="{DynamicResource AccentTextBrush}" TextWrapping="Wrap" />
+                        </Border>
+                        <Border Classes="hint-box" Background="{DynamicResource StatusAccentBgBrush}" BorderBrush="{DynamicResource AccentBorderBrush}" IsVisible="{Binding HasRoutineStatusBanner}">
+                            <TextBlock Text="{Binding RoutineStatusBannerText}" FontSize="12" Foreground="{DynamicResource AccentTextBrush}" TextWrapping="Wrap" />
+                        </Border>
+                        <Border Classes="hint-box" Background="{DynamicResource StatusWarnBgBrush}" BorderBrush="{DynamicResource StatusWarnBrush}" IsVisible="{Binding HasHibernateWarningBanner}">
+                            <TextBlock Text="{Binding HibernateWarningBannerText}" FontSize="12" Foreground="{DynamicResource StatusWarnBrush}" TextWrapping="Wrap" />
+                        </Border>
+                    </StackPanel>
+                </StackPanel>
+            </Border>
+
+            <!-- Two-Column Settings Cards -->
+            <Grid ColumnDefinitions="*,14,*">
+                <!-- Left Card: Sensitivity & Action Policy -->
+                <Border Grid.Column="0" Classes="card" Padding="16,14">
+                    <StackPanel Spacing="12">
+                        <TextBlock Classes="card-title" Text="Sensitivity &amp; Action Policy" />
+
+                        <StackPanel Spacing="5">
+                            <TextBlock Classes="control-label" Text="Sensitivity Profile" />
+                            <ComboBox
+                                HorizontalAlignment="Stretch"
+                                ItemsSource="{Binding SensitivityChoices}"
+                                SelectedValue="{Binding Sensitivity}"
+                                SelectedValueBinding="{ReflectionBinding Value}"
+                                ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.HeuristicSensitivityTooltip}" />
+                        </StackPanel>
+
+                        <StackPanel Spacing="5">
+                            <TextBlock Classes="control-label" Text="Idle Sleep Action" />
+                            <ComboBox
+                                HorizontalAlignment="Stretch"
+                                ItemsSource="{Binding SleepActionChoices}"
+                                SelectedValue="{Binding SleepAction}"
+                                SelectedValueBinding="{ReflectionBinding Value}"
+                                ToolTip.Tip="Action triggered when Heuristic finishes its quiet observation and pre-sleep countdown." />
+                        </StackPanel>
+
+                        <Grid
+                            ColumnDefinitions="*,Auto"
+                            ColumnSpacing="12"
+                            Background="Transparent"
+                            ToolTip.Tip="Seconds to show a cancelable pre-sleep warning countdown before sleeping.">
+                            <TextBlock
+                                Grid.Column="0"
+                                Text="Pre-sleep warning countdown"
+                                FontSize="12.5"
+                                Foreground="{DynamicResource TextSecondaryBrush}"
+                                TextWrapping="Wrap"
+                                VerticalAlignment="Center" />
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                <TextBox Theme="{StaticResource ValueTextBox}" Width="68" Text="{Binding PreSleepWarningSeconds}" />
+                                <TextBlock Classes="control-label" Width="26" Text="sec" />
+                            </StackPanel>
+                        </Grid>
+
+                        <Grid
+                            ColumnDefinitions="*,Auto"
+                            ColumnSpacing="12"
+                            Background="Transparent"
+                            ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.HeuristicCustomQuietMinutesTooltip}">
+                            <StackPanel Grid.Column="0" Spacing="1" VerticalAlignment="Center">
+                                <TextBlock
+                                    Text="Custom quiet window (AC)"
+                                    FontSize="12.5"
+                                    Foreground="{DynamicResource TextSecondaryBrush}"
+                                    TextWrapping="Wrap" />
+                                <TextBlock
+                                    Text="0 = use Sensitivity Profile default"
+                                    FontSize="11.5"
+                                    Foreground="{DynamicResource TextMutedBrush}"
+                                    TextWrapping="Wrap" />
+                            </StackPanel>
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                <TextBox Theme="{StaticResource ValueTextBox}" Width="68" Text="{Binding CustomQuietMinutesAc}" />
+                                <TextBlock Classes="control-label" Width="26" Text="min" />
+                            </StackPanel>
+                        </Grid>
+
+                        <Grid
+                            ColumnDefinitions="*,Auto"
+                            ColumnSpacing="12"
+                            Background="Transparent"
+                            ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.HeuristicCustomQuietMinutesBatteryTooltip}">
+                            <StackPanel Grid.Column="0" Spacing="1" VerticalAlignment="Center">
+                                <TextBlock
+                                    Text="Custom quiet window (Battery)"
+                                    FontSize="12.5"
+                                    Foreground="{DynamicResource TextSecondaryBrush}"
+                                    TextWrapping="Wrap" />
+                                <TextBlock
+                                    Text="0 = use Sensitivity Profile default"
+                                    FontSize="11.5"
+                                    Foreground="{DynamicResource TextMutedBrush}"
+                                    TextWrapping="Wrap" />
+                            </StackPanel>
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                <TextBox Theme="{StaticResource ValueTextBox}" Width="68" Text="{Binding CustomQuietMinutesBattery}" />
+                                <TextBlock Classes="control-label" Width="26" Text="min" />
+                            </StackPanel>
+                        </Grid>
+
+                        <Grid
+                            ColumnDefinitions="*,Auto"
+                            ColumnSpacing="12"
+                            Background="Transparent"
+                            ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.HeuristicLowBatterySleepTooltip}">
+                            <StackPanel Grid.Column="0" Spacing="1" VerticalAlignment="Center">
+                                <TextBlock
+                                    Text="Low-battery safety threshold"
+                                    FontSize="12.5"
+                                    Foreground="{DynamicResource TextSecondaryBrush}"
+                                    TextWrapping="Wrap" />
+                                <TextBlock
+                                    Text="0 = off; bypasses background holds below %"
+                                    FontSize="11.5"
+                                    Foreground="{DynamicResource TextMutedBrush}"
+                                    TextWrapping="Wrap" />
+                            </StackPanel>
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                <TextBox Theme="{StaticResource ValueTextBox}" Width="68" Text="{Binding LowBatteryForceSleepPercent}" />
+                                <TextBlock Classes="control-label" Width="26" Text="%" />
+                            </StackPanel>
+                        </Grid>
+
+                        <Grid
+                            ColumnDefinitions="*,Auto"
+                            ColumnSpacing="12"
+                            Background="Transparent"
+                            ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.MouseJitterTooltip}">
+                            <TextBlock
+                                Grid.Column="0"
+                                Text="Mouse jitter tolerance"
+                                FontSize="12.5"
+                                Foreground="{DynamicResource TextSecondaryBrush}"
+                                TextWrapping="Wrap"
+                                VerticalAlignment="Center" />
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                <TextBox Theme="{StaticResource ValueTextBox}" Width="68" Text="{Binding MouseJitterTolerancePx}" />
+                                <TextBlock Classes="control-label" Width="26" Text="px" />
+                            </StackPanel>
+                        </Grid>
+
+                        <Border Classes="divider" />
+
+                        <controls:SettingRowControl
+                            Title="Allow display turn-off while background jobs hold system awake"
+                            IsChecked="{Binding AllowDisplayOffDuringBackgroundWork}"
+                            ToggleToolTip="{x:Static svc:PlainEnglishTooltips.HeuristicAllowDisplayOffDuringWorkTooltip}" />
+
+                        <Border Classes="divider" />
+
+                        <controls:SettingRowControl
+                            Title="Turn off displays before final pre-sleep countdown"
+                            IsChecked="{Binding TurnOffDisplaysBeforeSleep}"
+                            ToggleToolTip="{x:Static svc:PlainEnglishTooltips.HeuristicDimBeforeSleepTooltip}" />
+
+                        <Border Classes="divider" />
+
+                        <controls:SettingRowControl
+                            Title="Restore Heuristic Auto-Sleep automatically on WakeGuard start"
+                            IsChecked="{Binding RestoreHeuristicOnStartup}"
+                            ToggleToolTip="Automatically re-arm Heuristic Auto-Sleep whenever WakeGuard launches (otherwise WakeGuard starts in Monitor Only mode)." />
+
+                        <Border Classes="divider" />
+
+                        <controls:SettingRowControl
+                            Title="Adapt quiet wait times to your learned 24-hour routine"
+                            Description="Learns active vs. quiet off-hours &amp; sleep gaps automatically"
+                            IsChecked="{Binding EnableAdaptiveRoutineLearning}"
+                            ToggleToolTip="{x:Static svc:PlainEnglishTooltips.HeuristicAdaptiveRoutineTooltip}" />
+
+                        <Border Classes="divider" />
+
+                        <StackPanel Spacing="8">
+                            <TextBlock
+                                Text="Optional Work Signals"
+                                FontSize="12"
+                                FontWeight="SemiBold"
+                                Foreground="{DynamicResource TextSecondaryBrush}" />
+                            <WrapPanel Orientation="Horizontal">
+                                <Button
+                                    Theme="{StaticResource ChipButton}"
+                                    Classes.on="{Binding EnableGpuSignal}"
+                                    Content="GPU Load / Encode"
+                                    Command="{Binding ToggleGpuSignalCommand}"
+                                    ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.HeuristicGpuSignalTooltip}"
+                                    Margin="0,0,6,6" />
+                                <Button
+                                    Theme="{StaticResource ChipButton}"
+                                    Classes.on="{Binding EnableDiskIoSignal}"
+                                    Content="Disk I/O"
+                                    Command="{Binding ToggleDiskIoSignalCommand}"
+                                    ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.HeuristicDiskSignalTooltip}"
+                                    Margin="0,0,0,6" />
+                            </WrapPanel>
+                        </StackPanel>
+                    </StackPanel>
+                </Border>
+
+                <!-- Right Card: Game & Remote Desktop Awareness -->
+                <Border Grid.Column="2" Classes="card" Padding="16,14">
+                    <StackPanel Spacing="12">
+                        <TextBlock Classes="card-title" Text="Game &amp; Remote Desktop Awareness" />
+
+                        <Border Classes="inset" Padding="10,8">
+                            <StackPanel Spacing="3">
+                                <TextBlock
+                                    Text="{Binding LiveGameSummaryText}"
+                                    FontSize="12"
+                                    FontWeight="SemiBold"
+                                    Foreground="{DynamicResource TextPrimaryBrush}"
+                                    TextWrapping="Wrap" />
+                                <TextBlock
+                                    Text="{Binding LiveRdpSummaryText}"
+                                    FontSize="12"
+                                    Foreground="{DynamicResource TextSecondaryBrush}"
+                                    TextWrapping="Wrap" />
+                            </StackPanel>
+                        </Border>
+
+                        <controls:SettingRowControl
+                            Title="Layered Game Detection"
+                            Description="Game Bar, Steam, Epic, GOG, EA, Ubisoft, Riot &amp; Xbox libraries"
+                            IsChecked="{Binding EnableGameDetection}"
+                            ToggleToolTip="{x:Static svc:PlainEnglishTooltips.GameDetectionTooltip}" />
+
+                        <Grid
+                            ColumnDefinitions="*,Auto"
+                            ColumnSpacing="12"
+                            Background="Transparent"
+                            ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.UnattendedGameFallbackTooltip}">
+                            <StackPanel Grid.Column="0" Spacing="1" VerticalAlignment="Center">
+                                <TextBlock
+                                    Text="Unattended game menu fallback"
+                                    FontSize="12.5"
+                                    Foreground="{DynamicResource TextSecondaryBrush}"
+                                    TextWrapping="Wrap" />
+                                <TextBlock
+                                    Text="0 = never sleep while game menu is idle"
+                                    FontSize="11.5"
+                                    Foreground="{DynamicResource TextMutedBrush}"
+                                    TextWrapping="Wrap" />
+                            </StackPanel>
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                <TextBox Theme="{StaticResource ValueTextBox}" Width="68" Text="{Binding UnattendedGameFallbackMinutes}" />
+                                <TextBlock Classes="control-label" Width="26" Text="min" />
+                            </StackPanel>
+                        </Grid>
+
+                        <Grid
+                            ColumnDefinitions="*,Auto"
+                            ColumnSpacing="12"
+                            Background="Transparent"
+                            ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.GameAltTabGraceTooltip}">
+                            <TextBlock
+                                Grid.Column="0"
+                                Text="Alt-Tab game grace hold"
+                                FontSize="12.5"
+                                Foreground="{DynamicResource TextSecondaryBrush}"
+                                TextWrapping="Wrap"
+                                VerticalAlignment="Center" />
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                <TextBox Theme="{StaticResource ValueTextBox}" Width="68" Text="{Binding GameAltTabGraceSeconds}" />
+                                <TextBlock Classes="control-label" Width="26" Text="sec" />
+                            </StackPanel>
+                        </Grid>
+
+                        <Border Classes="divider" />
+
+                        <controls:SettingRowControl
+                            Title="Keep awake during active Windows Remote Desktop (RDP) sessions"
+                            IsChecked="{Binding RespectActiveRdpSession}"
+                            ToggleToolTip="{x:Static svc:PlainEnglishTooltips.RdpAwarenessTooltip}" />
+
+                        <Grid
+                            ColumnDefinitions="*,Auto"
+                            ColumnSpacing="12"
+                            Background="Transparent"
+                            ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.RdpIdleFallbackTooltip}">
+                            <StackPanel Grid.Column="0" Spacing="1" VerticalAlignment="Center">
+                                <TextBlock
+                                    Text="Connected idle RDP fallback"
+                                    FontSize="12.5"
+                                    Foreground="{DynamicResource TextSecondaryBrush}"
+                                    TextWrapping="Wrap" />
+                                <TextBlock
+                                    Text="0 = never sleep while connected"
+                                    FontSize="11.5"
+                                    Foreground="{DynamicResource TextMutedBrush}"
+                                    TextWrapping="Wrap" />
+                            </StackPanel>
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                <TextBox Theme="{StaticResource ValueTextBox}" Width="68" Text="{Binding RdpIdleFallbackMinutes}" />
+                                <TextBlock Classes="control-label" Width="26" Text="min" />
+                            </StackPanel>
+                        </Grid>
+
+                        <Border Classes="divider" />
+
+                        <StackPanel Spacing="8">
+                            <StackPanel Spacing="4">
+                                <TextBlock
+                                    Classes="control-label"
+                                    Text="Shared Game Allowlist (comma-separated .exe)"
+                                    TextWrapping="Wrap" />
+                                <TextBox
+                                    Text="{Binding GameAllowlistText}"
+                                    PlaceholderText="e.g. retroarch.exe"
+                                    ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.GameAllowlistTooltip}" />
+                            </StackPanel>
+
+                            <StackPanel Spacing="4">
+                                <TextBlock
+                                    Classes="control-label"
+                                    Text="Shared Game Ignore List (comma-separated .exe)"
+                                    TextWrapping="Wrap" />
+                                <TextBox
+                                    Text="{Binding GameIgnoreListText}"
+                                    PlaceholderText="e.g. blender.exe"
+                                    ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.GameIgnoreListTooltip}" />
+                            </StackPanel>
+
+                            <Button
+                                Content="Apply Game Filter Lists"
+                                Theme="{StaticResource SecondaryButton}"
+                                HorizontalAlignment="Right"
+                                Command="{Binding ApplyGameListsCommand}"
+                                ToolTip.Tip="Save the shared Game Allowlist and Ignore List across Heuristic Auto-Sleep and Auto-Sleep Guard." />
+                        </StackPanel>
+                    </StackPanel>
+                </Border>
+            </Grid>
+
+            <!-- Signal Health & Dynamic Pruning Shared Data Table -->
+            <Border Classes="table-shell">
+                <Grid RowDefinitions="Auto,*">
+                    <StackPanel
+                        Grid.Row="0"
+                        Margin="16,12,16,10"
+                        Spacing="2"
+                        Background="Transparent"
+                        ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.HeuristicSignalGridTooltip}">
+                        <TextBlock Classes="card-title" Text="Signal Health &amp; Dynamic Pruning" />
+                        <TextBlock
+                            Classes="card-subtitle"
+                            Text="{Binding SignalHealthSubtitleText}" />
+                    </StackPanel>
+
+                    <ScrollViewer
+                        Grid.Row="1"
+                        HorizontalScrollBarVisibility="Auto"
+                        VerticalScrollBarVisibility="Disabled">
+                        <Grid MinWidth="720" RowDefinitions="Auto,*">
+                            <Border Grid.Row="0" Classes="table-header">
+                                <Grid ColumnSpacing="10">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="78" />
+                                        <ColumnDefinition Width="80" />
+                                        <ColumnDefinition Width="128" />
+                                        <ColumnDefinition Width="54" />
+                                        <ColumnDefinition Width="52" />
+                                        <ColumnDefinition Width="96" />
+                                        <ColumnDefinition Width="*" MinWidth="170" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column="0" Classes="table-col-header" Text="Signal" ToolTip.Tip="Telemetry signal monitored by Heuristic Auto-Sleep." />
+                                    <TextBlock Grid.Column="1" Classes="table-col-header" HorizontalAlignment="Right" Text="Current" ToolTip.Tip="Current live raw reading for this signal." />
+                                    <TextBlock Grid.Column="2" Classes="table-col-header" Text="Floor / Edge" ToolTip.Tip="Learned quiet median (Floor) / quiet 85th percentile (Edge)." />
+                                    <TextBlock Grid.Column="3" Classes="table-col-header" HorizontalAlignment="Right" Text="Weight" ToolTip.Tip="Current dynamic reliability weight assigned to this signal." />
+                                    <TextBlock Grid.Column="4" Classes="table-col-header" HorizontalAlignment="Right" Text="Score" ToolTip.Tip="Contribution to the Composite Work Score right now (* indicates relative surge)." />
+                                    <TextBlock Grid.Column="5" Classes="table-col-header" Text="Status" ToolTip.Tip="Signal health &amp; quiet-learning progress (learns after 5m idle; saved across reboots)." />
+                                    <TextBlock Grid.Column="6" Classes="table-col-header" Text="Notes" ToolTip.Tip="45s rolling average, active work typical value, and quiet learning progress." />
+                                </Grid>
+                            </Border>
+
+                            <ListBox Grid.Row="1" Classes="data-table" ItemsSource="{Binding SignalRows}">
+                                <ListBox.ItemTemplate>
+                                    <DataTemplate x:DataType="vm:HeuristicSignalRowViewModel">
+                                        <Border
+                                            Background="Transparent"
+                                            BorderBrush="{DynamicResource InsetDividerBrush}"
+                                            BorderThickness="0,0,0,1"
+                                            Padding="14,8"
+                                            ToolTip.Tip="{Binding RowToolTipText}">
+                                            <Grid ColumnSpacing="10">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="78" />
+                                                    <ColumnDefinition Width="80" />
+                                                    <ColumnDefinition Width="128" />
+                                                    <ColumnDefinition Width="54" />
+                                                    <ColumnDefinition Width="52" />
+                                                    <ColumnDefinition Width="96" />
+                                                    <ColumnDefinition Width="*" MinWidth="170" />
+                                                </Grid.ColumnDefinitions>
+
+                                                <TextBlock
+                                                    Grid.Column="0"
+                                                    Text="{Binding DisplayName}"
+                                                    FontSize="12.5"
+                                                    FontWeight="SemiBold"
+                                                    Foreground="{DynamicResource TextPrimaryBrush}"
+                                                    TextTrimming="CharacterEllipsis"
+                                                    VerticalAlignment="Center" />
+
+                                                <TextBlock
+                                                    Grid.Column="1"
+                                                    Classes="tnum"
+                                                    Text="{Binding CurrentReadingText}"
+                                                    FontSize="12"
+                                                    Foreground="{DynamicResource TextSecondaryBrush}"
+                                                    HorizontalAlignment="Right"
+                                                    VerticalAlignment="Center" />
+
+                                                <TextBlock
+                                                    Grid.Column="2"
+                                                    Classes="tnum"
+                                                    Text="{Binding FloorEdgeText}"
+                                                    FontSize="12"
+                                                    Foreground="{DynamicResource TextMutedBrush}"
+                                                    TextTrimming="CharacterEllipsis"
+                                                    VerticalAlignment="Center"
+                                                    ToolTip.Tip="{Binding BaselineText}" />
+
+                                                <TextBlock
+                                                    Grid.Column="3"
+                                                    Classes="tnum"
+                                                    Text="{Binding WeightText}"
+                                                    FontSize="12"
+                                                    Foreground="{DynamicResource TextSecondaryBrush}"
+                                                    HorizontalAlignment="Right"
+                                                    VerticalAlignment="Center" />
+
+                                                <TextBlock
+                                                    Grid.Column="4"
+                                                    Classes="tnum"
+                                                    Text="{Binding ScoreText}"
+                                                    FontSize="12"
+                                                    FontWeight="SemiBold"
+                                                    Foreground="{DynamicResource AccentTextBrush}"
+                                                    HorizontalAlignment="Right"
+                                                    VerticalAlignment="Center" />
+
+                                                <Border
+                                                    Grid.Column="5"
+                                                    Classes="status-chip"
+                                                    Classes.ok="{Binding IsStatusOk}"
+                                                    Classes.accent="{Binding IsStatusAccent}"
+                                                    Classes.warn="{Binding IsStatusWarn}"
+                                                    Classes.bad="{Binding IsStatusBad}"
+                                                    HorizontalAlignment="Left"
+                                                    ToolTip.Tip="{Binding StatusText}">
+                                                    <StackPanel Orientation="Horizontal" Spacing="5">
+                                                        <Ellipse
+                                                            Classes="status-dot"
+                                                            Classes.ok="{Binding IsStatusOk}"
+                                                            Classes.accent="{Binding IsStatusAccent}"
+                                                            Classes.warn="{Binding IsStatusWarn}"
+                                                            Classes.bad="{Binding IsStatusBad}" />
+                                                        <TextBlock
+                                                            Text="{Binding ShortStatusText}"
+                                                            FontSize="11"
+                                                            FontWeight="SemiBold"
+                                                            Foreground="{DynamicResource TextPrimaryBrush}" />
+                                                    </StackPanel>
+                                                </Border>
+
+                                                <TextBlock
+                                                    Grid.Column="6"
+                                                    Text="{Binding ReasonText}"
+                                                    FontSize="11.5"
+                                                    Foreground="{DynamicResource TextMutedBrush}"
+                                                    TextWrapping="WrapWithOverflow"
+                                                    VerticalAlignment="Center"
+                                                    ToolTip.Tip="{Binding RowToolTipText}" />
+                                            </Grid>
+                                        </Border>
+                                    </DataTemplate>
+                                </ListBox.ItemTemplate>
+                            </ListBox>
+                        </Grid>
+                    </ScrollViewer>
+                </Grid>
+            </Border>
+
+            <!-- Stuck Keep-Awakes, Ghost Wakes & Reversible Self-Probing -->
+            <Border Classes="card" Padding="16,14">
+                <StackPanel Spacing="12">
+                    <TextBlock Classes="card-title" Text="Stuck Keep-Awakes, Ghost Wakes &amp; Reversible Self-Probing" />
+
+                    <controls:SettingRowControl
+                        Title="Down-weight stuck non-Allowed power requests"
+                        Description="Reduces weight of SYSTEM, EXECUTION, and AWAYMODE holds stuck while the PC is quiet."
+                        IsChecked="{Binding DownWeightStuckNonAllowedRequests}"
+                        ToggleToolTip="{x:Static svc:PlainEnglishTooltips.HeuristicDownWeightStuckTooltip}" />
+
+                    <!-- Clean 2x2 Threshold Grid -->
+                    <Grid ColumnDefinitions="*,24,*" RowDefinitions="Auto,Auto" RowSpacing="10">
+                        <Grid
+                            Grid.Row="0"
+                            Grid.Column="0"
+                            ColumnDefinitions="*,Auto"
+                            ColumnSpacing="12"
+                            Background="Transparent"
+                            ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.HeuristicStuckThresholdTooltip}">
+                            <TextBlock
+                                Grid.Column="0"
+                                Text="Stuck SYSTEM threshold"
+                                FontSize="12.5"
+                                Foreground="{DynamicResource TextSecondaryBrush}"
+                                TextWrapping="Wrap"
+                                VerticalAlignment="Center" />
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                <TextBox Theme="{StaticResource ValueTextBox}" Width="68" Text="{Binding StuckRequestThresholdMinutes}" />
+                                <TextBlock Classes="control-label" Width="32" Text="min" />
+                            </StackPanel>
+                        </Grid>
+
+                        <Grid
+                            Grid.Row="0"
+                            Grid.Column="2"
+                            ColumnDefinitions="*,Auto"
+                            ColumnSpacing="12"
+                            Background="Transparent"
+                            ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.HeuristicStuckDisplayThresholdTooltip}">
+                            <TextBlock
+                                Grid.Column="0"
+                                Text="Stuck DISPLAY threshold"
+                                FontSize="12.5"
+                                Foreground="{DynamicResource TextSecondaryBrush}"
+                                TextWrapping="Wrap"
+                                VerticalAlignment="Center" />
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                <TextBox Theme="{StaticResource ValueTextBox}" Width="68" Text="{Binding StuckDisplayRequestThresholdMinutes}" />
+                                <TextBlock Classes="control-label" Width="32" Text="min" />
+                            </StackPanel>
+                        </Grid>
+
+                        <Grid
+                            Grid.Row="1"
+                            Grid.Column="0"
+                            ColumnDefinitions="*,Auto"
+                            ColumnSpacing="12"
+                            Background="Transparent"
+                            ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.HeuristicGhostWakeObsTooltip}">
+                            <TextBlock
+                                Grid.Column="0"
+                                Text="Ghost-wake quiet window"
+                                FontSize="12.5"
+                                Foreground="{DynamicResource TextSecondaryBrush}"
+                                TextWrapping="Wrap"
+                                VerticalAlignment="Center" />
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                <TextBox Theme="{StaticResource ValueTextBox}" Width="68" Text="{Binding GhostWakeObservationMinutes}" />
+                                <TextBlock Classes="control-label" Width="32" Text="min" />
+                            </StackPanel>
+                        </Grid>
+
+                        <Grid
+                            Grid.Row="1"
+                            Grid.Column="2"
+                            ColumnDefinitions="*,Auto"
+                            ColumnSpacing="12"
+                            Background="Transparent"
+                            ToolTip.Tip="Number of spurious wakeups from the same hardware wake source before Heuristic flags or temporarily mitigates it.">
+                            <TextBlock
+                                Grid.Column="0"
+                                Text="Repeat ghost-wake threshold"
+                                FontSize="12.5"
+                                Foreground="{DynamicResource TextSecondaryBrush}"
+                                TextWrapping="Wrap"
+                                VerticalAlignment="Center" />
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                <TextBox Theme="{StaticResource ValueTextBox}" Width="68" Text="{Binding RepeatGhostWakeThreshold}" />
+                                <TextBlock Classes="control-label" Width="32" Text="&#x00D7;" />
+                            </StackPanel>
+                        </Grid>
+                    </Grid>
+
+                    <Border Classes="divider" />
+
+                    <controls:SettingRowControl
+                        Title="Allow temporary reversible OS mitigations"
+                        Description="Permits temporary overrides and device wake-arm mitigations with automatic TTL and re-observation probes."
+                        IsChecked="{Binding EnableTemporarySystemMitigations}"
+                        ToggleToolTip="{x:Static svc:PlainEnglishTooltips.HeuristicTempSystemMitigationsTooltip}" />
+
+                    <Grid
+                        ColumnDefinitions="*,Auto"
+                        ColumnSpacing="12"
+                        Background="Transparent"
+                        ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.HeuristicGhostWakeFastSleepTooltip}">
+                        <StackPanel Grid.Column="0" Spacing="1" VerticalAlignment="Center">
+                            <TextBlock
+                                Text="Fast re-sleep after confirmed ghost wake"
+                                FontSize="12.5"
+                                Foreground="{DynamicResource TextSecondaryBrush}"
+                                TextWrapping="Wrap" />
+                            <TextBlock
+                                Text="0 = use normal quiet window; 1–15m recommended"
+                                FontSize="11.5"
+                                Foreground="{DynamicResource TextMutedBrush}"
+                                TextWrapping="Wrap" />
+                        </StackPanel>
+                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                            <TextBox Theme="{StaticResource ValueTextBox}" Width="68" Text="{Binding PostGhostWakeFastSleepMinutes}" />
+                            <TextBlock Classes="control-label" Width="32" Text="min" />
+                        </StackPanel>
+                    </Grid>
+
+                    <Grid
+                        ColumnDefinitions="*,Auto"
+                        ColumnSpacing="12"
+                        Background="Transparent"
+                        ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.HeuristicMitigationTtlTooltip}">
+                        <TextBlock
+                            Grid.Column="0"
+                            Text="Temporary mitigation TTL"
+                            FontSize="12.5"
+                            Foreground="{DynamicResource TextSecondaryBrush}"
+                            TextWrapping="Wrap"
+                            VerticalAlignment="Center" />
+                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                            <TextBox Theme="{StaticResource ValueTextBox}" Width="68" Text="{Binding MitigationTtlHours}" />
+                            <TextBlock Classes="control-label" Width="32" Text="hrs" />
+                        </StackPanel>
+                    </Grid>
+
+                    <!-- Active Mitigations -->
+                    <StackPanel Spacing="6" IsVisible="{Binding HasActiveMitigations}">
+                        <Border Classes="divider" />
+                        <TextBlock
+                            Text="Active / Probing Temporary Mitigations"
+                            FontSize="12.5"
+                            FontWeight="SemiBold"
+                            Foreground="{DynamicResource TextPrimaryBrush}" />
+                        <ItemsControl ItemsSource="{Binding ActiveMitigations}">
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate x:DataType="vm:HeuristicMitigationRowViewModel">
+                                    <Border Classes="inset" Padding="12,10" Margin="0,0,0,6">
+                                        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                                            <StackPanel Spacing="4">
+                                                <WrapPanel Orientation="Horizontal">
+                                                    <TextBlock
+                                                        Text="{Binding TargetName}"
+                                                        FontWeight="SemiBold"
+                                                        Foreground="{DynamicResource TextPrimaryBrush}"
+                                                        VerticalAlignment="Center"
+                                                        Margin="0,0,8,2" />
+                                                    <Border Classes="req-tag" Margin="0,0,6,2">
+                                                        <TextBlock Text="{Binding KindBadgeText}" FontSize="11" Foreground="{DynamicResource AccentTextBrush}" />
+                                                    </Border>
+                                                    <Border Classes="status-chip warn" Margin="0,0,0,2">
+                                                        <StackPanel Orientation="Horizontal" Spacing="5">
+                                                            <Ellipse Classes="status-dot warn" />
+                                                            <TextBlock Text="{Binding StateBadgeText}" FontSize="11" Foreground="{DynamicResource StatusWarnBrush}" />
+                                                        </StackPanel>
+                                                    </Border>
+                                                </WrapPanel>
+                                                <TextBlock Classes="tnum" Text="{Binding RemainingText}" FontSize="11.5" Foreground="{DynamicResource TextSecondaryBrush}" />
+                                                <TextBlock Text="{Binding EvidenceSummary}" FontSize="11.5" Foreground="{DynamicResource TextMutedBrush}" TextWrapping="Wrap" />
+                                            </StackPanel>
+                                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                                <Button
+                                                    Content="Probe Now"
+                                                    Theme="{StaticResource GhostButton}"
+                                                    ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.MitigationProbeNowTooltip}"
+                                                    Command="{Binding $parent[UserControl].((vm:HeuristicViewModel)DataContext).ProbeMitigationNowCommand}"
+                                                    CommandParameter="{Binding MitigationId}" />
+                                                <Button
+                                                    Content="Always Allow"
+                                                    Theme="{StaticResource SecondaryButton}"
+                                                    ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.MitigationAlwaysAllowTooltip}"
+                                                    Command="{Binding $parent[UserControl].((vm:HeuristicViewModel)DataContext).AlwaysAllowMitigationCommand}"
+                                                    CommandParameter="{Binding MitigationId}" />
+                                                <Button
+                                                    Content="Undo"
+                                                    Theme="{StaticResource SecondaryButton}"
+                                                    Classes="danger"
+                                                    ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.MitigationUndoTooltip}"
+                                                    Command="{Binding $parent[UserControl].((vm:HeuristicViewModel)DataContext).UndoMitigationCommand}"
+                                                    CommandParameter="{Binding MitigationId}" />
+                                            </StackPanel>
+                                        </Grid>
+                                    </Border>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                    </StackPanel>
+
+                    <!-- Recent Ghost Wakes -->
+                    <StackPanel Spacing="6" IsVisible="{Binding HasRecentGhostWakes}">
+                        <Border Classes="divider" />
+                        <TextBlock
+                            Text="Recent Spurious Wakeups (Ghost Wakes)"
+                            FontSize="12.5"
+                            FontWeight="SemiBold"
+                            Foreground="{DynamicResource TextPrimaryBrush}" />
+                        <ItemsControl ItemsSource="{Binding RecentGhostWakes}">
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate x:DataType="models:GhostWakeIncident">
+                                    <Border Classes="inset" Padding="10,8" Margin="0,0,0,4">
+                                        <StackPanel Spacing="2">
+                                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                                <TextBlock Text="{Binding CanonicalWakeSource}" FontWeight="SemiBold" FontSize="12" Foreground="{DynamicResource StatusWarnBrush}" />
+                                                <TextBlock Classes="tnum" Text="{Binding WakeTimeUtc}" FontSize="11.5" Foreground="{DynamicResource TextMutedBrush}" />
+                                            </StackPanel>
+                                            <TextBlock Text="{Binding EvidenceSummary}" FontSize="11.5" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap" />
+                                        </StackPanel>
+                                    </Border>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                    </StackPanel>
+                </StackPanel>
+            </Border>
+
+            <!-- Collapsible Technical Details (Default Closed) -->
+            <Border Classes="card" Padding="16,14" IsVisible="{Binding IsDetailPanelVisible}">
+                <StackPanel Spacing="10">
+                    <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="4">
+                        <TextBlock
+                            Grid.Column="0"
+                            Classes="card-title"
+                            Text="Technical Details — Heuristic Signals, Baselines &amp; Mitigations"
+                            VerticalAlignment="Center" />
+                        <Button
+                            Grid.Column="1"
+                            Theme="{StaticResource GhostButton}"
+                            Content="Copy"
+                            Command="{Binding CopyTechnicalDetailsCommand}" />
+                        <Button
+                            Grid.Column="2"
+                            Theme="{StaticResource IconButton}"
+                            Width="26"
+                            Height="26"
+                            Content="&#x2715;"
+                            Command="{Binding CloseDetailsCommand}"
+                            ToolTip.Tip="Close technical details" />
+                    </Grid>
+                    <TextBox
+                        Theme="{StaticResource MonospacePreviewBox}"
+                        Text="{Binding SelectedTechnicalDetails, Mode=OneWay}"
+                        Padding="10,8,16,8"
+                        MinHeight="160"
+                        MaxHeight="300" />
+                </StackPanel>
+            </Border>
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>

@@ -1,0 +1,348 @@
+using System.Text;
+using WakeGuard.Core.Models;
+
+namespace WakeGuard.App.Services;
+
+/// <summary>
+/// Generates layperson-friendly hover explanations for Windows power request flags,
+/// entity statuses, and telemetry terms.
+/// </summary>
+public static class PlainEnglishTooltips
+{
+    public static string ExplainRequestFlags(PowerRequestTypeFlags flags)
+    {
+        if (flags == PowerRequestTypeFlags.None)
+        {
+            return "No active power request flags.";
+        }
+
+        var lines = new List<string>();
+        if ((flags & PowerRequestTypeFlags.Display) != 0)
+            lines.Add("DISPLAY: Keeps your monitors from turning off (and prevents idle sleep).");
+        if ((flags & PowerRequestTypeFlags.System) != 0)
+            lines.Add("SYSTEM: Keeps the PC awake and prevents idle sleep.");
+        if ((flags & PowerRequestTypeFlags.Execution) != 0)
+            lines.Add("EXECUTION: Tells Windows work is running, preventing idle sleep.");
+        if ((flags & PowerRequestTypeFlags.AwayMode) != 0)
+            lines.Add("AWAYMODE: Makes Windows pretend to sleep while staying powered on.");
+        if ((flags & PowerRequestTypeFlags.PerfBoost) != 0)
+            lines.Add("PERFBOOST: Requests higher CPU performance (diagnostic only; cannot be overridden).");
+        if ((flags & PowerRequestTypeFlags.ActiveLockScreen) != 0)
+            lines.Add("ACTIVELOCKSCREEN: Keeps the lock screen awake (diagnostic only; cannot be overridden).");
+
+        return string.Join("\n", lines);
+    }
+
+    public static string ExplainLiveClassification(RequestClassification classification) =>
+        classification == RequestClassification.Blocking
+            ? "Blocking: Currently preventing your display from turning off or your PC from sleeping."
+            : "Ignored: Blocked by a WakeGuard or Windows override so it will not stop sleep.";
+
+    public static string ExplainEntityStatus(EntityStatus status, bool isDrifted)
+    {
+        if (isDrifted)
+        {
+            return "Drifted: WakeGuard expects this to be blocked, but the Windows override is missing, changed, or using a new hardware ID.";
+        }
+
+        return status switch
+        {
+            EntityStatus.Blocked => "Blocked: A Windows override is active so this caller cannot block display-off or sleep.",
+            EntityStatus.Unblocked => "Unblocked: Past offender whose override is currently off; WakeGuard keeps its history.",
+            EntityStatus.Allowed => "Allowed: Permitted to keep the PC awake; WakeGuard will not show alert popups for it.",
+            EntityStatus.External => "External: Override was created outside WakeGuard (e.g., manually via powercfg).",
+            _ => status.ToString()
+        };
+    }
+
+    public static string BuildRegistryCrossCheckPath(CallerType callerType)
+    {
+        var sub = callerType switch
+        {
+            CallerType.Process => "Process",
+            CallerType.Service => "Service",
+            CallerType.Driver => "Driver",
+            _ => "Process"
+        };
+        return $@"HKLM\SYSTEM\CurrentControlSet\Control\Power\PowerRequestOverride\{sub}";
+    }
+
+    public static string BuildDashboardTechnicalDetails(
+        ActiveRequestRowViewModelLike row,
+        IReadOnlyList<ParsedPowerOverride> liveOverrides)
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine($"Caller Type:   {row.CallerTypeText}");
+        sb.AppendLine($"Canonical Key: {row.CanonicalKey}");
+        sb.AppendLine($"Raw Caller:    {row.RawCallerName}");
+        if (!string.IsNullOrWhiteSpace(row.ResolvedWin32Path))
+        {
+            sb.AppendLine($"Win32 Path:    {row.ResolvedWin32Path}");
+        }
+        sb.AppendLine($"Categories:    {row.RequestTypesText}");
+        sb.AppendLine($"Status:        {row.StatusText}");
+        sb.AppendLine($"Reason:        {row.ReasonText}");
+
+        var matched = liveOverrides.Where(o =>
+            o.CallerType == row.CallerType
+            && (o.CallerType == CallerType.Driver
+                ? string.Equals(o.RawCallerName.Trim(), row.RawCallerName.Trim(), StringComparison.OrdinalIgnoreCase)
+                : string.Equals(o.RawCallerName.Trim(), row.DisplayName.Trim(), StringComparison.OrdinalIgnoreCase)
+                  || string.Equals(o.RawCallerName.Trim(), row.RawCallerName.Trim(), StringComparison.OrdinalIgnoreCase)))
+            .ToList();
+
+        sb.AppendLine();
+        if (matched.Count > 0)
+        {
+            foreach (var ov in matched)
+            {
+                sb.AppendLine($"Matching Override: {ov.CallerType.ToPowerCfgToken()} \"{ov.RawCallerName}\" → {PowerRequestTypeHelper.FormatFlags(ov.RequestTypes)}");
+            }
+        }
+        else
+        {
+            sb.AppendLine("Matching Override: None active");
+        }
+
+        if (row.AudioAttribution is { } audio)
+        {
+            sb.AppendLine();
+            sb.AppendLine($"WASAPI Audio Attribution ({audio.Sessions.Count} active render session(s)):");
+            if (audio.Sessions.Count == 0)
+            {
+                sb.AppendLine("  No active WASAPI render sessions detected.");
+            }
+            else
+            {
+                foreach (var s in audio.Sessions)
+                {
+                    var matchKind = s.IsDirectEndpointMatch ? "Direct endpoint" : "Routed/other endpoint";
+                    sb.AppendLine($"  • {s.Session.ProcessName} (PID {s.Session.ProcessId}) — {s.Session.Activity} (peak {s.Session.PeakLevel:F4})");
+                    sb.AppendLine($"    Endpoint: {s.Session.EndpointFriendlyName} [{matchKind}]");
+                    if (!string.IsNullOrWhiteSpace(s.Session.ExecutablePath))
+                    {
+                        sb.AppendLine($"    Exe:      {s.Session.ExecutablePath}");
+                    }
+                }
+            }
+        }
+
+        return sb.ToString().TrimEnd();
+    }
+
+    // ---- Keep Awake & Auto-Sleep Plain-English Tooltips (generic, machine-agnostic) ----
+
+    public const string ModeMonitorOnlyTooltip =
+        "Passive monitoring only: WakeGuard tracks sleep blockers, power plans, and timelines without holding your PC awake or forcing sleep. Persistent Windows overrides live in Blockers & Overrides.";
+
+    public const string ModeKeepAwakeTooltip =
+        "Temporary session hold: keeps your PC or displays awake right now using Windows execution states until you stop it or your auto-release rules are satisfied. Does not add persistent overrides.";
+
+    public const string ModeAutoSleepTooltip =
+        "Proactive idle guard: monitors real input, media playback, and fullscreen apps, then turns off displays or triggers your chosen sleep action when idle is reached.";
+
+    public const string KeepAwakeBlockSleepTooltip =
+        "Calls Windows SetThreadExecutionState with ES_SYSTEM_REQUIRED so idle timeouts will not put your computer into sleep or hibernation while Keep Awake is active.";
+
+    public const string KeepAwakeBlockDisplayTooltip =
+        "Calls Windows SetThreadExecutionState with ES_DISPLAY_REQUIRED so your screens stay on and your screensaver does not start while Keep Awake is active.";
+
+    public const string KeepAwakeBlockShutdownTooltip =
+        "Asks Windows to pause interactive user sign-out, restart, or shutdown requests (via ShutdownBlockReasonCreate) so unsaved work is not interrupted. Note: Windows only honors this for interactive session prompts and cannot block forced system updates or hard power loss.";
+
+    public const string MatchModeAnyTooltip =
+        "OR logic: Keep Awake ends as soon as ANY enabled auto-release rule is satisfied.";
+
+    public const string MatchModeAllTooltip =
+        "AND logic: Keep Awake continues holding until EVERY enabled rule is satisfied at the same time.";
+
+    public const string TimerRuleTooltip =
+        "Automatically releases Keep Awake when the countdown reaches zero or when the scheduled date and time arrives.";
+
+    public const string CpuRuleTooltip =
+        "Keeps the PC awake during heavy work such as rendering or compiling, then releases once total CPU usage stays below your threshold for the full sustained window.";
+
+    public const string NetworkRuleTooltip =
+        "Keeps the PC awake during active transfers or downloads, then releases once network throughput stays below your threshold for the full sustained window.";
+
+    public const string NetworkAdapterTooltip =
+        "Monitor all active network adapters combined, or pick a single adapter to ignore traffic on other interfaces.";
+
+    public const string ProcessRuleTooltip =
+        "Keeps the PC awake while the selected background or foreground program is running, and releases as soon as that program exits.";
+
+    public const string BatteryRuleTooltip =
+        "Safety limit for laptops/UPS batteries: releases Keep Awake once running on battery power at or below the chosen percentage. Never triggers while plugged in or on a desktop PC without a battery.";
+
+    public const string CompletionActionTooltip =
+        "Choose what WakeGuard should do immediately after Keep Awake finishes: return to Monitor Only, hand off to Auto-Sleep, or run a power action.";
+
+    public const string StartupModeTooltip =
+        "Choose whether WakeGuard always starts passively in Monitor Only mode (recommended) or automatically enables Keep Awake whenever the app launches.";
+
+    public const string WakeAutoStartTooltip =
+        "Automatically starts a timed Keep Awake session whenever Windows wakes up from sleep or hibernation.";
+
+    public const string QuickPowerActionTooltip =
+        "Runs a standard Windows power command safely. Any active Keep Awake hold is released automatically first, and sleep/shutdown actions show a cancelable countdown.";
+
+    public const string AutoSleepDisplayGuardTooltip =
+        "Turns off monitors when the selected input types stay idle for your chosen duration (even if your Windows power plan display timeout is longer or set to Never).";
+
+    public const string AutoSleepSleepGuardTooltip =
+        "Triggers your selected action (Sleep, Hibernate, Lock, or Shut Down) after qualifying idle time plus a cancelable warning countdown.";
+
+    public const string PauseDuringAudioTooltip =
+        "Uses Windows Core Audio (WASAPI) to detect real audible sound playback (ignoring silent idle audio sessions) and pauses Auto-Sleep timers throughout playback plus the grace window.";
+
+    public const string AudioGraceHoldTooltip =
+        "Extra hold time after audio stops playing (for example between video episodes or during quiet scenes) before idle countdowns resume.";
+
+    public const string PauseDuringFullscreenTooltip =
+        "Detects fullscreen DirectX games, presentations, and borderless fullscreen browser videos so displays never turn off or sleep while watching.";
+
+    public const string RespectActiveRequestsTooltip =
+        "Pauses Auto-Sleep whenever another active, non-overridden Windows power request (such as a browser video wake lock on a muted video) is present.";
+
+    public const string MouseJitterTooltip =
+        "Ignores tiny cursor movements up to this pixel distance so optical sensor vibration or desk bumps do not reset your idle timer.";
+
+    public const string XInputControllerTooltip =
+        "Treats active gamepad or controller input (past stick deadzones) as real user activity so your display does not turn off while gaming with a controller.";
+
+    public const string AutoPowerPlanSwitcherTooltip =
+        "Optional: switches to your chosen idle power plan after inactivity and back to your active plan on input. Keep this OFF if you already use an external power-plan manager.";
+
+    // ---- Heuristic Auto-Sleep Plain-English Tooltips (generic, machine-agnostic) ----
+
+    public const string ModeHeuristicTooltip =
+        "Adaptive autopilot: holds the PC awake during unattended work (CPU, GPU, Disk, Network) using a rolling baseline learned from your quiet periods, then enters a cancelable sleep countdown once everything settles. Mutually exclusive with Keep Awake and Auto-Sleep.";
+
+    public const string HeuristicSensitivityTooltip =
+        "Choose how patient Heuristic Auto-Sleep is before sleeping: Conservative waits longer (15m AC / 10m battery) with higher hold sensitivity; Balanced uses 10m; Responsive sleeps sooner (5m).";
+
+    public const string HeuristicCustomQuietMinutesTooltip =
+        "Optional override for AC quiet observation minutes before sleeping (1–240 min). Leave at 0 to use the selected Sensitivity Profile duration.";
+
+    public const string HeuristicCustomQuietMinutesBatteryTooltip =
+        "Optional override for battery quiet observation minutes before sleeping (1–240 min). Leave at 0 to use the selected Sensitivity Profile duration.";
+
+    public const string HeuristicLowBatterySleepTooltip =
+        "Laptop safety override: when running on battery at or below this percentage with no recent user input, Heuristic bypasses soft background-work holds and prioritizes sleep. Set to 0 to disable.";
+
+    public const string HeuristicGhostWakeFastSleepTooltip =
+        "Minutes to wait before returning to sleep after a confirmed spurious wake (ghost wake) with zero user activity. Set to 0 to use the normal quiet window.";
+
+    public const string HeuristicAllowDisplayOffDuringWorkTooltip =
+        "Allows your monitors to turn off on schedule while Heuristic is keeping the PC awake for unattended background work, saving power and protecting screens.";
+
+    public const string HeuristicDimBeforeSleepTooltip =
+        "Turns displays off partway through the quiet observation window before launching the final pre-sleep countdown.";
+
+    public const string HeuristicDownWeightStuckTooltip =
+        "Prevents a single leaky background request from keeping the PC awake all night: if an external SYSTEM request holds sleep with zero CPU, GPU, Disk, Network, or Audio activity past the threshold, Heuristic down-weights it. Explicit Allowed entries in Blockers & Overrides always stay respected.";
+
+    public const string HeuristicStuckThresholdTooltip =
+        "Minutes of zero real system, media, or user activity required before Heuristic classifies a non-Allowed external power request as stuck and stops letting it block sleep.";
+
+    public const string HeuristicResetBaselineTooltip =
+        "Clears the learned rolling quiet floors and restores all dynamically down-weighted or pruned signals back to their starting weights.";
+
+    public const string HeuristicAdaptiveRoutineTooltip =
+        "Learns your personal 24-hour active vs. sleep/offline schedule automatically (never hardcoded) so WakeGuard sleeps sooner during your quiet off-hours and gives extra patience during your peak active hours.";
+
+    public const string HeuristicSignalGridTooltip =
+        "Shows live telemetry readings, this PC's learned quiet baseline, reliability weight, and whether each signal is Active, Warming Up, Down-Weighted, or Pruned for noise.";
+
+    public const string HeuristicGpuSignalTooltip =
+        "Tracks overall GPU engine activity to detect local rendering, video transcoding, or compute workloads when the user is away.";
+
+    public const string HeuristicDiskSignalTooltip =
+        "Tracks physical disk throughput (MB/s) to catch file transfers, backups, and installers even when CPU and network usage are low.";
+
+    public const string HeuristicStuckDisplayThresholdTooltip =
+        "Stricter guardrail for DISPLAY locks: active video playback, fullscreen windows, or GPU/CPU/Network work always keep the screen awake. Only if all input, media, and background work remain flat quiet past this threshold is a stuck DISPLAY lock softened.";
+
+    public const string HeuristicGhostWakeObsTooltip =
+        "After waking from sleep, Heuristic observes user input, media playback, and background work for this many minutes to tell legitimate wakes apart from ghost wakes.";
+
+    public const string HeuristicTempSystemMitigationsTooltip =
+        "Optional (OFF by default): allows Heuristic to apply finite-TTL Windows request overrides or wake-arm mitigations for repeat offenders. Locked Ethernet Wake-on-LAN adapters and explicitly Allowed callers are never modified, and everything auto-reverts when TTL expires or mode changes.";
+
+    public const string HeuristicMitigationTtlTooltip =
+        "How long an automatic mitigation stays active before stepping back for a Re-Observation Probe to verify whether the app or wake device has recovered.";
+
+    public const string MitigationUndoTooltip =
+        "Immediately revert this temporary mitigation (and restore any Windows override or device wake setting) back to normal.";
+
+    public const string MitigationProbeNowTooltip =
+        "Temporarily step back this mitigation right now for a Re-Observation Probe to test whether the caller or wake source still misbehaves.";
+
+    public const string MitigationAlwaysAllowTooltip =
+        "Stop Heuristic from flagging or mitigating this caller or wake source in the future (and mark matching request entities as Allowed in Blockers & Overrides).";
+
+    // ---- Game Detection & Remote Desktop (RDP) Plain-English Tooltips ----
+
+    public const string GameDetectionTooltip =
+        "Passively recognizes games using Windows Game Bar, Steam, Epic, GOG, EA, Ubisoft, Riot, and Xbox libraries plus game-launcher process trees—never touching anti-cheat, never injecting DLLs or hooks, and excluding browsers, Windows Store inbox tools, and launchers themselves. Brief Alt-Tabs keep gameplay active until the grace timer expires.";
+
+    public const string UnattendedGameFallbackTooltip =
+        "Prevents a paused or idle title-screen menu from keeping your PC awake overnight: after this many minutes of zero keyboard, mouse, or controller input with quiet disk and network I/O, WakeGuard ignores the game's static GPU/audio/display holds and begins a cancelable sleep countdown. Set to 0 to disable.";
+
+    public const string GameAltTabGraceTooltip =
+        "Seconds to keep active gameplay protection alive when you Alt-Tab out of a detected game while it stays running and you keep using the PC.";
+
+    public const string GameAllowlistTooltip =
+        "Optional comma- or line-separated process names (for example game.exe) or window-title keywords to always treat as games whenever visible on screen. Shared between Heuristic and Auto-Sleep.";
+
+    public const string GameIgnoreListTooltip =
+        "Optional comma- or line-separated process names or window-title keywords to exclude from game detection if an app triggers a false positive. Overrides all automatic detection layers and the Allowlist.";
+
+    public const string RdpAwarenessTooltip =
+        "Uses native Windows Terminal Services session queries to keep your PC awake while an active Remote Desktop (RDP) session is connected, without port scanning or probing third-party streaming tools.";
+
+    public const string RdpIdleFallbackTooltip =
+        "Optional safety timeout while connected over RDP: set to 0 to hold indefinitely while any RDP session stays active, or enter minutes of zero input before allowing sleep even during an active RDP connection.";
+
+    public static string BuildKeepAwakeTechnicalDetails(
+        SleepControlSettings settings,
+        SystemTelemetrySnapshot telemetry,
+        KeepAwakeEvaluationResult? eval,
+        string executionStateSummary,
+        bool isShutdownBlockActive,
+        string? shutdownBlockReason,
+        string lastCommandText) =>
+        Core.Services.SleepControlTechnicalDetailsFormatter.BuildKeepAwakeDetails(
+            settings,
+            telemetry,
+            eval,
+            executionStateSummary,
+            isShutdownBlockActive,
+            shutdownBlockReason,
+            lastCommandText);
+
+    public static string BuildAutoSleepTechnicalDetails(
+        SleepControlSettings settings,
+        SystemTelemetrySnapshot telemetry,
+        AutoSleepEvaluationResult? eval,
+        string lastCommandText) =>
+        Core.Services.SleepControlTechnicalDetailsFormatter.BuildAutoSleepDetails(
+            settings,
+            telemetry,
+            eval,
+            lastCommandText);
+}
+
+public interface ActiveRequestRowViewModelLike
+{
+    CallerType CallerType { get; }
+    string CallerTypeText { get; }
+    string DisplayName { get; }
+    string RawCallerName { get; }
+    string CanonicalKey { get; }
+    string RequestTypesText { get; }
+    string StatusText { get; }
+    string ReasonText { get; }
+    string? ResolvedWin32Path { get; }
+    AudioDriverAttribution? AudioAttribution { get; }
+}

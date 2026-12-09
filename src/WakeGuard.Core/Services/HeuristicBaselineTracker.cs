@@ -1,0 +1,686 @@
+using WakeGuard.Core.Models;
+
+namespace WakeGuard.Core.Services;
+
+public sealed class SignalBaselineRecord
+{
+    public string SignalKey { get; set; } = string.Empty;
+    public double MedianP50 { get; set; }
+    public double UpperP85 { get; set; }
+    public double MadSpread { get; set; }
+    public double QuietSampleMinutes { get; set; }
+    public double WorkP50 { get; set; }
+    public double WorkP85 { get; set; }
+    public double WorkSampleMinutes { get; set; }
+    public double ReliabilityWeight { get; set; } = 1.0;
+    public double ConsecutiveNoisyQuietMinutes { get; set; }
+    public double ConsecutiveCalmQuietMinutes { get; set; }
+    public bool IsPruned { get; set; }
+    public double PrunedNoiseReference { get; set; }
+    public DateTimeOffset LastUpdatedUtc { get; set; }
+}
+
+public enum LearnedRoutineBand
+{
+    Learning = 0,
+    Neutral = 1,
+    PeakActive = 2,
+    QuietOffHours = 3
+}
+
+public sealed record RoutineHourAssessment(
+    LearnedRoutineBand Band,
+    double QuietTargetMultiplier,
+    double ActiveRatio,
+    double TotalObservedHours,
+    string Summary);
+
+public sealed class HourlyUsageProfile
+{
+    public double[] HourlyActiveMinutes { get; set; } = new double[24];
+    public double[] HourlyObservedMinutes { get; set; } = new double[24];
+    public double[] HourlyOfflineSleepMinutes { get; set; } = new double[24];
+    public double[] HourlyCancelWeight { get; set; } = new double[24];
+    public DateTimeOffset LastDecayUtc { get; set; }
+
+    public void EnsureNormalized()
+    {
+        if (HourlyActiveMinutes is null || HourlyActiveMinutes.Length != 24)
+            HourlyActiveMinutes = Resize24(HourlyActiveMinutes);
+        if (HourlyObservedMinutes is null || HourlyObservedMinutes.Length != 24)
+            HourlyObservedMinutes = Resize24(HourlyObservedMinutes);
+        if (HourlyOfflineSleepMinutes is null || HourlyOfflineSleepMinutes.Length != 24)
+            HourlyOfflineSleepMinutes = Resize24(HourlyOfflineSleepMinutes);
+        if (HourlyCancelWeight is null || HourlyCancelWeight.Length != 24)
+            HourlyCancelWeight = Resize24(HourlyCancelWeight);
+    }
+
+    private static double[] Resize24(double[]? src)
+    {
+        var arr = new double[24];
+        if (src is not null)
+        {
+            Array.Copy(src, arr, Math.Min(src.Length, 24));
+        }
+        return arr;
+    }
+}
+
+public sealed class HeuristicBaselineState
+{
+    public Dictionary<string, SignalBaselineRecord> Signals { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public HourlyUsageProfile Routine { get; set; } = new();
+    public DateTimeOffset CreatedUtc { get; set; }
+    public DateTimeOffset LastSavedUtc { get; set; }
+}
+
+/// <summary>
+/// Maintains gated, sample-time-decaying rolling quiet-floor baselines (P50 / P85 / MAD)
+/// with outlier winsorization, physical sanity clamps, and reversible dynamic signal pruning.
+/// </summary>
+public sealed class HeuristicBaselineTracker
+{
+    public const string KeyCpu = "Cpu";
+    public const string KeyGpu = "Gpu";
+    public const string KeyNetwork = "Network";
+    public const string KeyDiskIo = "DiskIo";
+
+    private sealed record SignalBounds(
+        double DefaultP50,
+        double DefaultP85,
+        double DefaultMad,
+        double NominalWeight,
+        double MinP50,
+        double MaxP50,
+        double MinP85,
+        double MaxP85,
+        double MinMad,
+        double MaxMad,
+        double MaxWorkSample,
+        double MaxWorkGuidedFloor);
+
+    private static readonly Dictionary<string, SignalBounds> BoundsByKey = new(StringComparer.OrdinalIgnoreCase)
+    {
+        [KeyCpu] = new(2.0, 6.0, 1.5, 1.0, 0.5, 20.0, 1.5, 28.0, 0.5, 10.0, 100.0, 28.0),
+        [KeyGpu] = new(2.0, 7.0, 2.0, 1.0, 0.5, 25.0, 1.5, 35.0, 0.5, 12.0, 100.0, 30.0),
+        [KeyNetwork] = new(15.0, 60.0, 15.0, 1.0, 5.0, 500.0, 15.0, 750.0, 3.0, 250.0, 250_000.0, 400.0),
+        [KeyDiskIo] = new(1.0, 3.5, 1.0, 0.75, 0.2, 15.0, 1.0, 30.0, 0.2, 10.0, 5_000.0, 25.0)
+    };
+
+    private const double WarmupMinutesTarget = 20.0;
+    private const double WorkWarmupMinutesTarget = 15.0;
+    private const double PruneThresholdWeight = 0.25;
+    private const double RecoveryThresholdWeight = 0.45;
+
+    private HeuristicBaselineState _state;
+
+    public HeuristicBaselineTracker(HeuristicBaselineState? initialState = null, DateTimeOffset? nowUtc = null)
+    {
+        _state = initialState ?? CreateDefaultState(nowUtc ?? DateTimeOffset.UtcNow);
+        _state.Signals.Remove("RamChurn");
+        _state.Routine ??= new HourlyUsageProfile();
+        _state.Routine.EnsureNormalized();
+        EnsureAllSignalsPresent(nowUtc ?? DateTimeOffset.UtcNow);
+    }
+
+    public HeuristicBaselineState State => _state;
+
+    public bool IsWarmingUp => GetBaselineMaturityPercent() < 100;
+
+    public bool IsWarmingUpFor(IEnumerable<string>? activeSignalKeys) =>
+        GetBaselineMaturityPercent(activeSignalKeys) < 100;
+
+    public int GetBaselineMaturityPercent() =>
+        GetBaselineMaturityPercent([KeyCpu, KeyNetwork, KeyDiskIo]);
+
+    public int GetBaselineMaturityPercent(IEnumerable<string>? activeSignalKeys)
+    {
+        var keys = (activeSignalKeys ?? [KeyCpu, KeyNetwork, KeyDiskIo])
+            .Where(BoundsByKey.ContainsKey)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+
+        if (keys.Length == 0)
+        {
+            return 100;
+        }
+
+        // Exclude signals already dynamically pruned for chronic idle noise so one noisy sensor
+        // cannot hold the user's baseline maturity below 100% indefinitely.
+        var nonPruned = keys.Where(k => !GetRecord(k).IsPruned).ToArray();
+        var targetKeys = nonPruned.Length > 0 ? nonPruned : keys;
+        var avgMinutes = targetKeys.Average(k => Math.Min(WarmupMinutesTarget, GetRecord(k).QuietSampleMinutes));
+        return Math.Clamp((int)Math.Round(avgMinutes / WarmupMinutesTarget * 100.0), 0, 100);
+    }
+
+    public void Reset(DateTimeOffset nowUtc)
+    {
+        _state = CreateDefaultState(nowUtc);
+    }
+
+    public SignalBaselineRecord GetRecord(string signalKey)
+    {
+        EnsureSignal(signalKey, DateTimeOffset.UtcNow);
+        return _state.Signals[signalKey];
+    }
+
+    public double GetNominalWeight(string signalKey) =>
+        BoundsByKey.TryGetValue(signalKey, out var b) ? b.NominalWeight : 1.0;
+
+    /// <summary>
+    /// Updates rolling quiet floor only during gated quiet samples (below heavy-work ceilings).
+    /// Also performs dynamic noise pruning and shadow recovery without losing baseline bounds.
+    /// </summary>
+    public void ObserveQuietSample(
+        string signalKey,
+        double rawValue,
+        double quietFloorMarginMultiplier,
+        double elapsedMinutes,
+        bool isCorroboratedByOtherWork,
+        DateTimeOffset nowUtc,
+        List<string> adaptationEvents)
+    {
+        if (!BoundsByKey.TryGetValue(signalKey, out var bounds))
+        {
+            return;
+        }
+
+        EnsureSignal(signalKey, nowUtc);
+        var rec = _state.Signals[signalKey];
+        if (elapsedMinutes <= 0)
+        {
+            return;
+        }
+
+        var dt = Math.Clamp(elapsedMinutes, 0.001, 5.0);
+        var nominal = bounds.NominalWeight;
+
+        var effectiveThreshold = ComputeEffectiveThreshold(signalKey, quietFloorMarginMultiplier);
+        var calmCeiling = Math.Max(rec.UpperP85 * 1.1, effectiveThreshold * 0.72);
+        var inWarmup = rec.QuietSampleMinutes < WarmupMinutesTarget;
+        var warmupCeiling = Math.Min(bounds.MaxP50, effectiveThreshold * 1.35);
+        var isWithinCalmLearnBand = rawValue <= effectiveThreshold || (inWarmup && rawValue <= warmupCeiling);
+
+        // 1. Update rolling quiet floor only when NOT corroborated by real multi-signal work
+        //    and value is within calm band (prevents erratic noise from inflating floor before pruning,
+        //    while allowing slightly higher-idle PCs to adapt upward during warm-up instead of self-pruning).
+        if (!isCorroboratedByOtherWork && isWithinCalmLearnBand)
+        {
+            rec.QuietSampleMinutes += dt;
+
+            // Sample-time decay (~10h quiet observation half-life once matured; fast initial fit during warm-up)
+            var alpha = inWarmup
+                ? 1.0 - Math.Exp(-dt / 8.0)
+                : 1.0 - Math.Exp(-dt / 600.0);
+
+            // Winsorize outlier before updating median so a brief spike cannot yank the floor up
+            var maxWinsorized = rec.MedianP50 + Math.Max(rec.MadSpread * 3.0, rec.MedianP50 * 0.6 + bounds.DefaultMad);
+            var winsorized = Math.Clamp(rawValue, 0.0, Math.Min(bounds.MaxP85 * 1.5, maxWinsorized));
+
+            rec.MedianP50 = Math.Clamp(
+                rec.MedianP50 + alpha * (winsorized - rec.MedianP50),
+                bounds.MinP50,
+                bounds.MaxP50);
+
+            // Stochastic 85th percentile step
+            var residualP85 = winsorized >= rec.UpperP85
+                ? 0.85 * Math.Min(winsorized - rec.UpperP85, maxWinsorized)
+                : -0.15 * (rec.UpperP85 - winsorized);
+            rec.UpperP85 = Math.Clamp(
+                rec.UpperP85 + alpha * 1.3 * residualP85,
+                Math.Max(bounds.MinP85, rec.MedianP50 + bounds.MinMad * 0.5),
+                bounds.MaxP85);
+
+            var absDev = Math.Abs(winsorized - rec.MedianP50);
+            rec.MadSpread = Math.Clamp(
+                rec.MadSpread + alpha * (absDev - rec.MadSpread),
+                bounds.MinMad,
+                bounds.MaxMad);
+        }
+
+        // 2. Dynamic noise pruning vs shadow recovery during uncorroborated quiet observation
+        if (!isCorroboratedByOtherWork)
+        {
+            if (rawValue > effectiveThreshold && !(inWarmup && rawValue <= warmupCeiling))
+            {
+                rec.ConsecutiveNoisyQuietMinutes += dt;
+                rec.ConsecutiveCalmQuietMinutes = 0;
+
+                if (!rec.IsPruned)
+                {
+                    var noiseAlpha = 1.0 - Math.Exp(-dt / 4.0);
+                    rec.PrunedNoiseReference = rec.PrunedNoiseReference <= 0
+                        ? rawValue
+                        : rec.PrunedNoiseReference + noiseAlpha * (rawValue - rec.PrunedNoiseReference);
+                }
+                else if (rawValue < Math.Max(effectiveThreshold * 3.5, rec.PrunedNoiseReference * 2.5))
+                {
+                    var noiseAlpha = 1.0 - Math.Exp(-dt / 10.0);
+                    rec.PrunedNoiseReference = rec.PrunedNoiseReference <= 0
+                        ? rawValue
+                        : rec.PrunedNoiseReference + noiseAlpha * (rawValue - rec.PrunedNoiseReference);
+                }
+
+                if (rec.ConsecutiveNoisyQuietMinutes >= 3.0)
+                {
+                    var minWeight = 0.10;
+                    rec.ReliabilityWeight = Math.Max(minWeight, rec.ReliabilityWeight - 0.08 * dt);
+                    if (rec.ReliabilityWeight < PruneThresholdWeight && !rec.IsPruned)
+                    {
+                        rec.IsPruned = true;
+                        adaptationEvents.Add(
+                            $"Pruned noisy {signalKey} signal (weight {rec.ReliabilityWeight:F2}) after sustained uncorroborated chatter above quiet floor.");
+                    }
+                }
+            }
+            else if (rawValue <= calmCeiling)
+            {
+                rec.ConsecutiveCalmQuietMinutes += dt;
+                // Leaky decay allows intermittent noisy bursts (e.g. 2m on / 1m off) to still prune cleanly
+                rec.ConsecutiveNoisyQuietMinutes = Math.Max(0.0, rec.ConsecutiveNoisyQuietMinutes - dt * 0.5);
+
+                if (rec.ConsecutiveCalmQuietMinutes >= 3.0 && rec.ReliabilityWeight < nominal)
+                {
+                    rec.ReliabilityWeight = Math.Min(nominal, rec.ReliabilityWeight + 0.05 * dt);
+                    if (rec.IsPruned && rec.ReliabilityWeight >= RecoveryThresholdWeight)
+                    {
+                        rec.IsPruned = false;
+                        rec.PrunedNoiseReference = 0;
+                        adaptationEvents.Add(
+                            $"Restored {signalKey} signal (weight {rec.ReliabilityWeight:F2}) after calm quiet-window behavior.");
+                    }
+                }
+            }
+        }
+
+        rec.LastUpdatedUtc = nowUtc;
+        _state.LastSavedUtc = nowUtc;
+    }
+
+    /// <summary>
+    /// Updates a signal's expected active-work highs (WorkP50 / WorkP85) exclusively during real user
+    /// work or corroborated busy periods so high-throughput hardware distinguishes true work from minor noise.
+    /// </summary>
+    public void ObserveWorkSample(
+        string signalKey,
+        double rawValue,
+        double elapsedMinutes,
+        DateTimeOffset nowUtc)
+    {
+        if (elapsedMinutes <= 0 || !BoundsByKey.TryGetValue(signalKey, out var bounds))
+        {
+            return;
+        }
+
+        EnsureSignal(signalKey, nowUtc);
+        var rec = _state.Signals[signalKey];
+        if (rawValue <= rec.UpperP85 * 1.5)
+        {
+            return;
+        }
+
+        var dt = Math.Clamp(elapsedMinutes, 0.001, 5.0);
+        var capped = Math.Clamp(rawValue, 0.0, bounds.MaxWorkSample);
+
+        if (rec.WorkSampleMinutes <= 0.001 || rec.WorkP50 <= 0)
+        {
+            rec.WorkP50 = capped;
+            rec.WorkP85 = Math.Min(bounds.MaxWorkSample, capped * 1.2);
+            rec.WorkSampleMinutes = dt;
+        }
+        else
+        {
+            rec.WorkSampleMinutes += dt;
+            var inWorkWarmup = rec.WorkSampleMinutes < WorkWarmupMinutesTarget;
+            var alpha = inWorkWarmup
+                ? 1.0 - Math.Exp(-dt / 15.0)
+                : 1.0 - Math.Exp(-dt / 360.0);
+
+            rec.WorkP50 = Math.Clamp(rec.WorkP50 + alpha * (capped - rec.WorkP50), rec.UpperP85, bounds.MaxWorkSample);
+            var residual85 = capped >= rec.WorkP85
+                ? 0.85 * (capped - rec.WorkP85)
+                : -0.15 * (rec.WorkP85 - capped);
+            rec.WorkP85 = Math.Clamp(rec.WorkP85 + alpha * 1.3 * residual85, rec.WorkP50, bounds.MaxWorkSample);
+        }
+
+        rec.LastUpdatedUtc = nowUtc;
+        _state.LastSavedUtc = nowUtc;
+    }
+
+    /// <summary>
+    /// Computes the bimodal work-hold threshold: defaults cleanly to quiet-floor * marginMult during
+    /// initial operation, then blends in a capped signal-to-noise midpoint once WorkSampleMinutes >= 15.
+    /// </summary>
+    public double ComputeEffectiveThreshold(string signalKey, double marginMult)
+    {
+        var rec = GetRecord(signalKey);
+        var quietThreshold = Math.Max(rec.UpperP85 * marginMult, rec.MedianP50 + rec.MadSpread * marginMult * 1.5);
+
+        if (!BoundsByKey.TryGetValue(signalKey, out var bounds)
+            || rec.WorkSampleMinutes < WorkWarmupMinutesTarget
+            || rec.WorkP50 <= quietThreshold * 1.5)
+        {
+            return quietThreshold;
+        }
+
+        var workGuidedRaw = rec.UpperP85 + 0.18 * (rec.WorkP50 - rec.UpperP85);
+        var cappedWorkGuided = Math.Min(workGuidedRaw, Math.Min(quietThreshold * 2.5, bounds.MaxWorkGuidedFloor));
+        var blendWeight = Math.Clamp((rec.WorkSampleMinutes - WorkWarmupMinutesTarget) / 30.0, 0.0, 1.0);
+        return Math.Max(quietThreshold, quietThreshold + blendWeight * Math.Max(0.0, cappedWorkGuided - quietThreshold));
+    }
+
+    /// <summary>
+    /// Computes the surge threshold for a pruned noisy signal, anchored above both its effective quiet
+    /// threshold multiplier and its observed chronic idle noise reference so self-chatter cannot re-trigger holds.
+    /// </summary>
+    public double ComputePrunedSurgeThreshold(string signalKey, double marginMult, double baseMultiplier)
+    {
+        var baseThreshold = ComputeEffectiveThreshold(signalKey, marginMult) * baseMultiplier;
+        var rec = GetRecord(signalKey);
+        return Math.Max(baseThreshold, rec.PrunedNoiseReference * 2.5);
+    }
+
+    public void ObserveRoutineMinute(DateTimeOffset nowUtc, bool isUserActive, double elapsedMinutes)
+    {
+        if (elapsedMinutes <= 0)
+        {
+            return;
+        }
+
+        _state.Routine ??= new HourlyUsageProfile();
+        var routine = _state.Routine;
+        routine.EnsureNormalized();
+        ApplyRoutineDecayIfNeeded(routine, nowUtc);
+
+        var dt = Math.Clamp(elapsedMinutes, 0.001, 5.0);
+        var localHour = Math.Clamp(nowUtc.ToLocalTime().Hour, 0, 23);
+        routine.HourlyObservedMinutes[localHour] += dt;
+        if (isUserActive)
+        {
+            routine.HourlyActiveMinutes[localHour] += dt;
+        }
+
+        _state.LastSavedUtc = nowUtc;
+    }
+
+    public double ObserveOfflineOrSleepGap(DateTimeOffset gapStartUtc, DateTimeOffset gapEndUtc)
+    {
+        var gap = gapEndUtc - gapStartUtc;
+        if (gap < TimeSpan.FromMinutes(15) || gap > TimeSpan.FromHours(18))
+        {
+            return 0.0;
+        }
+
+        _state.Routine ??= new HourlyUsageProfile();
+        var routine = _state.Routine;
+        routine.EnsureNormalized();
+        ApplyRoutineDecayIfNeeded(routine, gapEndUtc);
+
+        var localCursor = gapStartUtc.ToLocalTime();
+        var localEnd = gapEndUtc.ToLocalTime();
+        var totalCredited = 0.0;
+
+        while (localCursor < localEnd)
+        {
+            var nextHourBoundary = new DateTimeOffset(
+                localCursor.Year,
+                localCursor.Month,
+                localCursor.Day,
+                localCursor.Hour,
+                0,
+                0,
+                localCursor.Offset).AddHours(1);
+            var sliceEnd = nextHourBoundary < localEnd ? nextHourBoundary : localEnd;
+            var minutes = (sliceEnd - localCursor).TotalMinutes;
+            if (minutes > 0)
+            {
+                var h = Math.Clamp(localCursor.Hour, 0, 23);
+                routine.HourlyObservedMinutes[h] += minutes;
+                routine.HourlyOfflineSleepMinutes[h] += minutes;
+                totalCredited += minutes;
+            }
+
+            localCursor = sliceEnd;
+        }
+
+        _state.LastSavedUtc = gapEndUtc;
+        return totalCredited;
+    }
+
+    private static void ApplyRoutineDecayIfNeeded(HourlyUsageProfile routine, DateTimeOffset nowUtc)
+    {
+        if (routine.LastDecayUtc == default || routine.LastDecayUtc > nowUtc)
+        {
+            routine.LastDecayUtc = nowUtc;
+            return;
+        }
+
+        if (nowUtc - routine.LastDecayUtc < TimeSpan.FromHours(1))
+        {
+            return;
+        }
+
+        var days = (nowUtc - routine.LastDecayUtc).TotalDays;
+        var decay = Math.Exp(-days / 14.0);
+        for (var h = 0; h < 24; h++)
+        {
+            routine.HourlyObservedMinutes[h] *= decay;
+            routine.HourlyActiveMinutes[h] *= decay;
+            routine.HourlyOfflineSleepMinutes[h] *= decay;
+            routine.HourlyCancelWeight[h] *= decay;
+        }
+        routine.LastDecayUtc = nowUtc;
+    }
+
+    public void RecordRoutineCancelOrDelay(DateTimeOffset nowUtc)
+    {
+        _state.Routine ??= new HourlyUsageProfile();
+        var routine = _state.Routine;
+        routine.EnsureNormalized();
+
+        var localHour = Math.Clamp(nowUtc.ToLocalTime().Hour, 0, 23);
+        routine.HourlyCancelWeight[localHour] = Math.Min(10.0, routine.HourlyCancelWeight[localHour] + 1.0);
+        _state.LastSavedUtc = nowUtc;
+    }
+
+    public RoutineHourAssessment EvaluateRoutineForHour(int localHour)
+    {
+        _state.Routine ??= new HourlyUsageProfile();
+        var routine = _state.Routine;
+        routine.EnsureNormalized();
+
+        var h = ((localHour % 24) + 24) % 24;
+        var prev = (h + 23) % 24;
+        var next = (h + 1) % 24;
+
+        double totalObsMin = 0;
+        var coveredHours = 0;
+        for (var i = 0; i < 24; i++)
+        {
+            totalObsMin += routine.HourlyObservedMinutes[i];
+            if (routine.HourlyObservedMinutes[i] >= 20.0)
+            {
+                coveredHours++;
+            }
+        }
+
+        var totalHours = totalObsMin / 60.0;
+        var ratioPrev = HourActiveRatio(routine, prev);
+        var ratioCur = HourActiveRatio(routine, h);
+        var ratioNext = HourActiveRatio(routine, next);
+        var smoothedRatio = 0.2 * ratioPrev + 0.6 * ratioCur + 0.2 * ratioNext;
+        var cancelWeight = routine.HourlyCancelWeight[h];
+
+        if (totalHours < 24.0 || coveredHours < 8)
+        {
+            return new RoutineHourAssessment(
+                LearnedRoutineBand.Learning,
+                1.0,
+                smoothedRatio,
+                totalHours,
+                $"Learning daily routine ({totalHours:F1}h / 24.0h across {coveredHours}/8 hours)");
+        }
+
+        if (cancelWeight >= 1.5 || smoothedRatio >= 0.45)
+        {
+            return new RoutineHourAssessment(
+                LearnedRoutineBand.PeakActive,
+                1.25,
+                smoothedRatio,
+                totalHours,
+                $"Learned peak active hour ({h:00}:00, {smoothedRatio * 100:F0}% active) — extra patience enabled");
+        }
+
+        if (routine.HourlyObservedMinutes[h] >= 30.0 && smoothedRatio <= 0.12 && cancelWeight < 0.5)
+        {
+            return new RoutineHourAssessment(
+                LearnedRoutineBand.QuietOffHours,
+                0.65,
+                smoothedRatio,
+                totalHours,
+                $"Learned off-hours quiet window ({h:00}:00, {smoothedRatio * 100:F0}% active) — sleeping sooner");
+        }
+
+        return new RoutineHourAssessment(
+            LearnedRoutineBand.Neutral,
+            1.0,
+            smoothedRatio,
+            totalHours,
+            $"Neutral routine hour ({h:00}:00, {smoothedRatio * 100:F0}% active)");
+    }
+
+    public string FormatLearnedOffHoursSummary()
+    {
+        var offHours = new List<int>();
+        var totalHours = 0.0;
+        var coveredHours = 0;
+        _state.Routine ??= new HourlyUsageProfile();
+        _state.Routine.EnsureNormalized();
+
+        for (var h = 0; h < 24; h++)
+        {
+            var obs = _state.Routine.HourlyObservedMinutes[h];
+            totalHours += obs / 60.0;
+            if (obs >= 20.0)
+            {
+                coveredHours++;
+            }
+        }
+
+        if (totalHours < 24.0 || coveredHours < 8)
+        {
+            return $"Learning ({totalHours:F1}h / 24h observed)";
+        }
+
+        for (var h = 0; h < 24; h++)
+        {
+            if (EvaluateRoutineForHour(h).Band == LearnedRoutineBand.QuietOffHours)
+            {
+                offHours.Add(h);
+            }
+        }
+
+        if (offHours.Count == 0)
+        {
+            return $"Observed {totalHours:F1}h (no distinct off-hours window yet)";
+        }
+
+        var ranges = new List<(int StartHour, int EndHourExclusive)>();
+        var start = offHours[0];
+        var prev = offHours[0];
+        for (var i = 1; i < offHours.Count; i++)
+        {
+            if (offHours[i] == prev + 1)
+            {
+                prev = offHours[i];
+            }
+            else
+            {
+                ranges.Add((start, prev + 1));
+                start = prev = offHours[i];
+            }
+        }
+        ranges.Add((start, prev + 1));
+
+        // Merge overnight midnight wraparound (e.g. [0..6) and [23..24) -> [23..6))
+        if (ranges.Count >= 2 && ranges[0].StartHour == 0 && ranges[^1].EndHourExclusive == 24)
+        {
+            ranges[0] = (ranges[^1].StartHour, ranges[0].EndHourExclusive);
+            ranges.RemoveAt(ranges.Count - 1);
+        }
+
+        return string.Join(", ", ranges.Select(r => $"{r.StartHour:00}:00–{r.EndHourExclusive % 24:00}:00"));
+    }
+
+    private static double HourActiveRatio(HourlyUsageProfile routine, int hour)
+    {
+        var obs = routine.HourlyObservedMinutes[hour];
+        return obs > 0.1 ? Math.Clamp(routine.HourlyActiveMinutes[hour] / obs, 0.0, 1.0) : 0.0;
+    }
+
+    private void EnsureAllSignalsPresent(DateTimeOffset nowUtc)
+    {
+        foreach (var key in BoundsByKey.Keys)
+        {
+            EnsureSignal(key, nowUtc);
+        }
+    }
+
+    private void EnsureSignal(string key, DateTimeOffset nowUtc)
+    {
+        var bounds = BoundsByKey[key];
+        if (_state.Signals.TryGetValue(key, out var existing))
+        {
+            // Automatically upgrade unlearned factory defaults (e.g. tightened DiskIo NVMe baseline)
+            // while preserving any signal that has already accumulated quiet learning samples.
+            if (existing.QuietSampleMinutes <= 0.001 && existing.UpperP85 < bounds.DefaultP85)
+            {
+                existing.MedianP50 = Math.Max(existing.MedianP50, bounds.DefaultP50);
+                existing.UpperP85 = bounds.DefaultP85;
+                existing.MadSpread = Math.Max(existing.MadSpread, bounds.DefaultMad);
+            }
+            if (existing.QuietSampleMinutes <= 0.001 && !existing.IsPruned && existing.ConsecutiveNoisyQuietMinutes <= 0.001)
+            {
+                existing.ReliabilityWeight = Math.Min(existing.ReliabilityWeight, bounds.NominalWeight);
+            }
+            return;
+        }
+
+        _state.Signals[key] = new SignalBaselineRecord
+        {
+            SignalKey = key,
+            MedianP50 = bounds.DefaultP50,
+            UpperP85 = bounds.DefaultP85,
+            MadSpread = bounds.DefaultMad,
+            QuietSampleMinutes = 0,
+            ReliabilityWeight = bounds.NominalWeight,
+            ConsecutiveNoisyQuietMinutes = 0,
+            ConsecutiveCalmQuietMinutes = 0,
+            IsPruned = false,
+            LastUpdatedUtc = nowUtc
+        };
+    }
+
+    private static HeuristicBaselineState CreateDefaultState(DateTimeOffset nowUtc)
+    {
+        var state = new HeuristicBaselineState
+        {
+            CreatedUtc = nowUtc,
+            LastSavedUtc = nowUtc
+        };
+        foreach (var (key, bounds) in BoundsByKey)
+        {
+            state.Signals[key] = new SignalBaselineRecord
+            {
+                SignalKey = key,
+                MedianP50 = bounds.DefaultP50,
+                UpperP85 = bounds.DefaultP85,
+                MadSpread = bounds.DefaultMad,
+                QuietSampleMinutes = 0,
+                ReliabilityWeight = bounds.NominalWeight,
+                LastUpdatedUtc = nowUtc
+            };
+        }
+        return state;
+    }
+}

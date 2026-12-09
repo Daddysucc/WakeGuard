@@ -1,0 +1,40 @@
+﻿
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.0.31903.59
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "WakeGuard.Core", "src\WakeGuard.Core\WakeGuard.Core.csproj", "{B6D7C2A1-4F2B-4E91-9A1D-0B5E42E10001}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "WakeGuard.App", "src\WakeGuard.App\WakeGuard.App.csproj", "{B6D7C2A1-4F2B-4E91-9A1D-0B5E42E10003}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "WakeGuard.Tests", "tests\WakeGuard.Tests\WakeGuard.Tests.csproj", "{B6D7C2A1-4F2B-4E91-9A1D-0B5E42E10002}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "WakeGuard.App.Tests", "tests\WakeGuard.App.Tests\WakeGuard.App.Tests.csproj", "{B6D7C2A1-4F2B-4E91-9A1D-0B5E42E10004}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|Any CPU = Debug|Any CPU
+		Release|Any CPU = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{B6D7C2A1-4F2B-4E91-9A1D-0B5E42E10001}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{B6D7C2A1-4F2B-4E91-9A1D-0B5E42E10001}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{B6D7C2A1-4F2B-4E91-9A1D-0B5E42E10001}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{B6D7C2A1-4F2B-4E91-9A1D-0B5E42E10001}.Release|Any CPU.Build.0 = Release|Any CPU
+		{B6D7C2A1-4F2B-4E91-9A1D-0B5E42E10002}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{B6D7C2A1-4F2B-4E91-9A1D-0B5E42E10002}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{B6D7C2A1-4F2B-4E91-9A1D-0B5E42E10002}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{B6D7C2A1-4F2B-4E91-9A1D-0B5E42E10002}.Release|Any CPU.Build.0 = Release|Any CPU
+		{B6D7C2A1-4F2B-4E91-9A1D-0B5E42E10003}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{B6D7C2A1-4F2B-4E91-9A1D-0B5E42E10003}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{B6D7C2A1-4F2B-4E91-9A1D-0B5E42E10003}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{B6D7C2A1-4F2B-4E91-9A1D-0B5E42E10003}.Release|Any CPU.Build.0 = Release|Any CPU
+		{B6D7C2A1-4F2B-4E91-9A1D-0B5E42E10004}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{B6D7C2A1-4F2B-4E91-9A1D-0B5E42E10004}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{B6D7C2A1-4F2B-4E91-9A1D-0B5E42E10004}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{B6D7C2A1-4F2B-4E91-9A1D-0B5E42E10004}.Release|Any CPU.Build.0 = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+EndGlobal

@@ -1,0 +1,468 @@
+<UserControl
+    x:Class="WakeGuard.App.Views.DashboardView"
+    xmlns="https://github.com/avaloniaui"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:vm="using:WakeGuard.App.ViewModels"
+    xmlns:controls="using:WakeGuard.App.Controls"
+    xmlns:conv="using:WakeGuard.App.Converters"
+    x:CompileBindings="True"
+    x:DataType="vm:DashboardViewModel"
+    Classes="window-surface">
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
+        <StackPanel Margin="22,18,22,22" Spacing="14">
+            <!-- Hero Status & Mode Control Card (Afterglow-Style) -->
+            <Border Classes="card" Padding="18,16">
+                <StackPanel Spacing="12">
+                    <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                        <StackPanel Grid.Column="0" Spacing="3">
+                            <Grid ColumnDefinitions="*,Auto" HorizontalAlignment="Left">
+                                <TextBlock
+                                    Grid.Column="0"
+                                    Text="{Binding StatusBannerText}"
+                                    FontSize="19"
+                                    FontWeight="SemiBold"
+                                    Foreground="{DynamicResource TextPrimaryBrush}"
+                                    MaxLines="1"
+                                    TextTrimming="CharacterEllipsis"
+                                    VerticalAlignment="Center"
+                                    ToolTip.Tip="{Binding StatusBannerText}" />
+                                <Border
+                                    x:Name="StatusPillBorder"
+                                    Grid.Column="1"
+                                    Classes="status-chip"
+                                    Margin="10,0,0,0"
+                                    VerticalAlignment="Center"
+                                    ToolTip.Tip="Overall live sleep-blocker status (Quiet, Holding, or Blocked).">
+                                    <StackPanel Orientation="Horizontal" Spacing="6">
+                                        <Ellipse x:Name="StatusDot" Classes="status-dot" />
+                                        <TextBlock
+                                            Text="{Binding StatusPillText}"
+                                            FontSize="11.5"
+                                            FontWeight="SemiBold"
+                                            Foreground="{DynamicResource TextPrimaryBrush}" />
+                                    </StackPanel>
+                                </Border>
+                            </Grid>
+
+                            <TextBlock
+                                Text="{Binding StatusSubtext}"
+                                FontSize="12.5"
+                                Foreground="{DynamicResource TextMutedBrush}"
+                                MaxLines="1"
+                                TextTrimming="CharacterEllipsis"
+                                ToolTip.Tip="{Binding StatusSubtext}" />
+                        </StackPanel>
+
+                        <TextBlock
+                            Grid.Column="1"
+                            Classes="tnum"
+                            Text="{Binding LastUpdatedText}"
+                            FontSize="12"
+                            Foreground="{DynamicResource TextMutedBrush}"
+                            VerticalAlignment="Top"
+                            ToolTip.Tip="Time of the latest Windows powercfg &amp; telemetry poll." />
+                    </Grid>
+
+                    <Border Classes="divider" />
+
+                    <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                        <controls:ModeSwitcherControl
+                            Grid.Column="0"
+                            HorizontalAlignment="Left"
+                            CurrentMode="{Binding CurrentMode}"
+                            SelectModeCommand="{Binding SelectQuickModeCommand}" />
+
+                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                            <TextBlock
+                                Text="Hold:"
+                                FontSize="11.5"
+                                Foreground="{DynamicResource TextMutedBrush}"
+                                VerticalAlignment="Center"
+                                Margin="0,0,3,0"
+                                ToolTip.Tip="Quick-start temporary Keep Awake for a fixed duration." />
+                            <Button
+                                Theme="{StaticResource ChipButton}"
+                                Classes.on="{Binding IsPreset15MinActive}"
+                                Content="15m"
+                                Command="{Binding QuickKeepAwakeCommand}"
+                                CommandParameter="15"
+                                ToolTip.Tip="Start or toggle a 15-minute Keep Awake session hold." />
+                            <Button
+                                Theme="{StaticResource ChipButton}"
+                                Classes.on="{Binding IsPreset60MinActive}"
+                                Content="1h"
+                                Command="{Binding QuickKeepAwakeCommand}"
+                                CommandParameter="60"
+                                ToolTip.Tip="Start or toggle a 1-hour Keep Awake session hold." />
+                            <Button
+                                Theme="{StaticResource ChipButton}"
+                                Classes.on="{Binding IsPreset180MinActive}"
+                                Content="3h"
+                                Command="{Binding QuickKeepAwakeCommand}"
+                                CommandParameter="180"
+                                ToolTip.Tip="Start or toggle a 3-hour Keep Awake session hold." />
+                            <Button
+                                Theme="{StaticResource ChipButton}"
+                                Classes.on="{Binding IsPresetIndefiniteActive}"
+                                Content="Indef"
+                                Command="{Binding QuickKeepAwakeCommand}"
+                                CommandParameter="0"
+                                ToolTip.Tip="Start or toggle an indefinite Keep Awake hold until stopped." />
+                        </StackPanel>
+                    </Grid>
+
+                    <Border Classes="hint-box" IsVisible="{Binding HasManualOverrideNotice}">
+                        <TextBlock
+                            Text="{Binding ManualOverrideNotice}"
+                            FontSize="12"
+                            Foreground="{DynamicResource TextSecondaryBrush}"
+                            TextWrapping="Wrap" />
+                    </Border>
+                </StackPanel>
+            </Border>
+
+            <!-- Compact 5-KPI Strip + Last Wake Footer -->
+            <Border Classes="card" Padding="0" ClipToBounds="True">
+                <Grid RowDefinitions="Auto,Auto">
+                    <Grid Grid.Row="0" ColumnDefinitions="*,Auto,*,Auto,*,Auto,*,Auto,*" MinHeight="68">
+                        <StackPanel
+                            Grid.Column="0"
+                            Margin="16,12"
+                            VerticalAlignment="Center"
+                            Background="Transparent"
+                            ToolTip.Tip="Time since your last mouse/keyboard input, clamped to wake so Wake-on-LAN never triggers false alerts.">
+                            <TextBlock Text="EFFECTIVE IDLE" FontSize="10.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" MaxLines="1" />
+                            <StackPanel Orientation="Horizontal" Spacing="6" Margin="0,4,0,0">
+                                <TextBlock Classes="tnum" Text="{Binding EffectiveIdleText}" FontSize="17" FontWeight="SemiBold" MaxLines="1" />
+                                <TextBlock
+                                    Text="{Binding IdleClampHint}"
+                                    FontSize="10.5"
+                                    Foreground="{DynamicResource AccentTextBrush}"
+                                    VerticalAlignment="Bottom"
+                                    Margin="0,0,0,2"
+                                    MaxLines="1"
+                                    IsVisible="{Binding IdleClampHint, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+                            </StackPanel>
+                        </StackPanel>
+
+                        <Border Grid.Column="1" Classes="v-divider" Margin="0,12" />
+
+                        <StackPanel
+                            Grid.Column="2"
+                            Margin="16,12"
+                            VerticalAlignment="Center"
+                            Background="Transparent"
+                            ToolTip.Tip="{Binding ActivePlanTooltip}">
+                            <TextBlock Text="ACTIVE PLAN" FontSize="10.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" MaxLines="1" />
+                            <TextBlock Text="{Binding ActivePlanText}" FontSize="14.5" FontWeight="SemiBold" Margin="0,4,0,0" MaxLines="1" TextTrimming="CharacterEllipsis" />
+                        </StackPanel>
+
+                        <Border Grid.Column="3" Classes="v-divider" Margin="0,12" />
+
+                        <StackPanel
+                            Grid.Column="4"
+                            Margin="16,12"
+                            VerticalAlignment="Center"
+                            Background="Transparent"
+                            ToolTip.Tip="Countdown until Windows turns off monitors based on your active power plan's AC timeout.">
+                            <TextBlock Text="DISPLAY OFF" FontSize="10.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" MaxLines="1" />
+                            <TextBlock Classes="tnum" Text="{Binding DisplayCountdownText}" FontSize="17" FontWeight="SemiBold" Margin="0,4,0,0" MaxLines="1" />
+                        </StackPanel>
+
+                        <Border Grid.Column="5" Classes="v-divider" Margin="0,12" />
+
+                        <StackPanel
+                            Grid.Column="6"
+                            Margin="16,12"
+                            VerticalAlignment="Center"
+                            Background="Transparent"
+                            ToolTip.Tip="Countdown until Windows puts your PC to sleep based on your active power plan's AC timeout.">
+                            <TextBlock Text="SYSTEM SLEEP" FontSize="10.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" MaxLines="1" />
+                            <TextBlock Classes="tnum" Text="{Binding SleepCountdownText}" FontSize="17" FontWeight="SemiBold" Margin="0,4,0,0" MaxLines="1" />
+                        </StackPanel>
+
+                        <Border Grid.Column="7" Classes="v-divider" Margin="0,12" />
+
+                        <StackPanel
+                            Grid.Column="8"
+                            Margin="16,12"
+                            VerticalAlignment="Center"
+                            Background="Transparent"
+                            ToolTip.Tip="Live Windows monitor power state (On, Dimmed, or Off).">
+                            <TextBlock Text="MONITOR" FontSize="10.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" MaxLines="1" />
+                            <TextBlock Text="{Binding DisplayStateText}" FontSize="17" FontWeight="SemiBold" Margin="0,4,0,0" MaxLines="1" />
+                        </StackPanel>
+                    </Grid>
+
+                    <Border
+                        Grid.Row="1"
+                        Background="{DynamicResource InsetHeaderBrush}"
+                        BorderBrush="{DynamicResource DividerBrush}"
+                        BorderThickness="0,1,0,0"
+                        Padding="16,8"
+                        ToolTip.Tip="{Binding LastWakeTooltip, Converter={x:Static conv:NonEmptyToolTipConverter.Instance}}">
+                        <Grid ColumnDefinitions="Auto,*" ColumnSpacing="10">
+                            <TextBlock
+                                Grid.Column="0"
+                                Text="LAST WAKE"
+                                FontSize="10.5"
+                                FontWeight="SemiBold"
+                                Foreground="{DynamicResource TextMutedBrush}"
+                                VerticalAlignment="Center" />
+                            <TextBlock
+                                Grid.Column="1"
+                                Classes="tnum"
+                                Text="{Binding LastWakeShortText}"
+                                FontSize="12"
+                                FontWeight="Medium"
+                                Foreground="{DynamicResource TextSecondaryBrush}"
+                                MaxLines="1"
+                                TextTrimming="CharacterEllipsis"
+                                VerticalAlignment="Center" />
+                        </Grid>
+                    </Border>
+                </Grid>
+            </Border>
+
+            <!-- 24-Hour Sleep, Quiet & Activity Cycle Card -->
+            <Border Classes="card" Padding="18,16">
+                <StackPanel Spacing="10">
+                    <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                        <StackPanel Grid.Column="0" Spacing="2">
+                            <TextBlock Classes="card-title" Text="24-Hour Sleep, Quiet &amp; Activity Cycle" />
+                            <TextBlock Classes="card-subtitle" Text="{Binding CycleSummaryText}" MaxLines="1" TextTrimming="CharacterEllipsis" />
+                        </StackPanel>
+                        <Border Grid.Column="1" Classes="value-pill" VerticalAlignment="Center" ToolTip.Tip="Current local system time for the 24-hour cycle marker.">
+                            <TextBlock
+                                Classes="tnum"
+                                Text="{Binding ClockText}"
+                                FontSize="12"
+                                FontWeight="SemiBold"
+                                Foreground="{DynamicResource TextSecondaryBrush}" />
+                        </Border>
+                    </Grid>
+
+                    <controls:SleepCycleChart
+                        Projection="{Binding CycleProjection}"
+                        ClickCommand="{Binding OpenTimelineCommand}"
+                        ToolTip.Tip="Click to open the full 24-hour Sleep/Wake Timeline." />
+                </StackPanel>
+            </Border>
+
+            <!-- Live Active Power Requests Table + Collapsible Technical Details Drawer -->
+            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="14">
+                <Border Grid.Column="0" Classes="table-shell">
+                    <Grid RowDefinitions="Auto,*">
+                        <Grid Grid.Row="0" Margin="16,12,12,10" ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                            <TextBlock
+                                Classes="card-title"
+                                Text="Live Active Power Requests"
+                                VerticalAlignment="Center" />
+                            <Button
+                                Grid.Column="1"
+                                Theme="{StaticResource GhostButton}"
+                                Content="{Binding DetailPanelToggleLabel}"
+                                Command="{Binding ToggleDetailPanelCommand}"
+                                ToolTip.Tip="Show or hide the Technical Details drawer for the selected live request." />
+                        </Grid>
+
+                        <ScrollViewer
+                            Grid.Row="1"
+                            HorizontalScrollBarVisibility="Auto"
+                            VerticalScrollBarVisibility="Disabled">
+                            <Grid MinWidth="680" RowDefinitions="Auto,*">
+                                <Border Grid.Row="0" Classes="table-header" Padding="12,9">
+                                    <Grid ColumnSpacing="10">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="1.5*" MinWidth="135" />
+                                            <ColumnDefinition Width="70" />
+                                            <ColumnDefinition Width="1.1*" MinWidth="105" />
+                                            <ColumnDefinition Width="1.4*" MinWidth="120" />
+                                            <ColumnDefinition Width="92" />
+                                            <ColumnDefinition Width="82" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="0" Classes="table-col-header" Text="Caller" ToolTip.Tip="Application, service, or driver holding an active Windows power request." />
+                                        <TextBlock Grid.Column="1" Classes="table-col-header" Text="Type" ToolTip.Tip="Windows caller category (Process, Service, or Driver)." />
+                                        <TextBlock Grid.Column="2" Classes="table-col-header" Text="Requests" ToolTip.Tip="Power request locks held (DISPLAY keeps screens on; SYSTEM/EXECUTION keep PC awake)." />
+                                        <TextBlock Grid.Column="3" Classes="table-col-header" Text="Reason" ToolTip.Tip="Reason string reported to Windows or audio session attribution." />
+                                        <TextBlock Grid.Column="4" Classes="table-col-header" Text="Status" ToolTip.Tip="Whether this request is currently blocking sleep or ignored by an override." />
+                                        <TextBlock Grid.Column="5" Classes="table-col-header" HorizontalAlignment="Right" Text="Action" ToolTip.Tip="Add or remove a persistent Windows powercfg override for this caller." />
+                                    </Grid>
+                                </Border>
+
+                                <Grid Grid.Row="1" MinHeight="180">
+                                    <TextBlock
+                                        Text="No active Windows power requests right now."
+                                        HorizontalAlignment="Center"
+                                        VerticalAlignment="Center"
+                                        Margin="20"
+                                        Foreground="{DynamicResource TextMutedBrush}"
+                                        IsVisible="{Binding !HasActiveRequests}" />
+
+                                    <ListBox
+                                        Classes="data-table"
+                                        ItemsSource="{Binding ActiveRequests}"
+                                        SelectedItem="{Binding SelectedRequest}"
+                                        IsVisible="{Binding HasActiveRequests}"
+                                        MaxHeight="380">
+                                        <ListBox.ContextMenu>
+                                            <ContextMenu>
+                                                <MenuItem
+                                                    Header="Open file location"
+                                                    Command="{Binding OpenFileLocationCommand}"
+                                                    CommandParameter="{Binding SelectedRequest}" />
+                                                <MenuItem
+                                                    Header="Copy raw caller name"
+                                                    Command="{Binding CopyCallerNameCommand}"
+                                                    CommandParameter="{Binding SelectedRequest}" />
+                                            </ContextMenu>
+                                        </ListBox.ContextMenu>
+                                        <ListBox.ItemTemplate>
+                                            <DataTemplate x:DataType="vm:ActiveRequestRowViewModel">
+                                                <Border
+                                                    BorderBrush="{DynamicResource InsetDividerBrush}"
+                                                    BorderThickness="0,0,0,1"
+                                                    Padding="12,8">
+                                                    <Grid ColumnSpacing="10">
+                                                        <Grid.ColumnDefinitions>
+                                                            <ColumnDefinition Width="1.5*" MinWidth="135" />
+                                                            <ColumnDefinition Width="70" />
+                                                            <ColumnDefinition Width="1.1*" MinWidth="105" />
+                                                            <ColumnDefinition Width="1.4*" MinWidth="120" />
+                                                            <ColumnDefinition Width="92" />
+                                                            <ColumnDefinition Width="82" />
+                                                        </Grid.ColumnDefinitions>
+
+                                                        <!-- Caller (Icon + Truncated Name) -->
+                                                        <Grid
+                                                            Grid.Column="0"
+                                                            ColumnDefinitions="Auto,*"
+                                                            ColumnSpacing="8"
+                                                            VerticalAlignment="Center"
+                                                            ToolTip.Tip="{Binding TooltipPath, Converter={x:Static conv:NonEmptyToolTipConverter.Instance}}">
+                                                            <Image
+                                                                Grid.Column="0"
+                                                                Source="{Binding ExeIcon}"
+                                                                Width="16"
+                                                                Height="16"
+                                                                VerticalAlignment="Center"
+                                                                IsVisible="{Binding ExeIcon, Converter={x:Static ObjectConverters.IsNotNull}}" />
+                                                            <TextBlock
+                                                                Grid.Column="1"
+                                                                Text="{Binding DisplayName}"
+                                                                FontSize="12.5"
+                                                                FontWeight="Medium"
+                                                                Foreground="{DynamicResource TextPrimaryBrush}"
+                                                                MaxLines="1"
+                                                                TextTrimming="CharacterEllipsis"
+                                                                VerticalAlignment="Center" />
+                                                        </Grid>
+
+                                                        <!-- Type Tag -->
+                                                        <Border Grid.Column="1" Classes="req-tag" HorizontalAlignment="Left">
+                                                            <TextBlock
+                                                                Text="{Binding CallerTypeLabel}"
+                                                                FontSize="11"
+                                                                Foreground="{DynamicResource TextSecondaryBrush}" />
+                                                        </Border>
+
+                                                        <!-- Compact Request Type Pills -->
+                                                        <ItemsControl
+                                                            Grid.Column="2"
+                                                            ItemsSource="{Binding RequestTypeBadges}"
+                                                            VerticalAlignment="Center"
+                                                            ToolTip.Tip="{Binding RequestTypesToolTip, Converter={x:Static conv:NonEmptyToolTipConverter.Instance}}">
+                                                            <ItemsControl.ItemsPanel>
+                                                                <ItemsPanelTemplate>
+                                                                    <WrapPanel Orientation="Horizontal" />
+                                                                </ItemsPanelTemplate>
+                                                            </ItemsControl.ItemsPanel>
+                                                            <ItemsControl.ItemTemplate>
+                                                                <DataTemplate x:DataType="x:String">
+                                                                    <Border Classes="req-tag" Margin="0,2,4,2">
+                                                                        <TextBlock
+                                                                            Text="{Binding}"
+                                                                            FontSize="10.5"
+                                                                            FontWeight="SemiBold"
+                                                                            Foreground="{DynamicResource TextSecondaryBrush}" />
+                                                                    </Border>
+                                                                </DataTemplate>
+                                                            </ItemsControl.ItemTemplate>
+                                                        </ItemsControl>
+
+                                                        <!-- Reason & Audio Attribution -->
+                                                        <StackPanel Grid.Column="3" VerticalAlignment="Center" Spacing="2">
+                                                            <TextBlock
+                                                                Text="{Binding ReasonText}"
+                                                                FontSize="12"
+                                                                Foreground="{DynamicResource TextSecondaryBrush}"
+                                                                MaxLines="2"
+                                                                TextWrapping="WrapWithOverflow"
+                                                                TextTrimming="CharacterEllipsis"
+                                                                ToolTip.Tip="{Binding ReasonText, Converter={x:Static conv:NonEmptyToolTipConverter.Instance}}" />
+                                                            <TextBlock
+                                                                Text="{Binding AudioAttributionText}"
+                                                                FontSize="11"
+                                                                Foreground="{DynamicResource AccentTextBrush}"
+                                                                MaxLines="1"
+                                                                TextTrimming="CharacterEllipsis"
+                                                                IsVisible="{Binding HasAudioAttribution}"
+                                                                ToolTip.Tip="{Binding AudioAttributionText, Converter={x:Static conv:NonEmptyToolTipConverter.Instance}}" />
+                                                        </StackPanel>
+
+                                                        <!-- Status Dot Pill -->
+                                                        <Border
+                                                            Grid.Column="4"
+                                                            Classes="status-chip"
+                                                            Classes.bad="{Binding IsBlocking}"
+                                                            Classes.warn="{Binding !IsBlocking}"
+                                                            HorizontalAlignment="Left"
+                                                            ToolTip.Tip="{Binding StatusToolTip}">
+                                                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                                                <Ellipse
+                                                                    Classes="status-dot"
+                                                                    Classes.bad="{Binding IsBlocking}"
+                                                                    Classes.warn="{Binding !IsBlocking}" />
+                                                                <TextBlock
+                                                                    Text="{Binding StatusText}"
+                                                                    FontSize="11.5"
+                                                                    FontWeight="SemiBold"
+                                                                    Foreground="{DynamicResource TextPrimaryBrush}" />
+                                                            </StackPanel>
+                                                        </Border>
+
+                                                        <!-- Action -->
+                                                        <Button
+                                                            Grid.Column="5"
+                                                            HorizontalAlignment="Right"
+                                                            Theme="{StaticResource SecondaryButton}"
+                                                            Padding="8,4"
+                                                            Content="{Binding ActionLabel}"
+                                                            ToolTip.Tip="{Binding ActionToolTip}"
+                                                            Command="{Binding $parent[UserControl].((vm:DashboardViewModel)DataContext).ToggleBlockRequestCommand}"
+                                                            CommandParameter="{Binding}" />
+                                                    </Grid>
+                                                </Border>
+                                            </DataTemplate>
+                                        </ListBox.ItemTemplate>
+                                    </ListBox>
+                                </Grid>
+                            </Grid>
+                        </ScrollViewer>
+                    </Grid>
+                </Border>
+
+                <!-- Collapsible Technical Details Drawer (Default Closed) -->
+                <controls:TechnicalDetailsDrawer
+                    Grid.Column="1"
+                    Title="Technical Details"
+                    DetailsText="{Binding SelectedTechnicalDetails}"
+                    EmptyMessage="Click any live power request row on the left to inspect NT/Win32 paths, matching override rules, and audio attribution metrics."
+                    HasSelection="{Binding HasSelectedRequest}"
+                    CopyCommand="{Binding CopyTechnicalDetailsCommand}"
+                    CloseCommand="{Binding CloseDetailPanelCommand}"
+                    IsVisible="{Binding IsDetailPanelVisible}" />
+            </Grid>
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>

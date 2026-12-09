@@ -1,0 +1,355 @@
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Headless;
+using Avalonia.Platform;
+using Avalonia.Styling;
+using Avalonia.Threading;
+using WakeGuard.App.Controls;
+using WakeGuard.App.Services;
+using WakeGuard.App.ViewModels;
+using WakeGuard.App.Views;
+using WakeGuard.Core.Commands;
+using WakeGuard.Core.Models;
+
+namespace WakeGuard.App.Tests;
+
+public sealed class AvaloniaHeadlessFixture
+{
+    public AvaloniaHeadlessFixture()
+    {
+        if (Application.Current is null)
+        {
+            AppBuilder
+                .Configure<App>()
+                .UseHeadless(new AvaloniaHeadlessPlatformOptions
+                {
+                    UseHeadlessDrawing = true
+                })
+                .SetupWithoutStarting();
+        }
+    }
+
+    public App App => Assert.IsType<App>(Application.Current);
+
+    public T RunOnUi<T>(Func<T> func) =>
+        Dispatcher.UIThread.CheckAccess() ? func() : Dispatcher.UIThread.Invoke(func);
+
+    public void RunOnUi(Action action)
+    {
+        if (Dispatcher.UIThread.CheckAccess())
+        {
+            action();
+        }
+        else
+        {
+            Dispatcher.UIThread.Invoke(action);
+        }
+    }
+}
+
+public sealed class StartupSmokeTests(AvaloniaHeadlessFixture fx) : IClassFixture<AvaloniaHeadlessFixture>
+{
+    [Fact]
+    public void App_And_AfterglowTheme_MaterializeAllResources_WithoutThrowing()
+    {
+        fx.RunOnUi(() =>
+        {
+            var app = fx.App;
+            var keys = new HashSet<object>();
+            CollectKeys(app.Resources, keys);
+
+            Assert.NotEmpty(keys);
+
+            foreach (var variant in new[] { ThemeVariant.Dark, ThemeVariant.Light })
+            {
+                foreach (var key in keys)
+                {
+                    var found = app.TryGetResource(key, variant, out var value);
+                    Assert.True(found, $"Missing resource key '{key}' for theme variant '{variant}'.");
+                    Assert.NotNull(value);
+                }
+            }
+        });
+    }
+
+    [Fact]
+    public void MainWindow_And_Phase1Controls_And_Views_Instantiate_WithoutThrowing()
+    {
+        fx.RunOnUi(() =>
+        {
+            var mainWindow = new MainWindow();
+            Assert.True(mainWindow.ShowInTaskbar);
+            Assert.NotNull(mainWindow.Icon);
+            Assert.True(mainWindow.MinWidth >= 980);
+            Assert.True(mainWindow.MinHeight >= 660);
+
+            mainWindow.Show();
+            mainWindow.Close();
+
+            var viewsAndControls = new object[]
+            {
+                new DashboardView(),
+                new SettingRowControl(),
+                new ModeSwitcherControl(),
+                new TechnicalDetailsDrawer(),
+                new AlertDialog("Smoke Test", "Dialog check", isError: false),
+                new HeuristicView(),
+                new KeepAwakeView(),
+                new AutoSleepView(),
+                new BlockersView(),
+                new TimelineView(),
+                new PowerSettingsView(),
+                new SettingsView()
+            };
+
+            Assert.All(viewsAndControls, item => Assert.NotNull(item));
+            Assert.IsType<AlertDialog>(viewsAndControls[4]);
+            ((AlertDialog)viewsAndControls[4]).Close();
+        });
+    }
+
+    [Fact]
+    public void AppIconAsset_And_TrayIcons_LoadCleanly()
+    {
+        fx.RunOnUi(() =>
+        {
+            using var iconStream = AssetLoader.Open(new Uri("avares://WakeGuard.App/Assets/WakeGuard.ico"));
+            var appIcon = new WindowIcon(iconStream);
+            Assert.NotNull(appIcon);
+
+            foreach (var color in Enum.GetValues<TrayStatusColor>())
+            {
+                var statusIcon = WakeGuardIconRenderer.CreateTrayWindowIcon(color);
+                Assert.NotNull(statusIcon);
+            }
+        });
+    }
+
+    [Fact]
+    public void TrayIconService_RegistersOnApplication_And_DisposesCleanly()
+    {
+        fx.RunOnUi(() =>
+        {
+            using (var tray = new TrayIconService(fx.App))
+            {
+                var icons = TrayIcon.GetIcons(fx.App);
+                Assert.NotNull(icons);
+                var registered = Assert.Single(icons);
+                Assert.True(registered.IsVisible);
+                Assert.NotNull(registered.Icon);
+                Assert.NotNull(registered.Menu);
+
+                tray.UpdateSleepControlState(SleepControlMode.Heuristic, "WakeGuard (Heuristic) — Active");
+                tray.UpdateStatus(TrayStatusColor.Amber, "Monitor Only — 1 blocker", isPaused: true);
+            }
+
+            var remaining = TrayIcon.GetIcons(fx.App);
+            Assert.True(remaining is null || remaining.Count == 0);
+        });
+    }
+
+    [Theory]
+    [InlineData(false, WindowCloseReason.WindowClosing, true, true)]
+    [InlineData(false, WindowCloseReason.Undefined, true, true)]
+    [InlineData(true, WindowCloseReason.WindowClosing, true, false)]
+    [InlineData(false, WindowCloseReason.WindowClosing, false, false)]
+    [InlineData(false, WindowCloseReason.OSShutdown, true, false)]
+    [InlineData(false, WindowCloseReason.ApplicationShutdown, true, false)]
+    [InlineData(false, WindowCloseReason.OwnerWindowClosing, true, false)]
+    public void MainWindow_CloseToTrayPolicy_RespectsExplicitExitAndOsShutdown(
+        bool allowExplicitExit,
+        WindowCloseReason reason,
+        bool minimizeToTrayEnabled,
+        bool expectedHideToTray)
+    {
+        var actual = MainWindow.ShouldHideToTrayOnClose(allowExplicitExit, reason, minimizeToTrayEnabled);
+        Assert.Equal(expectedHideToTray, actual);
+    }
+
+    [Theory]
+    [InlineData("floor 2.0% (edge 6.0%)", "2.0% / 6.0%")]
+    [InlineData("floor 0.1 MB/s (edge 1.2 MB/s)", "0.1 MB/s / 1.2 MB/s")]
+    [InlineData("Stuck cutoff 45m", "Stuck cutoff 45m")]
+    [InlineData("N/A", "N/A")]
+    [InlineData("", "N/A")]
+    public void HeuristicSignalRowViewModel_FormatFloorEdge_ProducesConciseFormat(string input, string expected)
+    {
+        Assert.Equal(expected, HeuristicSignalRowViewModel.FormatFloorEdge(input));
+    }
+
+    [Fact]
+    public void Phase2Views_MeasureAndArrange_At980x660_WithoutThrowing()
+    {
+        fx.RunOnUi(() =>
+        {
+            foreach (UserControl view in new UserControl[] { new HeuristicView(), new KeepAwakeView(), new AutoSleepView() })
+            {
+                if (view is HeuristicView hv)
+                {
+                    Assert.NotNull(hv);
+                }
+                var host = new Window
+                {
+                    Width = 980,
+                    Height = 660,
+                    Content = view
+                };
+                host.Show();
+                host.UpdateLayout();
+                host.Close();
+            }
+        });
+    }
+
+    [Theory]
+    [InlineData(null, "*WakeOnPattern", "Wake on Pattern Match")]
+    [InlineData("", "*WakeOnMagicPacket", "Wake on Magic Packet")]
+    [InlineData("   ", "S5WakeOnLan", "Shutdown Wake-On-Lan (S5)")]
+    [InlineData("Wake on Magic Packet", "*WakeOnMagicPacket", "Wake on Magic Packet")]
+    [InlineData(null, "*CustomWake", "CustomWake")]
+    [InlineData("", "", "Wake Property")]
+    public void NicPropertyRowViewModel_FormatPropertyDisplayName_HandlesBlankAndKeywords(
+        string? displayName,
+        string? keyword,
+        string expected)
+    {
+        Assert.Equal(expected, NicPropertyRowViewModel.FormatPropertyDisplayName(displayName, keyword));
+    }
+
+    [Fact]
+    public void BlockerEntityRowViewModel_FormatRequestTypeBadges_SplitsCleanly()
+    {
+        var badges = BlockerEntityRowViewModel.FormatRequestTypeBadges(
+            PowerRequestTypeFlags.Display | PowerRequestTypeFlags.System | PowerRequestTypeFlags.AwayMode);
+        Assert.Equal(["DISPLAY", "SYSTEM", "AWAYMODE"], badges);
+        Assert.Empty(BlockerEntityRowViewModel.FormatRequestTypeBadges(PowerRequestTypeFlags.None));
+    }
+
+    [Fact]
+    public void Phase3Views_MeasureAndArrange_At980x660_WithoutThrowing()
+    {
+        fx.RunOnUi(() =>
+        {
+            foreach (UserControl view in new UserControl[]
+            {
+                new BlockersView(),
+                new TimelineView(),
+                new PowerSettingsView(),
+                new SettingsView()
+            })
+            {
+                var host = new Window
+                {
+                    Width = 980,
+                    Height = 660,
+                    Content = view
+                };
+                host.Show();
+                host.UpdateLayout();
+                host.Close();
+            }
+        });
+    }
+
+    [Theory]
+    [InlineData(false, false, false, "Not Loaded", false, false)]
+    [InlineData(false, true, false, "Checking...", false, false)]
+    [InlineData(true, true, true, "Checking...", false, false)]
+    [InlineData(true, false, false, "Healthy", true, false)]
+    [InlineData(true, false, true, "Notice", false, true)]
+    public void PowerSettingsViewModel_EvaluateWolHealthStatus_DoesNotShowHealthyBeforeLoaded(
+        bool isLoaded,
+        bool isLoading,
+        bool hasWarning,
+        string expectedLabel,
+        bool expectedOk,
+        bool expectedWarn)
+    {
+        var (label, isOk, isWarn) = PowerSettingsViewModel.EvaluateWolHealthStatus(isLoaded, isLoading, hasWarning);
+        Assert.Equal(expectedLabel, label);
+        Assert.Equal(expectedOk, isOk);
+        Assert.Equal(expectedWarn, isWarn);
+    }
+
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData("", false)]
+    [InlineData("   ", false)]
+    [InlineData("Details in Technical Details", false)]
+    [InlineData("details in technical details", false)]
+    [InlineData("Monitors turned off after 10 min idle.", true)]
+    public void TimelineEntryRowViewModel_IsMeaningfulDetail_CollapsesTautologicalPlaceholder(
+        string? details,
+        bool expected)
+    {
+        Assert.Equal(expected, TimelineEntryRowViewModel.IsMeaningfulDetail(details));
+    }
+
+    [Fact]
+    public void AfterglowGameDetector_Win32KernelPathAndWindowEnumeration_WorkLiveWithoutThrowing()
+    {
+        var (kernelPath, dosPath) = WindowsGameDetectionProvider.ProbeProcessPathByKernel(Environment.ProcessId);
+        Assert.False(string.IsNullOrWhiteSpace(kernelPath));
+        Assert.StartsWith(@"\Device\", kernelPath, StringComparison.OrdinalIgnoreCase);
+
+        if (!string.IsNullOrWhiteSpace(Environment.ProcessPath))
+        {
+            Assert.Equal(Environment.ProcessPath, dosPath, ignoreCase: true);
+        }
+
+        var sources = WindowsGameSources.Load();
+        Assert.NotNull(sources.KnownGames);
+        Assert.NotNull(sources.GameFolders);
+
+        var detector = new WindowsGameDetectionProvider();
+        var snap = detector.Sample(new GameFilterLists(), TimeSpan.FromSeconds(5), 75, DateTimeOffset.UtcNow);
+        Assert.NotNull(snap);
+    }
+
+    [Fact]
+    public void HeuristicSignalRowViewModel_FormatsWarmingPercentageAndLearningToolTip()
+    {
+        var warmingZero = new HeuristicSignalRowViewModel
+        {
+            Score = new HeuristicSignalScore(
+                "Cpu", "CPU", "9.5%", "floor 2.0% (edge 6.0%)", 0.75, 1.0, 0.75,
+                SignalReliabilityStatus.WarmingUp, false, "45s avg 11.4% · Work 11.0% · 0/20m quiet",
+                QuietSampleMinutes: 0, QuietTargetMinutes: 20.0, WorkSampleMinutes: 12.0,
+                WorkAverageText: "11.0%", EffectiveThresholdText: "13.2%")
+        };
+        Assert.Equal("Warming", warmingZero.ShortStatusText);
+        Assert.Contains("0.0 / 20 min", warmingZero.RowToolTipText, StringComparison.Ordinal);
+        Assert.Contains("11.0%", warmingZero.RowToolTipText, StringComparison.Ordinal);
+        Assert.Contains("13.2%", warmingZero.RowToolTipText, StringComparison.Ordinal);
+
+        var warmingPartial = new HeuristicSignalRowViewModel
+        {
+            Score = warmingZero.Score with { QuietSampleMinutes = 9.0 }
+        };
+        Assert.Equal("Warm 45%", warmingPartial.ShortStatusText);
+    }
+
+    private static void CollectKeys(IResourceDictionary dict, HashSet<object> keys)
+    {
+        foreach (var key in dict.Keys)
+        {
+            keys.Add(key);
+        }
+
+        foreach (var themeDict in dict.ThemeDictionaries.Values)
+        {
+            if (themeDict is IResourceDictionary typedThemeDict)
+            {
+                CollectKeys(typedThemeDict, keys);
+            }
+        }
+
+        foreach (var merged in dict.MergedDictionaries)
+        {
+            if (merged is IResourceDictionary mergedDict)
+            {
+                CollectKeys(mergedDict, keys);
+            }
+        }
+    }
+}

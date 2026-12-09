@@ -1,0 +1,546 @@
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Controls.ApplicationLifetimes;
+using Avalonia.Markup.Xaml;
+using Avalonia.Styling;
+using Avalonia.Threading;
+using WakeGuard.App.Services;
+using WakeGuard.App.ViewModels;
+using WakeGuard.App.Views;
+using WakeGuard.Core.Commands;
+using WakeGuard.Core.Events;
+using WakeGuard.Core.Interop;
+using WakeGuard.Core.Models;
+using WakeGuard.Core.Parsing;
+using WakeGuard.Core.Seed;
+using WakeGuard.Core.Services;
+using WakeGuard.Core.Storage;
+
+namespace WakeGuard.App;
+
+public partial class App : Application
+{
+    private PowerBroadcastListener? _powerListener;
+    private TrayIconService? _trayIcon;
+    private MonitoringService? _monitoring;
+    private SleepControlService? _sleepControl;
+    private MainWindowViewModel? _mainViewModel;
+    private MainWindow? _mainWindow;
+    private OverrideManagementService? _overrideService;
+    private DialogService? _dialogService;
+    private bool _disposed;
+    private bool _exiting;
+
+    public override void Initialize()
+    {
+        try
+        {
+            AvaloniaXamlLoader.Load(this);
+        }
+        catch (Exception ex)
+        {
+            CrashLogger.LogException("App.Initialize", ex);
+            throw;
+        }
+    }
+
+    public override void OnFrameworkInitializationCompleted()
+    {
+        if (ApplicationLifetime is not IClassicDesktopStyleApplicationLifetime desktop)
+        {
+            base.OnFrameworkInitializationCompleted();
+            return;
+        }
+
+        desktop.ShutdownMode = ShutdownMode.OnExplicitShutdown;
+        desktop.ShutdownRequested += (_, _) => DisposeServices();
+
+        try
+        {
+            var db = new WakeGuardDatabase();
+            db.Initialize();
+            var store = new WakeGuardStore(db);
+            var configStore = new SleepControlConfigStore(store);
+
+            ApplyThemePreference(configStore.LoadThemePreference());
+
+            var runner = new ProcessRunner();
+            var requestsParser = new PowerRequestsParser();
+            var overridesParser = new PowerOverridesParser();
+            var pathResolver = new Win32DosDevicePathResolver();
+            var normalizer = new CallerNormalizer(pathResolver);
+            var crossReferencer = new RequestCrossReferencer(normalizer);
+            var schemeReader = new Win32PowerSchemeReader();
+            var idleProvider = new Win32IdleTimeProvider();
+            var lastWakeProvider = new WindowsLastWakeSourceProvider(runner);
+            var audioProvider = new WasapiAudioSessionProvider();
+            var audioAttribution = new AudioAttributionService(audioProvider);
+            var evaluator = new PollEvaluator(store, crossReferencer, normalizer, audioAttribution: audioAttribution);
+
+            _overrideService = new OverrideManagementService(store, runner, overridesParser, normalizer);
+            _dialogService = new DialogService(store);
+
+            _powerListener = new PowerBroadcastListener();
+            _powerListener.SessionEnding += (_, _) => Dispatcher.UIThread.Post(ExitApplication);
+            _powerListener.Start();
+
+            _monitoring = new MonitoringService(
+                store,
+                runner,
+                requestsParser,
+                overridesParser,
+                schemeReader,
+                idleProvider,
+                lastWakeProvider,
+                evaluator,
+                _powerListener);
+
+            var gameDetectionProvider = new WindowsGameDetectionProvider();
+            var remoteSessionProvider = new WindowsRemoteSessionProvider();
+            var telemetryProvider = new WindowsSystemTelemetryProvider(
+                audioProvider,
+                gameDetectionProvider,
+                remoteSessionProvider,
+                displayStateProvider: () => _powerListener.CurrentDisplayState);
+            var powerController = new WindowsSystemPowerController(runner);
+            powerController.InitializeOnUiThread();
+            var mitigationController = new WindowsSystemMitigationController(runner);
+
+            MainWindowViewModel? vmRef = null;
+            BlockersViewModel? blockersVmRef = null;
+            SettingsViewModel? settingsVmRef = null;
+
+            _sleepControl = new SleepControlService(
+                configStore,
+                store,
+                telemetryProvider,
+                powerController,
+                () => _monitoring.GetActiveExternalBlockingCallers().Count > 0,
+                () => _monitoring.GetActiveExternalRequests(),
+                () => _monitoring.GetLatestActivePlan(),
+                request =>
+                {
+                    var tcs = new TaskCompletionSource<CountdownOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    Dispatcher.UIThread.Post(() =>
+                    {
+                        try
+                        {
+                            var win = new PowerActionCountdownWindow(request)
+                            {
+                                Topmost = true,
+                                WindowStartupLocation = WindowStartupLocation.CenterScreen
+                            };
+                            win.Closed += (_, _) => tcs.TrySetResult(win.Outcome);
+                            win.Show();
+                        }
+                        catch (Exception ex)
+                        {
+                            CrashLogger.LogException("CountdownPrompter", ex);
+                            tcs.TrySetResult(CountdownOutcome.Cancelled);
+                        }
+                    });
+                    return tcs.Task;
+                },
+                () => Dispatcher.UIThread.Post(() =>
+                {
+                    blockersVmRef?.ReloadFromStore();
+                    settingsVmRef?.ReloadChangeLogAndSettingsFromStore();
+                }),
+                mitigationController: mitigationController,
+                lastWakeProvider: () => _monitoring.GetLatestWakeInfo(),
+                freshExternalRequestsRefresher: ct => _monitoring.RefreshActiveExternalRequestsNowAsync(ct));
+
+            _overrideService.EntityLeftAllowed += (_, args) =>
+                Dispatcher.UIThread.Post(() =>
+                {
+                    _monitoring?.InvalidateExternalRequestsCache();
+                    _sleepControl?.RemoveAlwaysAllowedKey(args.CanonicalKey, args.CanonicalName);
+                });
+
+            _monitoring.SetSelfKeepAwakeProvider(() => _sleepControl.IsHoldingWakeLock);
+            _powerListener.SystemSuspending += (_, _) => _sleepControl?.NotifySystemSuspending();
+            _powerListener.SystemResumed += async (_, _) =>
+            {
+                _sleepControl?.NotifySystemWakeDetected();
+                var resumedAt = DateTimeOffset.UtcNow;
+                var wakeInfo = await _monitoring.RefreshLastWakeAsync(resumedAt);
+                _ = _monitoring.TriggerRefreshAsync(forceOverrideRefresh: false);
+                Dispatcher.UIThread.Post(() => _sleepControl?.NotifySystemResumed(wakeInfo));
+            };
+
+            var planNameResolver = new PowerPlanNameResolver(runner);
+            var timelineService = new DayTimelineService(store, new WindowsEventLogReader(planNameResolver));
+
+            var dashboardVm = new DashboardViewModel(
+                _monitoring,
+                _overrideService,
+                store,
+                _dialogService,
+                _sleepControl,
+                timelineService,
+                () => vmRef?.OpenTimelineCommand.Execute(null),
+                (msg, err) => vmRef?.ShowFeedback(msg, err));
+
+            var blockersVm = new BlockersViewModel(
+                store,
+                _overrideService,
+                _monitoring,
+                _dialogService,
+                (msg, err) => vmRef?.ShowFeedback(msg, err));
+            blockersVmRef = blockersVm;
+
+            var timelineVm = new TimelineViewModel(
+                timelineService,
+                _dialogService,
+                entityId => vmRef?.NavigateToBlockerEntity(entityId),
+                (msg, err) => vmRef?.ShowFeedback(msg, err));
+
+            var planValueReader = new Win32PowerPlanValueReader();
+            var powerInspector = new WindowsPowerSettingsInspector(store, runner, planValueReader, new WindowsRegistryValueReader());
+            var settingService = new PowerSettingService(store, runner);
+            var schedulerService = new TaskSchedulerService(store, runner);
+            var revertAllService = new RevertAllService(store, runner);
+            var stateExportService = new StateExportService(store);
+            var seedLoader = new SeedProfileLoader();
+            var seedReconciliation = new SeedReconciliationService(store, normalizer);
+
+            var powerSettingsVm = new PowerSettingsViewModel(
+                store,
+                powerInspector,
+                settingService,
+                planValueReader,
+                runner,
+                _dialogService,
+                (msg, err) => vmRef?.ShowFeedback(msg, err));
+
+            OnboardingDialog CreateOnboarding() => new(new OnboardingViewModel(
+                store,
+                runner,
+                overridesParser,
+                normalizer,
+                seedLoader,
+                seedReconciliation,
+                powerInspector,
+                schedulerService,
+                _dialogService));
+
+            var settingsVm = new SettingsViewModel(
+                store,
+                runner,
+                overridesParser,
+                planValueReader,
+                normalizer,
+                _monitoring,
+                revertAllService,
+                stateExportService,
+                seedLoader,
+                seedReconciliation,
+                powerInspector,
+                schedulerService,
+                _dialogService,
+                configStore,
+                _sleepControl,
+                CreateOnboarding,
+                () =>
+                {
+                    blockersVm.ReloadFromStore();
+                    _ = powerSettingsVm.RefreshAsync();
+                },
+                ApplyThemePreference,
+                (msg, err) => vmRef?.ShowFeedback(msg, err));
+            settingsVmRef = settingsVm;
+
+            var keepAwakeVm = new KeepAwakeViewModel(_sleepControl, _dialogService, (msg, err) => vmRef?.ShowFeedback(msg, err));
+            var autoSleepVm = new AutoSleepViewModel(_sleepControl, runner, _dialogService, (msg, err) => vmRef?.ShowFeedback(msg, err));
+            var heuristicVm = new HeuristicViewModel(_sleepControl, _dialogService, (msg, err) => vmRef?.ShowFeedback(msg, err));
+
+            _mainViewModel = new MainWindowViewModel(
+                _monitoring,
+                store,
+                dashboardVm,
+                keepAwakeVm,
+                autoSleepVm,
+                heuristicVm,
+                blockersVm,
+                timelineVm,
+                powerSettingsVm,
+                settingsVm,
+                _sleepControl);
+            vmRef = _mainViewModel;
+
+            _mainWindow = new MainWindow(_mainViewModel, store, _dialogService);
+            _dialogService.PrimaryWindow = _mainWindow;
+            desktop.MainWindow = _mainWindow;
+
+            _trayIcon = new TrayIconService(this);
+            _trayIcon.OpenRequested += (_, _) => Dispatcher.UIThread.Post(() => _mainWindow?.RestoreAndActivate());
+            _trayIcon.PauseRequested += (_, duration) => _monitoring.Pause(duration);
+            _trayIcon.ResumeMonitoringRequested += (_, _) => _monitoring.Resume();
+            _trayIcon.KeepAwakeRequested += (_, mins) => Dispatcher.UIThread.Post(() =>
+            {
+                if (_sleepControl is null) return;
+                if (mins is < 0 or null)
+                    _sleepControl.SetMode(SleepControlMode.MonitorOnly, ChangeInitiator.User, "Stopped Keep Awake from system tray");
+                else
+                    _sleepControl.StartKeepAwake(mins, ChangeInitiator.User);
+            });
+            _trayIcon.AutoSleepToggleRequested += (_, _) => Dispatcher.UIThread.Post(() =>
+            {
+                if (_sleepControl is null) return;
+                var next = _sleepControl.Settings.Mode == SleepControlMode.AutoSleep
+                    ? SleepControlMode.MonitorOnly
+                    : SleepControlMode.AutoSleep;
+                _sleepControl.SetMode(next, ChangeInitiator.User, "Toggled Auto-Sleep Guard from system tray");
+            });
+            _trayIcon.HeuristicToggleRequested += (_, _) => Dispatcher.UIThread.Post(() =>
+            {
+                if (_sleepControl is null) return;
+                var next = _sleepControl.Settings.Mode == SleepControlMode.Heuristic
+                    ? SleepControlMode.MonitorOnly
+                    : SleepControlMode.Heuristic;
+                _sleepControl.SetMode(next, ChangeInitiator.User, "Toggled Heuristic Auto-Sleep from system tray");
+            });
+            _trayIcon.TurnOffDisplaysRequested += (_, _) => Dispatcher.UIThread.Post(() =>
+                _ = _sleepControl?.ExecuteQuickPowerActionAsync(PowerCompletionAction.TurnOffDisplays, ChangeInitiator.User));
+            _trayIcon.ExitRequested += (_, _) => Dispatcher.UIThread.Post(ExitApplication);
+
+            _trayIcon.UpdateSleepControlState(
+                _sleepControl.Settings.Mode,
+                $"WakeGuard ({_sleepControl.Settings.Mode}) — Starting...");
+
+            _sleepControl.StateChanged += (_, live) => Dispatcher.UIThread.Post(() =>
+            {
+                var summary = live.Mode switch
+                {
+                    SleepControlMode.KeepAwake => $"WakeGuard (Keep Awake) — {live.KeepAwakeEval?.SummaryStatusText}",
+                    SleepControlMode.AutoSleep => $"WakeGuard (Auto-Sleep) — {live.AutoSleepEval?.SummaryStatusText}",
+                    SleepControlMode.Heuristic => $"WakeGuard (Heuristic) — {live.HeuristicEval?.PlainEnglishSummary}",
+                    _ => null
+                };
+                _trayIcon?.UpdateSleepControlState(live.Mode, summary);
+            });
+            _sleepControl.StartLoop();
+
+            _monitoring.SnapshotUpdated += (_, snap) =>
+                Dispatcher.UIThread.Post(() => _trayIcon?.UpdateStatus(snap.StatusColor, snap.StatusLine, snap.IsPaused));
+            _monitoring.ToastAlertRequested += (_, alert) => ShowOffenderToast(alert, store);
+
+            Program.Instance?.StartListening(() => Dispatcher.UIThread.Post(() => _mainWindow?.RestoreAndActivate()));
+
+            var args = desktop.Args ?? [];
+            var startInTray = args.Any(a => string.Equals(a, "--tray", StringComparison.OrdinalIgnoreCase));
+            if (!startInTray)
+            {
+                _mainWindow.Show();
+
+                if (!string.Equals(store.GetAppSetting("setup_completed"), "true", StringComparison.OrdinalIgnoreCase))
+                {
+                    Dispatcher.UIThread.Post(async () =>
+                    {
+                        if (_mainWindow is null) return;
+                        var dlg = CreateOnboarding();
+                        await dlg.ShowDialog<bool>(_mainWindow);
+                        blockersVm.ReloadFromStore();
+                        _ = powerSettingsVm.RefreshAsync();
+                        settingsVm.ReloadChangeLogAndSettingsFromStore();
+                    });
+                }
+            }
+
+            _monitoring.Start();
+        }
+        catch (Exception ex)
+        {
+            CrashLogger.LogException("App.OnFrameworkInitializationCompleted", ex);
+            try
+            {
+                var alert = new AlertDialog(
+                    "WakeGuard Startup Error",
+                    $"WakeGuard failed to initialize:\n\n{ex.Message}\n\nDetails logged to:\n{CrashLogger.LogFilePath}",
+                    isError: true)
+                {
+                    WindowStartupLocation = WindowStartupLocation.CenterScreen,
+                    Topmost = true
+                };
+                alert.Closed += (_, _) => ExitApplication(1);
+                alert.Show();
+            }
+            catch (Exception alertEx)
+            {
+                CrashLogger.LogException("App.StartupAlertDialog", alertEx);
+                ExitApplication(1);
+            }
+        }
+
+        base.OnFrameworkInitializationCompleted();
+    }
+
+    public void ApplyThemePreference(AppThemePreference preference)
+    {
+        RequestedThemeVariant = preference switch
+        {
+            AppThemePreference.Light => ThemeVariant.Light,
+            AppThemePreference.Dark => ThemeVariant.Dark,
+            _ => ThemeVariant.Default
+        };
+    }
+
+    private void ShowOffenderToast(OffenderToastAlert alert, WakeGuardStore store)
+    {
+        Dispatcher.UIThread.Post(() =>
+        {
+            var req = alert.Request;
+            var headline = alert.IsDisplayViolation && alert.IsSleepViolation
+                ? "Display & Sleep Blocked Past Timeout"
+                : alert.IsDisplayViolation
+                    ? "Display Turn-Off Blocked Past Timeout"
+                    : "System Sleep Blocked Past Timeout";
+
+            var callerLine = $"{req.Identity.CallerType.ToPowerCfgToken()}: {req.Identity.CanonicalName}";
+            var details = string.IsNullOrWhiteSpace(req.Request.Reason)
+                ? $"Request: {req.Request.Category.ToString().ToUpperInvariant()}"
+                : $"{req.Request.Category.ToString().ToUpperInvariant()} — {req.Request.Reason}";
+
+            var toast = new ToastNotificationWindow(
+                headline,
+                callerLine,
+                details,
+                alert.AudioAttribution?.Summary,
+                showOffenderActions: true,
+                autoCloseAfter: TimeSpan.FromSeconds(18));
+
+            toast.Closed += async (_, _) =>
+                await HandleToastActionAsync(toast.SelectedAction, alert, store);
+            toast.Show();
+        });
+    }
+
+    private async Task HandleToastActionAsync(ToastAction action, OffenderToastAlert alert, WakeGuardStore store)
+    {
+        if (_overrideService is null || _monitoring is null || _dialogService is null || _mainViewModel is null)
+        {
+            return;
+        }
+
+        var req = alert.Request;
+        var now = DateTimeOffset.UtcNow;
+
+        try
+        {
+            switch (action)
+            {
+                case ToastAction.IgnoreOnce:
+                    _monitoring.IgnoreOnce(req.Identity.CanonicalKey);
+                    break;
+
+                case ToastAction.Allow:
+                {
+                    var entity = store.GetEntityByCanonicalKey(req.Identity.CanonicalKey);
+                    if (entity is not null)
+                    {
+                        await _overrideService.AllowAsync(entity.Id, ChangeInitiator.User, now);
+                        _mainViewModel.Blockers.ReloadFromStore();
+                    }
+                    break;
+                }
+
+                case ToastAction.Block:
+                {
+                    var reqFlag = PowerRequestTypeHelper.FilterOverridable(PowerRequestTypeHelper.ToFlag(req.Request.Category));
+                    if (reqFlag == PowerRequestTypeFlags.None)
+                    {
+                        _mainViewModel.ShowFeedback($"Cannot override {req.Request.Category} for {req.Identity.CanonicalName}.", true);
+                        return;
+                    }
+
+                    var targetName = req.Identity.CallerType == CallerType.Driver
+                        ? req.Request.RawCallerName
+                        : req.Identity.CanonicalName;
+
+                    var cmd = CommandBuilder.BuildSetOverride(req.Identity.CallerType, targetName, reqFlag);
+                    if (!await _dialogService.ConfirmWriteCommandsAsync(
+                            $"Block {req.Identity.CanonicalName}",
+                            $"Apply Windows power request override for {req.Identity.CallerType.ToPowerCfgToken()} '{targetName}':",
+                            [CommandBuilder.FormatForLog(cmd)],
+                            isStandardBlockOrUnblock: true))
+                    {
+                        return;
+                    }
+
+                    var res = await _overrideService.AddManualOverrideAsync(
+                        req.Identity.CallerType,
+                        targetName,
+                        reqFlag,
+                        userNote: null,
+                        ChangeInitiator.User,
+                        now);
+
+                    if (!res.Succeeded)
+                    {
+                        _mainViewModel.ShowFeedback(res.ErrorMessage ?? "Block failed.", true);
+                        return;
+                    }
+
+                    _mainViewModel.ShowFeedback($"Verified override applied for {req.Identity.CanonicalName}.", false);
+                    _mainViewModel.Blockers.ReloadFromStore();
+                    await _monitoring.TriggerRefreshAsync(forceOverrideRefresh: true);
+                    break;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _mainViewModel.ShowFeedback($"Toast action failed: {ex.Message}", true);
+        }
+    }
+
+    private void ExitApplication() => ExitApplication(0);
+
+    private void ExitApplication(int exitCode)
+    {
+        if (!Dispatcher.UIThread.CheckAccess())
+        {
+            Dispatcher.UIThread.Post(() => ExitApplication(exitCode));
+            return;
+        }
+
+        if (_exiting) return;
+        _exiting = true;
+
+        try
+        {
+            _mainWindow?.AllowExplicitExit();
+        }
+        catch
+        {
+        }
+
+        DisposeServices();
+
+        try
+        {
+            _mainWindow?.Close();
+        }
+        catch
+        {
+        }
+
+        if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
+        {
+            desktop.Shutdown(exitCode);
+        }
+    }
+
+    private void DisposeServices()
+    {
+        if (_disposed) return;
+        _disposed = true;
+
+        _sleepControl?.Dispose();
+        _monitoring?.Dispose();
+        _trayIcon?.Dispose();
+        _powerListener?.Dispose();
+        _mainViewModel?.Dispose();
+        Program.Instance?.Dispose();
+    }
+}

@@ -1,0 +1,323 @@
+<Window
+    x:Class="WakeGuard.App.Views.OnboardingDialog"
+    xmlns="https://github.com/avaloniaui"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:vm="using:WakeGuard.App.ViewModels"
+    xmlns:seed="using:WakeGuard.Core.Seed"
+    x:CompileBindings="True"
+    x:DataType="vm:OnboardingViewModel"
+    Classes="app-window"
+    Title="WakeGuard Initial Setup &amp; Discovery"
+    Icon="avares://WakeGuard.App/Assets/WakeGuard.ico"
+    Width="880"
+    Height="700"
+    MinWidth="740"
+    MinHeight="560"
+    WindowStartupLocation="CenterOwner"
+    ExtendClientAreaToDecorationsHint="True"
+    ExtendClientAreaTitleBarHeightHint="0"
+    WindowDecorations="BorderOnly">
+    <Grid RowDefinitions="32,*">
+        <!-- Titlebar -->
+        <Border
+            Grid.Row="0"
+            Classes="title-surface"
+            BorderBrush="{DynamicResource TitleBorderBrush}"
+            BorderThickness="0,0,0,1"
+            PointerPressed="OnTitleBarPointerPressed">
+            <Grid ColumnDefinitions="*,Auto">
+                <TextBlock
+                    Margin="12,0,0,0"
+                    VerticalAlignment="Center"
+                    FontSize="12"
+                    FontWeight="SemiBold"
+                    Foreground="{DynamicResource TextSecondaryBrush}"
+                    Text="WakeGuard Initial Setup &amp; Discovery" />
+                <Button
+                    Grid.Column="1"
+                    Theme="{StaticResource CaptionButton}"
+                    Classes="close"
+                    Content="&#x2715;"
+                    Command="{Binding SkipSetupCommand}" />
+            </Grid>
+        </Border>
+
+        <!-- Body -->
+        <Grid Grid.Row="1" Margin="18" RowDefinitions="Auto,Auto,*,Auto,Auto">
+            <!-- Header -->
+            <Grid Grid.Row="0" Margin="0,0,0,12" ColumnDefinitions="*,Auto">
+                <StackPanel>
+                    <TextBlock Classes="page-title" Text="Welcome to WakeGuard Setup" />
+                    <TextBlock
+                        Classes="card-subtitle"
+                        Margin="0,3,0,0"
+                        Text="{Binding StatusBannerText}" />
+                </StackPanel>
+
+                <StackPanel
+                    Grid.Column="1"
+                    Orientation="Horizontal"
+                    VerticalAlignment="Center"
+                    Spacing="8">
+                    <Button
+                        Content="Load seed.json..."
+                        Theme="{StaticResource SecondaryButton}"
+                        Command="{Binding LoadSeedFileCommand}"
+                        ToolTip.Tip="Browse for a portable WakeGuard seed.json profile to preview and import overrides, settings, and notes." />
+                    <Button
+                        Content="Use Dynamic Discovery"
+                        Theme="{StaticResource SecondaryButton}"
+                        Command="{Binding ClearLoadedSeedCommand}"
+                        IsVisible="{Binding HasSeedProfile}"
+                        ToolTip.Tip="Switch back to dynamic discovery of live overrides on this PC." />
+                </StackPanel>
+            </Grid>
+
+            <!-- Source & Error Info -->
+            <StackPanel Grid.Row="1" Margin="0,0,0,12" Spacing="8">
+                <Border Classes="card" Padding="12,10">
+                    <StackPanel Spacing="3">
+                        <TextBlock
+                            Text="{Binding SeedSourceLabel}"
+                            FontSize="12.5"
+                            FontWeight="SemiBold"
+                            Foreground="{DynamicResource TextPrimaryBrush}"
+                            TextWrapping="Wrap" />
+                        <TextBlock
+                            Text="{Binding ReconciliationSummaryText}"
+                            FontSize="12"
+                            Foreground="{DynamicResource TextSecondaryBrush}"
+                            TextWrapping="Wrap" />
+                    </StackPanel>
+                </Border>
+
+                <Border
+                    Padding="10,8"
+                    CornerRadius="6"
+                    Background="{DynamicResource StatusBadBgBrush}"
+                    BorderBrush="{DynamicResource StatusBadBrush}"
+                    BorderThickness="1"
+                    IsVisible="{Binding SeedLoadError, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
+                    ToolTip.Tip="Details from reading the selected seed profile.">
+                    <TextBlock
+                        Text="{Binding SeedLoadError}"
+                        Foreground="{DynamicResource DangerTextBrush}"
+                        FontSize="12"
+                        TextWrapping="Wrap" />
+                </Border>
+            </StackPanel>
+
+            <!-- Main Preview Area (Seed Mode OR Generic Discovery Mode) -->
+            <Grid Grid.Row="2">
+                <!-- Seed Profile Mode -->
+                <TabControl IsVisible="{Binding HasSeedProfile}">
+                    <TabItem Header="Overrides">
+                        <Border Classes="list" Margin="0,6,0,0">
+                            <Grid RowDefinitions="Auto,*">
+                                <Border
+                                    Grid.Row="0"
+                                    Background="{DynamicResource InsetHeaderBrush}"
+                                    BorderBrush="{DynamicResource InsetDividerBrush}"
+                                    BorderThickness="0,0,0,1"
+                                    Padding="12,8">
+                                    <Grid ColumnDefinitions="72,1.2*,130,85,1.2*">
+                                        <TextBlock Grid.Column="0" Text="Type" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" />
+                                        <TextBlock Grid.Column="1" Text="Caller Name" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" />
+                                        <TextBlock Grid.Column="2" Text="Flags" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" />
+                                        <TextBlock Grid.Column="3" Text="Live Match" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" />
+                                        <TextBlock Grid.Column="4" Text="Note" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" />
+                                    </Grid>
+                                </Border>
+                                <ScrollViewer Grid.Row="1">
+                                    <ItemsControl ItemsSource="{Binding SeedOverrides}">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate x:DataType="vm:OnboardingSeedOverridePreviewRow">
+                                                <Border
+                                                    BorderBrush="{DynamicResource InsetDividerBrush}"
+                                                    BorderThickness="0,0,0,1"
+                                                    Padding="12,8">
+                                                    <Grid ColumnDefinitions="72,1.2*,130,85,1.2*">
+                                                        <TextBlock Grid.Column="0" Text="{Binding CallerTypeText}" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" VerticalAlignment="Center" />
+                                                        <TextBlock Grid.Column="1" Text="{Binding Name}" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" TextWrapping="Wrap" VerticalAlignment="Center" Margin="0,0,8,0" />
+                                                        <TextBlock Grid.Column="2" Text="{Binding TypesText}" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap" VerticalAlignment="Center" Margin="0,0,8,0" />
+                                                        <TextBlock Grid.Column="3" Text="{Binding StateText}" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" VerticalAlignment="Center" />
+                                                        <TextBlock Grid.Column="4" Text="{Binding Note}" FontSize="12" Foreground="{DynamicResource TextMutedBrush}" TextWrapping="Wrap" VerticalAlignment="Center" />
+                                                    </Grid>
+                                                </Border>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                </ScrollViewer>
+                            </Grid>
+                        </Border>
+                    </TabItem>
+
+                    <TabItem Header="Power &amp; Wake Settings">
+                        <Border Classes="list" Margin="0,6,0,0">
+                            <Grid RowDefinitions="Auto,*">
+                                <Border
+                                    Grid.Row="0"
+                                    Background="{DynamicResource InsetHeaderBrush}"
+                                    BorderBrush="{DynamicResource InsetDividerBrush}"
+                                    BorderThickness="0,0,0,1"
+                                    Padding="12,8">
+                                    <Grid ColumnDefinitions="1.6*,175,110,90">
+                                        <TextBlock Grid.Column="0" Text="Setting" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" />
+                                        <TextBlock Grid.Column="1" Text="Seed Rule" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" />
+                                        <TextBlock Grid.Column="2" Text="Live Value" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" />
+                                        <TextBlock Grid.Column="3" Text="Status" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" />
+                                    </Grid>
+                                </Border>
+                                <ScrollViewer Grid.Row="1">
+                                    <ItemsControl ItemsSource="{Binding SeedSettings}">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate x:DataType="vm:OnboardingSeedSettingPreviewRow">
+                                                <Border
+                                                    BorderBrush="{DynamicResource InsetDividerBrush}"
+                                                    BorderThickness="0,0,0,1"
+                                                    Padding="12,8">
+                                                    <Grid ColumnDefinitions="1.6*,175,110,90">
+                                                        <TextBlock Grid.Column="0" Text="{Binding DisplayName}" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" TextWrapping="Wrap" VerticalAlignment="Center" Margin="0,0,8,0" />
+                                                        <TextBlock Grid.Column="1" Text="{Binding TransitionText}" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap" VerticalAlignment="Center" Margin="0,0,8,0" />
+                                                        <TextBlock Grid.Column="2" Text="{Binding ObservedText}" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap" VerticalAlignment="Center" />
+                                                        <TextBlock Grid.Column="3" Text="{Binding StateText}" FontSize="12" Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center" />
+                                                    </Grid>
+                                                </Border>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                </ScrollViewer>
+                            </Grid>
+                        </Border>
+                    </TabItem>
+
+                    <TabItem Header="Reference Notes">
+                        <ScrollViewer Margin="0,6,0,0" Padding="4">
+                            <ItemsControl ItemsSource="{Binding SeedNotes}">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate x:DataType="seed:SeedExternalNote">
+                                        <Border Classes="inset" Padding="12,10" Margin="0,0,0,8">
+                                            <StackPanel Spacing="3">
+                                                <TextBlock Text="{Binding Title}" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" />
+                                                <TextBlock Text="{Binding Content}" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap" FontSize="12.5" />
+                                            </StackPanel>
+                                        </Border>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </ScrollViewer>
+                    </TabItem>
+                </TabControl>
+
+                <!-- Generic Dynamic Discovery Mode -->
+                <Border Classes="card" IsVisible="{Binding ShowGenericDiscovery}">
+                    <Grid RowDefinitions="Auto,*">
+                        <StackPanel Grid.Row="0" Margin="0,0,0,10" Spacing="2">
+                            <TextBlock
+                                Classes="card-title"
+                                Text="Existing Windows Power Request Overrides Found on This PC" />
+                            <TextBlock
+                                Classes="card-subtitle"
+                                Text="Checked overrides will be adopted as Managed by WakeGuard. Unchecked overrides remain External (unmanaged)." />
+                        </StackPanel>
+
+                        <Border Grid.Row="1" Classes="list">
+                            <Grid RowDefinitions="Auto,*">
+                                <Border
+                                    Grid.Row="0"
+                                    Background="{DynamicResource InsetHeaderBrush}"
+                                    BorderBrush="{DynamicResource InsetDividerBrush}"
+                                    BorderThickness="0,0,0,1"
+                                    Padding="12,8">
+                                    <Grid ColumnDefinitions="70,80,*,180">
+                                        <TextBlock Grid.Column="0" Text="Manage" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" />
+                                        <TextBlock Grid.Column="1" Text="Type" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" />
+                                        <TextBlock Grid.Column="2" Text="Caller Name" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" />
+                                        <TextBlock Grid.Column="3" Text="Override Flags" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" />
+                                    </Grid>
+                                </Border>
+                                <ScrollViewer Grid.Row="1">
+                                    <ItemsControl ItemsSource="{Binding DiscoveredOverrides}">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate x:DataType="vm:OnboardingDiscoveredOverrideItem">
+                                                <Border
+                                                    BorderBrush="{DynamicResource InsetDividerBrush}"
+                                                    BorderThickness="0,0,0,1"
+                                                    Padding="12,8">
+                                                    <Grid ColumnDefinitions="70,80,*,180">
+                                                        <CheckBox Grid.Column="0" IsChecked="{Binding AdoptAsManaged}" VerticalAlignment="Center" />
+                                                        <TextBlock Grid.Column="1" Text="{Binding CallerTypeText}" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" VerticalAlignment="Center" />
+                                                        <TextBlock Grid.Column="2" Text="{Binding CallerName}" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" TextWrapping="Wrap" VerticalAlignment="Center" Margin="0,0,8,0" />
+                                                        <TextBlock Grid.Column="3" Text="{Binding RequestTypesText}" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap" VerticalAlignment="Center" />
+                                                    </Grid>
+                                                </Border>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                </ScrollViewer>
+                            </Grid>
+                        </Border>
+                    </Grid>
+                </Border>
+            </Grid>
+
+            <!-- Start with Windows Section -->
+            <Border Grid.Row="3" Classes="card" Margin="0,12,0,12">
+                <StackPanel Spacing="6">
+                    <CheckBox
+                        IsChecked="{Binding EnableStartWithWindows}"
+                        Content="Start with Windows (Task Scheduler, highest privileges, minimized to tray)"
+                        FontWeight="SemiBold"
+                        ToolTip.Tip="Registers a Windows Task Scheduler logon task running WakeGuard elevated with --tray (never a Registry Run key)." />
+                    <TextBlock
+                        Text="{Binding TaskStatusText}"
+                        FontSize="11.5"
+                        Foreground="{DynamicResource TextSecondaryBrush}"
+                        Margin="26,0,0,0" />
+                    <TextBlock
+                        Text="Target executable path to register:"
+                        FontSize="11.5"
+                        Foreground="{DynamicResource TextMutedBrush}"
+                        Margin="26,2,0,0" />
+                    <TextBox
+                        Text="{Binding TargetExecutablePath, Mode=OneWay}"
+                        Theme="{StaticResource MonospacePreviewBox}"
+                        Margin="26,0,0,0" />
+
+                    <Border
+                        Margin="26,4,0,0"
+                        Padding="10,8"
+                        CornerRadius="6"
+                        Background="{DynamicResource StatusWarnBgBrush}"
+                        BorderBrush="{DynamicResource StatusWarnBrush}"
+                        BorderThickness="1"
+                        IsVisible="{Binding IsDebugBuildWarningVisible}">
+                        <TextBlock
+                            Text="Note: This executable is running from a bin\Debug folder. Uncheck 'Start with Windows' now if you want to wait until you publish a Release build."
+                            Foreground="{DynamicResource StatusWarnBrush}"
+                            FontSize="11.5"
+                            TextWrapping="Wrap" />
+                    </Border>
+                </StackPanel>
+            </Border>
+
+            <!-- Footer Buttons -->
+            <StackPanel
+                Grid.Row="4"
+                Orientation="Horizontal"
+                HorizontalAlignment="Right"
+                Spacing="8">
+                <Button
+                    Content="Skip for Now"
+                    Theme="{StaticResource SecondaryButton}"
+                    Command="{Binding SkipSetupCommand}"
+                    ToolTip.Tip="Dismiss initial setup without importing or modifying settings (you can re-run setup anytime from Settings)." />
+                <Button
+                    Content="Import &amp; Finish"
+                    Theme="{StaticResource AccentButton}"
+                    Command="{Binding CompleteSetupCommand}"
+                    ToolTip.Tip="Save managed items into SQLite and optionally register the Start with Windows scheduled task." />
+            </StackPanel>
+        </Grid>
+    </Grid>
+</Window>

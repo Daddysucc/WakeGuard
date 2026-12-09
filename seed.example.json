@@ -1,0 +1,85 @@
+{
+  "SchemaVersion": 1,
+  "ProfileName": "Example Workstation Profile",
+  "PowerRequestOverrides": [
+    {
+      "CallerType": "Process",
+      "ExactRawName": "ExampleApp.exe",
+      "RequestTypes": "DISPLAY, SYSTEM",
+      "DateAddedUtc": "2026-01-15T12:00:00Z",
+      "Note": "Example process override that kept the display awake while minimized to tray."
+    },
+    {
+      "CallerType": "Driver",
+      "ExactRawName": "Example Audio Driver (HDAUDIO\\FUNC_01&VEN_0000&DEV_0000&SUBSYS_00000000&REV_1000\\0&0000000&0&0001)",
+      "RequestTypes": "SYSTEM",
+      "DateAddedUtc": "2026-01-15T12:00:00Z",
+      "Note": "Example audio driver keeping an idle stream open. Replace hardware instance ID with your device's exact string from powercfg /requests."
+    }
+  ],
+  "ManagedPowerSettings": [
+    {
+      "SettingKey": "power.awaymode.balanced.ac",
+      "Category": "PowerPlanSetting",
+      "ScopeId": "381b4222-f694-41f0-9685-ff5bb260df2e|AC|25dfa149-5dd1-4736-b5ab-e8a37b5b8187",
+      "DisplayName": "Allow Away Mode Policy (Balanced, AC)",
+      "DesiredValue": "0",
+      "OriginalValue": "1",
+      "IsLocked": false
+    },
+    {
+      "SettingKey": "power.rtcwake.high_perf.ac",
+      "Category": "PowerPlanSetting",
+      "ScopeId": "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c|AC|bd3b718a-0680-4d9d-8ab2-e1d2b4ac806d",
+      "DisplayName": "Allow Wake Timers / RTCWAKE (High performance, AC)",
+      "DesiredValue": "0",
+      "OriginalValue": "1",
+      "IsLocked": false
+    },
+    {
+      "SettingKey": "device.wake.hid_mouse",
+      "Category": "DeviceWake",
+      "ScopeId": "HID-compliant mouse",
+      "DisplayName": "Wake armed: HID-compliant mouse",
+      "DesiredValue": "disabled",
+      "OriginalValue": "armed",
+      "IsLocked": false
+    },
+    {
+      "SettingKey": "nic.ethernet.wake_on_pattern",
+      "Category": "NicAdvancedProperty",
+      "ScopeId": "Ethernet|*WakeOnPattern",
+      "DisplayName": "Ethernet *WakeOnPattern",
+      "DesiredValue": "0",
+      "OriginalValue": "1",
+      "IsLocked": false
+    },
+    {
+      "SettingKey": "nic.ethernet.wake_on_magic_packet",
+      "Category": "NicAdvancedProperty",
+      "ScopeId": "Ethernet|*WakeOnMagicPacket",
+      "DisplayName": "Ethernet *WakeOnMagicPacket",
+      "DesiredValue": "1",
+      "OriginalValue": "1",
+      "IsLocked": true,
+      "LockReason": "Hard-locked to preserve Wake-on-LAN (Magic Packet) on Ethernet."
+    },
+    {
+      "SettingKey": "nic.ethernet.s5_wake_on_lan",
+      "Category": "NicAdvancedProperty",
+      "ScopeId": "Ethernet|S5WakeOnLan",
+      "DisplayName": "Ethernet S5WakeOnLan",
+      "DesiredValue": "1",
+      "OriginalValue": "1",
+      "IsLocked": true,
+      "LockReason": "Hard-locked to preserve Wake-on-LAN (Magic Packet) on Ethernet."
+    }
+  ],
+  "ExternalNotes": [
+    {
+      "NoteKey": "manual_timeouts",
+      "Title": "Manual Power Plan Timeouts",
+      "Content": "Example note: screen off 10 min, sleep 30 min, hibernate never."
+    }
+  ]
+}

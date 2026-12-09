@@ -1,0 +1,63 @@
+<Window
+    x:Class="WakeGuard.App.Views.AlertDialog"
+    xmlns="https://github.com/avaloniaui"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    x:CompileBindings="True"
+    x:DataType="x:Object"
+    Classes="app-window"
+    Title="WakeGuard"
+    Icon="avares://WakeGuard.App/Assets/WakeGuard.ico"
+    Width="460"
+    SizeToContent="Height"
+    WindowStartupLocation="CenterOwner"
+    CanResize="False"
+    ShowInTaskbar="False"
+    ExtendClientAreaToDecorationsHint="True"
+    ExtendClientAreaTitleBarHeightHint="0"
+    WindowDecorations="BorderOnly">
+    <Grid RowDefinitions="32,*">
+        <Border
+            Grid.Row="0"
+            Classes="title-surface"
+            BorderBrush="{DynamicResource TitleBorderBrush}"
+            BorderThickness="0,0,0,1"
+            PointerPressed="OnTitleBarPointerPressed">
+            <Grid ColumnDefinitions="*,Auto">
+                <TextBlock
+                    x:Name="WindowTitleText"
+                    Margin="12,0,0,0"
+                    VerticalAlignment="Center"
+                    FontSize="12"
+                    FontWeight="SemiBold"
+                    Foreground="{DynamicResource TextSecondaryBrush}"
+                    Text="WakeGuard" />
+                <Button
+                    Grid.Column="1"
+                    Theme="{StaticResource CaptionButton}"
+                    Classes="close"
+                    Content="&#x2715;"
+                    Click="OnOkClick" />
+            </Grid>
+        </Border>
+
+        <Border Grid.Row="1" Classes="card" CornerRadius="0" BorderThickness="0" Padding="18">
+            <StackPanel Spacing="14">
+                <TextBlock
+                    x:Name="MessageText"
+                    FontSize="13"
+                    Foreground="{DynamicResource TextPrimaryBrush}"
+                    TextWrapping="Wrap" />
+
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                    <Button
+                        Content="OK"
+                        Theme="{StaticResource AccentButton}"
+                        IsDefault="True"
+                        IsCancel="True"
+                        MinWidth="88"
+                        Click="OnOkClick" />
+                </StackPanel>
+            </StackPanel>
+        </Border>
+    </Grid>
+</Window>

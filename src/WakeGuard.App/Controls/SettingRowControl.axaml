@@ -1,0 +1,39 @@
+<UserControl
+    x:Class="WakeGuard.App.Controls.SettingRowControl"
+    x:Name="Root"
+    xmlns="https://github.com/avaloniaui"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:controls="using:WakeGuard.App.Controls"
+    xmlns:conv="using:WakeGuard.App.Converters"
+    x:CompileBindings="True"
+    x:DataType="controls:SettingRowControl">
+    <Grid
+        ColumnDefinitions="*,Auto"
+        ColumnSpacing="16"
+        Background="Transparent"
+        ToolTip.Tip="{Binding #Root.ToggleToolTip, Converter={x:Static conv:NonEmptyToolTipConverter.Instance}}">
+        <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+            <TextBlock
+                Text="{Binding #Root.Title}"
+                FontSize="13.5"
+                FontWeight="SemiBold"
+                Foreground="{DynamicResource TextPrimaryBrush}"
+                TextWrapping="Wrap" />
+            <TextBlock
+                Text="{Binding #Root.Description}"
+                FontSize="12"
+                Foreground="{DynamicResource TextMutedBrush}"
+                TextWrapping="Wrap"
+                IsVisible="{Binding #Root.Description, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+        </StackPanel>
+
+        <Grid Grid.Column="1" VerticalAlignment="Center">
+            <ToggleSwitch
+                IsChecked="{Binding #Root.IsChecked, Mode=TwoWay}"
+                IsVisible="{Binding #Root.ActionContent, Converter={x:Static ObjectConverters.IsNull}}" />
+            <ContentPresenter
+                Content="{Binding #Root.ActionContent}"
+                IsVisible="{Binding #Root.ActionContent, Converter={x:Static ObjectConverters.IsNotNull}}" />
+        </Grid>
+    </Grid>
+</UserControl>

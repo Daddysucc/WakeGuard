@@ -1,0 +1,588 @@
+<UserControl
+    x:Class="WakeGuard.App.Views.AutoSleepView"
+    xmlns="https://github.com/avaloniaui"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:vm="using:WakeGuard.App.ViewModels"
+    xmlns:controls="using:WakeGuard.App.Controls"
+    xmlns:svc="using:WakeGuard.App.Services"
+    x:CompileBindings="True"
+    x:DataType="vm:AutoSleepViewModel"
+    Classes="window-surface">
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
+        <StackPanel Margin="22,18,22,22" MaxWidth="1160" Spacing="14">
+            <!-- Header -->
+            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                <StackPanel Grid.Column="0" Spacing="2">
+                    <TextBlock Classes="page-title" Text="Auto-Sleep Guard" />
+                    <TextBlock
+                        Classes="card-subtitle"
+                        Text="Enforce custom idle display-off and sleep actions with WASAPI audio detection, fullscreen protection, game &amp; RDP awareness, and cancelable countdowns." />
+                </StackPanel>
+                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                    <Button
+                        Theme="{StaticResource GhostButton}"
+                        Content="Delay +15m"
+                        Command="{Binding Delay15MinCommand}"
+                        ToolTip.Tip="Push the next sleep action out by +15 minutes." />
+                    <Button
+                        Theme="{StaticResource GhostButton}"
+                        Content="{Binding DetailToggleLabel}"
+                        Command="{Binding ToggleDetailsCommand}"
+                        ToolTip.Tip="Show or hide full Auto-Sleep Guard rules and live telemetry details." />
+                </StackPanel>
+            </Grid>
+
+            <!-- Hero Status & Mode Switcher (Single Status Chip, No Duplicate Pills) -->
+            <Border Classes="card" Padding="18,16">
+                <StackPanel Spacing="12">
+                    <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                        <StackPanel Grid.Column="0" Spacing="3">
+                            <TextBlock
+                                Text="{Binding ModeBannerTitle}"
+                                FontSize="16"
+                                FontWeight="SemiBold"
+                                Foreground="{DynamicResource TextPrimaryBrush}"
+                                MaxLines="1"
+                                TextTrimming="CharacterEllipsis"
+                                ToolTip.Tip="{Binding ModeBannerTitle}" />
+                            <TextBlock
+                                Text="{Binding ModeBannerSubtitle}"
+                                FontSize="12.5"
+                                Foreground="{DynamicResource TextMutedBrush}"
+                                MaxLines="1"
+                                TextTrimming="CharacterEllipsis"
+                                IsVisible="{Binding !IsOtherModeActive}"
+                                ToolTip.Tip="{Binding ModeBannerSubtitle}" />
+                        </StackPanel>
+
+                        <Border
+                            Grid.Column="1"
+                            Classes="status-chip"
+                            Classes.ok="{Binding IsStatusOk}"
+                            Classes.warn="{Binding IsStatusWarn}"
+                            VerticalAlignment="Top"
+                            ToolTip.Tip="Current Auto-Sleep Guard enforcement state.">
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                <Ellipse
+                                    Classes="status-dot"
+                                    Classes.ok="{Binding IsStatusOk}"
+                                    Classes.warn="{Binding IsStatusWarn}" />
+                                <TextBlock
+                                    Text="{Binding StatusChipText}"
+                                    FontSize="11.5"
+                                    FontWeight="SemiBold"
+                                    Foreground="{DynamicResource TextPrimaryBrush}" />
+                            </StackPanel>
+                        </Border>
+                    </Grid>
+
+                    <!-- Live Countdown Strip (only shown while Armed) -->
+                    <WrapPanel Orientation="Horizontal" IsVisible="{Binding IsAutoSleepSelected}">
+                        <Border Classes="value-pill" Margin="0,0,8,0" ToolTip.Tip="Remaining idle time until Auto-Sleep Guard turns off your displays.">
+                            <TextBlock
+                                Classes="tnum"
+                                Text="{Binding LiveDisplayCountdownText}"
+                                FontSize="11.5"
+                                FontWeight="SemiBold"
+                                Foreground="{DynamicResource TextSecondaryBrush}" />
+                        </Border>
+                        <Border Classes="value-pill" ToolTip.Tip="Remaining idle time until Auto-Sleep Guard triggers your completion sleep action.">
+                            <TextBlock
+                                Classes="tnum"
+                                Text="{Binding LiveSleepCountdownText}"
+                                FontSize="11.5"
+                                FontWeight="SemiBold"
+                                Foreground="{DynamicResource AccentTextBrush}" />
+                        </Border>
+                    </WrapPanel>
+
+                    <Border Classes="divider" />
+
+                    <controls:ModeSwitcherControl
+                        HorizontalAlignment="Left"
+                        CurrentMode="{Binding CurrentMode}"
+                        SelectModeCommand="{Binding SelectModeCommand}" />
+
+                    <Border Classes="hint-box" IsVisible="{Binding IsOtherModeActive}">
+                        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                            <TextBlock
+                                Grid.Column="0"
+                                Text="{Binding OtherModeBannerText}"
+                                FontSize="12.5"
+                                Foreground="{DynamicResource TextSecondaryBrush}"
+                                TextWrapping="Wrap"
+                                VerticalAlignment="Center" />
+                            <Button
+                                Grid.Column="1"
+                                Theme="{StaticResource AccentButton}"
+                                Content="Switch to Auto-Sleep Guard"
+                                Command="{Binding SelectAutoSleepCommand}"
+                                ToolTip.Tip="Switch sleep control to Auto-Sleep Guard immediately." />
+                        </Grid>
+                    </Border>
+                </StackPanel>
+            </Border>
+
+            <!-- Two-Column Rules: Idle Display & Sleep Timers + Media, Game & RDP Safety -->
+            <Grid
+                ColumnDefinitions="*,14,*"
+                IsEnabled="{Binding AreManualRulesEnabled}">
+                <!-- Left Card: Idle Display & Sleep Timers -->
+                <Border
+                    Grid.Column="0"
+                    Classes="card"
+                    Padding="16,14"
+                    Classes.paused-section="{Binding !AreManualRulesEnabled}">
+                    <StackPanel Spacing="12">
+                        <TextBlock Classes="card-title" Text="Idle Display &amp; Sleep Timers" />
+
+                        <StackPanel Spacing="5">
+                            <TextBlock Classes="control-label" Text="Display Idle Filter" />
+                            <ComboBox
+                                HorizontalAlignment="Stretch"
+                                ItemsSource="{Binding InputFilterChoices}"
+                                SelectedValue="{Binding DisplayIdleFilter}"
+                                SelectedValueBinding="{ReflectionBinding Value}"
+                                ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.AutoSleepDisplayGuardTooltip}" />
+                        </StackPanel>
+
+                        <Grid
+                            ColumnDefinitions="*,Auto"
+                            ColumnSpacing="12"
+                            Background="Transparent"
+                            ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.AutoSleepDisplayGuardTooltip}">
+                            <TextBlock
+                                Grid.Column="0"
+                                Text="Display off after"
+                                FontSize="12.5"
+                                Foreground="{DynamicResource TextSecondaryBrush}"
+                                TextWrapping="Wrap"
+                                VerticalAlignment="Center" />
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                <TextBox Theme="{StaticResource ValueTextBox}" Width="68" Text="{Binding DisplayIdleMinutes}" />
+                                <TextBlock Classes="control-label" Width="26" Text="min" />
+                            </StackPanel>
+                        </Grid>
+
+                        <Border Classes="divider" />
+
+                        <StackPanel Spacing="5">
+                            <TextBlock Classes="control-label" Text="Sleep Idle Filter" />
+                            <ComboBox
+                                HorizontalAlignment="Stretch"
+                                ItemsSource="{Binding InputFilterChoices}"
+                                SelectedValue="{Binding SleepIdleFilter}"
+                                SelectedValueBinding="{ReflectionBinding Value}"
+                                ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.AutoSleepSleepGuardTooltip}" />
+                        </StackPanel>
+
+                        <Grid
+                            ColumnDefinitions="*,Auto"
+                            ColumnSpacing="12"
+                            Background="Transparent"
+                            ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.AutoSleepSleepGuardTooltip}">
+                            <TextBlock
+                                Grid.Column="0"
+                                Text="Sleep trigger after"
+                                FontSize="12.5"
+                                Foreground="{DynamicResource TextSecondaryBrush}"
+                                TextWrapping="Wrap"
+                                VerticalAlignment="Center" />
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                <TextBox Theme="{StaticResource ValueTextBox}" Width="68" Text="{Binding SleepIdleMinutes}" />
+                                <TextBlock Classes="control-label" Width="26" Text="min" />
+                            </StackPanel>
+                        </Grid>
+
+                        <Border Classes="divider" />
+
+                        <StackPanel Spacing="5">
+                            <TextBlock Classes="control-label" Text="Completion Action" />
+                            <ComboBox
+                                HorizontalAlignment="Stretch"
+                                ItemsSource="{Binding SleepActionChoices}"
+                                SelectedValue="{Binding SleepAction}"
+                                SelectedValueBinding="{ReflectionBinding Value}"
+                                ToolTip.Tip="Power action executed after qualifying idle time and the warning countdown." />
+                        </StackPanel>
+
+                        <Grid
+                            ColumnDefinitions="*,Auto"
+                            ColumnSpacing="12"
+                            Background="Transparent"
+                            ToolTip.Tip="Seconds to show a cancelable pre-sleep countdown before putting the PC to sleep.">
+                            <TextBlock
+                                Grid.Column="0"
+                                Text="Pre-sleep warning countdown"
+                                FontSize="12.5"
+                                Foreground="{DynamicResource TextSecondaryBrush}"
+                                TextWrapping="Wrap"
+                                VerticalAlignment="Center" />
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                <TextBox Theme="{StaticResource ValueTextBox}" Width="68" Text="{Binding PreSleepWarningSeconds}" />
+                                <TextBlock Classes="control-label" Width="26" Text="sec" />
+                            </StackPanel>
+                        </Grid>
+                    </StackPanel>
+                </Border>
+
+                <!-- Right Card: Media, Controller, Game & RDP Safety -->
+                <Border
+                    Grid.Column="2"
+                    Classes="card"
+                    Padding="16,14"
+                    Classes.paused-section="{Binding !AreManualRulesEnabled}">
+                    <StackPanel Spacing="12">
+                        <TextBlock Classes="card-title" Text="Media, Controller, Game &amp; RDP Safety" />
+
+                        <controls:SettingRowControl
+                            Title="Pause display-off &amp; sleep during audible audio playback (WASAPI)"
+                            IsChecked="{Binding PauseDuringAudioPlayback}"
+                            ToggleToolTip="{x:Static svc:PlainEnglishTooltips.PauseDuringAudioTooltip}" />
+
+                        <Grid
+                            ColumnDefinitions="*,Auto"
+                            ColumnSpacing="12"
+                            Background="Transparent"
+                            ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.AudioGraceHoldTooltip}">
+                            <TextBlock
+                                Grid.Column="0"
+                                Text="Audio grace hold after sound stops"
+                                FontSize="12.5"
+                                Foreground="{DynamicResource TextSecondaryBrush}"
+                                TextWrapping="Wrap"
+                                VerticalAlignment="Center" />
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                <TextBox Theme="{StaticResource ValueTextBox}" Width="68" Text="{Binding AudioGraceHoldSeconds}" />
+                                <TextBlock Classes="control-label" Width="26" Text="sec" />
+                            </StackPanel>
+                        </Grid>
+
+                        <Border Classes="divider" />
+
+                        <controls:SettingRowControl
+                            Title="Pause during fullscreen apps and videos"
+                            IsChecked="{Binding PauseDuringFullscreenApp}"
+                            ToggleToolTip="{x:Static svc:PlainEnglishTooltips.PauseDuringFullscreenTooltip}" />
+
+                        <Border Classes="divider" />
+
+                        <controls:SettingRowControl
+                            Title="Respect active Windows power requests"
+                            Description="Honors active power requests that are not ignored or overridden."
+                            IsChecked="{Binding RespectActivePowerRequests}"
+                            ToggleToolTip="{x:Static svc:PlainEnglishTooltips.RespectActiveRequestsTooltip}" />
+
+                        <Border Classes="divider" />
+
+                        <controls:SettingRowControl
+                            Title="Count XInput gamepad &amp; controller activity as user input"
+                            IsChecked="{Binding RespectXInputControllers}"
+                            ToggleToolTip="{x:Static svc:PlainEnglishTooltips.XInputControllerTooltip}" />
+
+                        <Grid
+                            ColumnDefinitions="*,Auto"
+                            ColumnSpacing="12"
+                            Background="Transparent"
+                            ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.MouseJitterTooltip}">
+                            <TextBlock
+                                Grid.Column="0"
+                                Text="Mouse jitter tolerance"
+                                FontSize="12.5"
+                                Foreground="{DynamicResource TextSecondaryBrush}"
+                                TextWrapping="Wrap"
+                                VerticalAlignment="Center" />
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                <TextBox Theme="{StaticResource ValueTextBox}" Width="68" Text="{Binding MouseJitterTolerancePx}" />
+                                <TextBlock Classes="control-label" Width="26" Text="px" />
+                            </StackPanel>
+                        </Grid>
+
+                        <Border Classes="divider" />
+
+                        <controls:SettingRowControl
+                            Title="Pause during detected games"
+                            Description="Game Bar, Steam, Epic, GOG, EA, Ubisoft, Riot &amp; Xbox libraries"
+                            IsChecked="{Binding EnableGameDetection}"
+                            ToggleToolTip="{x:Static svc:PlainEnglishTooltips.GameDetectionTooltip}" />
+
+                        <Border Classes="divider" />
+
+                        <controls:SettingRowControl
+                            Title="Unattended game menu fallback"
+                            IsChecked="{Binding EnableUnattendedGameFallback}"
+                            ToggleToolTip="{x:Static svc:PlainEnglishTooltips.UnattendedGameFallbackTooltip}" />
+
+                        <Grid
+                            ColumnDefinitions="*,Auto"
+                            ColumnSpacing="12"
+                            Background="Transparent"
+                            ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.UnattendedGameFallbackTooltip}">
+                            <TextBlock
+                                Grid.Column="0"
+                                Text="Menu idle threshold"
+                                FontSize="12.5"
+                                Foreground="{DynamicResource TextSecondaryBrush}"
+                                TextWrapping="Wrap"
+                                VerticalAlignment="Center" />
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                <TextBox Theme="{StaticResource ValueTextBox}" Width="68" Text="{Binding UnattendedGameFallbackMinutes}" />
+                                <TextBlock Classes="control-label" Width="26" Text="min" />
+                            </StackPanel>
+                        </Grid>
+
+                        <Grid
+                            ColumnDefinitions="*,Auto"
+                            ColumnSpacing="12"
+                            Background="Transparent"
+                            ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.GameAltTabGraceTooltip}">
+                            <TextBlock
+                                Grid.Column="0"
+                                Text="Alt-Tab game grace hold"
+                                FontSize="12.5"
+                                Foreground="{DynamicResource TextSecondaryBrush}"
+                                TextWrapping="Wrap"
+                                VerticalAlignment="Center" />
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                <TextBox Theme="{StaticResource ValueTextBox}" Width="68" Text="{Binding GameAltTabGraceSeconds}" />
+                                <TextBlock Classes="control-label" Width="26" Text="sec" />
+                            </StackPanel>
+                        </Grid>
+
+                        <Border Classes="divider" />
+
+                        <controls:SettingRowControl
+                            Title="Protect active Windows Remote Desktop (RDP) sessions"
+                            IsChecked="{Binding RespectActiveRdpSession}"
+                            ToggleToolTip="{x:Static svc:PlainEnglishTooltips.RdpAwarenessTooltip}" />
+
+                        <Grid
+                            ColumnDefinitions="*,Auto"
+                            ColumnSpacing="12"
+                            Background="Transparent"
+                            ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.RdpIdleFallbackTooltip}">
+                            <StackPanel Grid.Column="0" Spacing="1" VerticalAlignment="Center">
+                                <TextBlock
+                                    Text="Connected idle RDP fallback"
+                                    FontSize="12.5"
+                                    Foreground="{DynamicResource TextSecondaryBrush}"
+                                    TextWrapping="Wrap" />
+                                <TextBlock
+                                    Text="0 = never sleep while connected"
+                                    FontSize="11.5"
+                                    Foreground="{DynamicResource TextMutedBrush}"
+                                    TextWrapping="Wrap" />
+                            </StackPanel>
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                <TextBox Theme="{StaticResource ValueTextBox}" Width="68" Text="{Binding RdpIdleFallbackMinutes}" />
+                                <TextBlock Classes="control-label" Width="26" Text="min" />
+                            </StackPanel>
+                        </Grid>
+                    </StackPanel>
+                </Border>
+            </Grid>
+
+            <!-- Bottom Cards: Structured Live Telemetry + Power Plan Auto-Switch -->
+            <Grid ColumnDefinitions="*,14,*">
+                <!-- Left Card: Structured Key-Value Telemetry -->
+                <Border Grid.Column="0" Classes="card" Padding="16,14">
+                    <StackPanel Spacing="12">
+                        <TextBlock Classes="card-title" Text="Live Input &amp; Media Telemetry" />
+
+                        <StackPanel Spacing="3" Background="Transparent" ToolTip.Tip="Live keyboard and mouse inactivity durations plus recent cursor movement distance.">
+                            <TextBlock
+                                Text="KEYBOARD / MOUSE IDLE"
+                                FontSize="10.5"
+                                FontWeight="SemiBold"
+                                Foreground="{DynamicResource TextMutedBrush}" />
+                            <TextBlock
+                                Classes="tnum"
+                                Text="{Binding LiveInputStatusText}"
+                                FontSize="12.5"
+                                Foreground="{DynamicResource TextPrimaryBrush}"
+                                TextWrapping="Wrap" />
+                        </StackPanel>
+
+                        <Border Classes="divider" />
+
+                        <StackPanel Spacing="3" Background="Transparent" ToolTip.Tip="Live XInput gamepad / controller connection and inactivity state.">
+                            <TextBlock
+                                Text="CONTROLLER"
+                                FontSize="10.5"
+                                FontWeight="SemiBold"
+                                Foreground="{DynamicResource TextMutedBrush}" />
+                            <TextBlock
+                                Classes="tnum"
+                                Text="{Binding LiveControllerStatusText}"
+                                FontSize="12.5"
+                                Foreground="{DynamicResource TextSecondaryBrush}"
+                                TextWrapping="Wrap" />
+                        </StackPanel>
+
+                        <Border Classes="divider" />
+
+                        <StackPanel Spacing="3" Background="Transparent" ToolTip.Tip="Live WASAPI audio sessions, fullscreen video/apps, and external Windows power requests currently pausing idle timers.">
+                            <TextBlock
+                                Text="MEDIA / FULLSCREEN"
+                                FontSize="10.5"
+                                FontWeight="SemiBold"
+                                Foreground="{DynamicResource TextMutedBrush}" />
+                            <TextBlock
+                                Text="{Binding LiveMediaStatusText}"
+                                FontSize="12.5"
+                                Foreground="{DynamicResource AccentTextBrush}"
+                                TextWrapping="Wrap" />
+                        </StackPanel>
+
+                        <Border Classes="divider" />
+
+                        <StackPanel Spacing="3" Background="Transparent" ToolTip.Tip="Live detected foreground/active games and Windows Remote Desktop sessions.">
+                            <TextBlock
+                                Text="GAME / RDP"
+                                FontSize="10.5"
+                                FontWeight="SemiBold"
+                                Foreground="{DynamicResource TextMutedBrush}" />
+                            <TextBlock
+                                Text="{Binding LiveGameAndRdpStatusText}"
+                                FontSize="12.5"
+                                Foreground="{DynamicResource StatusOkBrush}"
+                                TextWrapping="Wrap" />
+                        </StackPanel>
+                    </StackPanel>
+                </Border>
+
+                <!-- Right Card: Power Plan Auto-Switch -->
+                <Border
+                    Grid.Column="2"
+                    Classes="card"
+                    Padding="16,14"
+                    IsEnabled="{Binding AreManualRulesEnabled}"
+                    Classes.paused-section="{Binding !AreManualRulesEnabled}">
+                    <StackPanel Spacing="12">
+                        <controls:SettingRowControl
+                            Title="Auto-switch Windows Power Plan on idle"
+                            IsChecked="{Binding AutoPowerPlanSwitchEnabled}"
+                            ToggleToolTip="{x:Static svc:PlainEnglishTooltips.AutoPowerPlanSwitcherTooltip}" />
+
+                        <Border Classes="divider" />
+
+                        <StackPanel Spacing="5">
+                            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                                <TextBlock Grid.Column="0" Classes="control-label" Text="Active Plan" />
+                                <Button
+                                    Grid.Column="1"
+                                    Theme="{StaticResource GhostButton}"
+                                    Content="Refresh Plans"
+                                    Command="{Binding RefreshPowerPlansCommand}"
+                                    ToolTip.Tip="Re-query available Windows power plans." />
+                            </Grid>
+                            <ComboBox
+                                HorizontalAlignment="Stretch"
+                                ItemsSource="{Binding AvailablePowerPlans}"
+                                SelectedValue="{Binding SelectedActivePlanGuid}"
+                                SelectedValueBinding="{ReflectionBinding GuidString}"
+                                ToolTip.Tip="Power plan activated when you return and use keyboard, mouse, or controller." />
+                        </StackPanel>
+
+                        <StackPanel Spacing="5">
+                            <TextBlock Classes="control-label" Text="Idle Plan" />
+                            <ComboBox
+                                HorizontalAlignment="Stretch"
+                                ItemsSource="{Binding AvailablePowerPlans}"
+                                SelectedValue="{Binding SelectedIdlePlanGuid}"
+                                SelectedValueBinding="{ReflectionBinding GuidString}"
+                                ToolTip.Tip="Lower-power plan activated once the PC stays idle for the configured duration." />
+                        </StackPanel>
+
+                        <Grid
+                            ColumnDefinitions="*,Auto"
+                            ColumnSpacing="12"
+                            Background="Transparent"
+                            ToolTip.Tip="Minutes of inactivity before switching from the Active Plan to the Idle Plan.">
+                            <TextBlock
+                                Grid.Column="0"
+                                Text="Switch after idle"
+                                FontSize="12.5"
+                                Foreground="{DynamicResource TextSecondaryBrush}"
+                                TextWrapping="Wrap"
+                                VerticalAlignment="Center" />
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                <TextBox Theme="{StaticResource ValueTextBox}" Width="68" Text="{Binding PowerPlanIdleMinutes}" />
+                                <TextBlock Classes="control-label" Width="26" Text="min" />
+                            </StackPanel>
+                        </Grid>
+
+                        <Border Classes="divider" />
+
+                        <controls:SettingRowControl
+                            Title="Restore previous active power plan when Auto-Sleep Guard stops"
+                            IsChecked="{Binding RestorePreviousPlanOnDisarm}"
+                            ToggleToolTip="Automatically restore the original Windows power plan if WakeGuard switched plans while armed." />
+                    </StackPanel>
+                </Border>
+            </Grid>
+
+            <!-- Windows System Shortcuts Footer Utility Bar -->
+            <Border Classes="card" Padding="16,10">
+                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                    <TextBlock
+                        Grid.Column="0"
+                        Text="Windows System Shortcuts"
+                        FontSize="12.5"
+                        FontWeight="SemiBold"
+                        Foreground="{DynamicResource TextMutedBrush}"
+                        VerticalAlignment="Center" />
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                        <Button
+                            Theme="{StaticResource GhostButton}"
+                            Content="Power Options"
+                            Command="{Binding OpenPowerOptionsCommand}"
+                            ToolTip.Tip="Open classic Windows Control Panel Power Options (powercfg.cpl)." />
+                        <Button
+                            Theme="{StaticResource GhostButton}"
+                            Content="Display Settings"
+                            Command="{Binding OpenDisplaySettingsCommand}"
+                            ToolTip.Tip="Open Windows Display Settings." />
+                        <Button
+                            Theme="{StaticResource GhostButton}"
+                            Content="Task Manager"
+                            Command="{Binding OpenTaskManagerCommand}"
+                            ToolTip.Tip="Open Windows Task Manager." />
+                    </StackPanel>
+                </Grid>
+            </Border>
+
+            <!-- Collapsible Technical Details (Default Closed) -->
+            <Border Classes="card" Padding="16,14" IsVisible="{Binding IsDetailPanelVisible}">
+                <StackPanel Spacing="10">
+                    <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="4">
+                        <TextBlock
+                            Grid.Column="0"
+                            Classes="card-title"
+                            Text="Technical Details — Auto-Sleep Rules &amp; Media Safety"
+                            VerticalAlignment="Center" />
+                        <Button
+                            Grid.Column="1"
+                            Theme="{StaticResource GhostButton}"
+                            Content="Copy"
+                            Command="{Binding CopyTechnicalDetailsCommand}" />
+                        <Button
+                            Grid.Column="2"
+                            Theme="{StaticResource IconButton}"
+                            Width="26"
+                            Height="26"
+                            Content="&#x2715;"
+                            Command="{Binding CloseDetailsCommand}"
+                            ToolTip.Tip="Close technical details" />
+                    </Grid>
+                    <TextBox
+                        Theme="{StaticResource MonospacePreviewBox}"
+                        Text="{Binding TechnicalDetailsText, Mode=OneWay}"
+                        Padding="10,8,16,8"
+                        MinHeight="150"
+                        MaxHeight="280" />
+                </StackPanel>
+            </Border>
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>

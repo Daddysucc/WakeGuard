@@ -1,0 +1,226 @@
+using Avalonia.Threading;
+using WakeGuard.Core.Models;
+using WakeGuard.Core.Services;
+using WakeGuard.Core.Storage;
+
+namespace WakeGuard.App.Services;
+
+/// <summary>
+/// Background 1-second timer wrapper around <see cref="SleepControlCoordinator"/>.
+/// Runs telemetry sampling and evaluation off the UI thread even while MainWindow is hidden in the tray.
+/// </summary>
+public sealed class SleepControlService : IDisposable
+{
+    private readonly SleepControlCoordinator _coordinator;
+    private readonly ISystemTelemetryProvider _telemetry;
+    private readonly CancellationTokenSource _cts = new();
+    private Task? _loopTask;
+    private bool _disposed;
+
+    public SleepControlService(
+        SleepControlConfigStore configStore,
+        WakeGuardStore store,
+        ISystemTelemetryProvider telemetry,
+        ISystemPowerController powerController,
+        Func<bool> _,
+        Func<IReadOnlyList<ExternalRequestInfo>> externalRequestsProvider,
+        Func<ActivePowerPlanInfo?> activePlanProvider,
+        Func<PowerActionCountdownRequest, Task<CountdownOutcome>>? countdownPrompter = null,
+        Action? onChangeLogMutated = null,
+        ISystemMitigationController? mitigationController = null,
+        Func<LastWakeInfo?>? lastWakeProvider = null,
+        Func<CancellationToken, Task<IReadOnlyList<ExternalRequestInfo>>>? freshExternalRequestsRefresher = null)
+    {
+        _telemetry = telemetry;
+        _coordinator = new SleepControlCoordinator(
+            configStore,
+            store,
+            telemetry,
+            powerController,
+            externalRequestsProvider,
+            activePlanProvider,
+            countdownPrompter,
+            onChangeLogMutated,
+            initialNowUtc: null,
+            mitigationController: mitigationController,
+            lastWakeProvider: lastWakeProvider,
+            freshExternalRequestsRefresher: freshExternalRequestsRefresher);
+
+        _coordinator.StateChanged += (_, s) => StateChanged?.Invoke(this, s);
+    }
+
+    public SleepControlSettings Settings => _coordinator.Settings;
+    public SleepControlLiveState? LatestState => _coordinator.LatestState;
+    public bool IsKeepAwakeActive => _coordinator.IsKeepAwakeActive;
+    public bool IsHoldingWakeLock => _coordinator.IsHoldingWakeLock;
+    public bool IsHibernateAvailable => _coordinator.IsHibernateAvailable;
+    public bool IsModernStandbyS0ix => _coordinator.IsModernStandbyS0ix;
+
+    public bool PollMediaPreview
+    {
+        get => _coordinator.PollMediaPreview;
+        set => _coordinator.PollMediaPreview = value;
+    }
+
+    public bool PollHeuristicPreview
+    {
+        get => _coordinator.PollHeuristicPreview;
+        set => _coordinator.PollHeuristicPreview = value;
+    }
+
+    public event EventHandler<SleepControlLiveState>? StateChanged;
+
+    public void StartLoop()
+    {
+        if (_loopTask is not null || _disposed)
+        {
+            return;
+        }
+
+        _loopTask = Task.Run(() => RunLoopAsync(_cts.Token));
+    }
+
+    private async Task RunLoopAsync(CancellationToken ct)
+    {
+        try
+        {
+            await TickAsync(DateTimeOffset.UtcNow).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Keep background loop resilient on startup tick
+        }
+
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
+        try
+        {
+            while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
+            {
+                if (!_coordinator.IsPromptOpen)
+                {
+                    await TickAsync(DateTimeOffset.UtcNow).ConfigureAwait(false);
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Normal shutdown
+        }
+    }
+
+    private void ScheduleImmediateTick() =>
+        _ = Task.Run(() => TickAsync(DateTimeOffset.UtcNow));
+
+    public void NotifySystemSuspending() =>
+        _coordinator.NotifySystemSuspending();
+
+    public void NotifySystemWakeDetected() =>
+        _coordinator.NotifySystemWakeDetected();
+
+    public void NotifySystemResumed(LastWakeInfo? wakeInfo = null) =>
+        _coordinator.NotifySystemResumed(null, wakeInfo);
+
+    public async Task<bool> UndoHeuristicMitigationAsync(string mitigationId)
+    {
+        var ok = await _coordinator.UndoHeuristicMitigationAsync(mitigationId).ConfigureAwait(false);
+        ScheduleImmediateTick();
+        return ok;
+    }
+
+    public async Task<bool> ProbeHeuristicMitigationNowAsync(string mitigationId)
+    {
+        var ok = await _coordinator.ProbeHeuristicMitigationNowAsync(mitigationId).ConfigureAwait(false);
+        ScheduleImmediateTick();
+        return ok;
+    }
+
+    public async Task<bool> AlwaysAllowHeuristicTargetAsync(string targetOrMitigationId)
+    {
+        var ok = await _coordinator.AlwaysAllowHeuristicTargetAsync(targetOrMitigationId).ConfigureAwait(false);
+        ScheduleImmediateTick();
+        return ok;
+    }
+
+    public void SetMode(SleepControlMode mode, ChangeInitiator initiator = ChangeInitiator.User, string? reason = null)
+    {
+        _coordinator.SetMode(mode, initiator, reason);
+        ScheduleImmediateTick();
+    }
+
+    public void StartKeepAwake(int? presetDurationMinutes, ChangeInitiator initiator = ChangeInitiator.User, string? reason = null)
+    {
+        _coordinator.StartKeepAwake(presetDurationMinutes, initiator, reason);
+        ScheduleImmediateTick();
+    }
+
+    public void ExtendKeepAwakeTimer(int addMinutes)
+    {
+        _coordinator.ExtendKeepAwakeTimer(addMinutes);
+        ScheduleImmediateTick();
+    }
+
+    public void DelayAutoSleep(int addMinutes)
+    {
+        _coordinator.DelayAutoSleep(addMinutes);
+        ScheduleImmediateTick();
+    }
+
+    public void DelayHeuristic(int addMinutes)
+    {
+        _coordinator.DelayHeuristic(addMinutes);
+        ScheduleImmediateTick();
+    }
+
+    public void ResetHeuristicBaseline()
+    {
+        _coordinator.ResetHeuristicBaseline();
+        ScheduleImmediateTick();
+    }
+
+    public bool RemoveAlwaysAllowedKey(string? canonicalKey, string? canonicalName)
+    {
+        var removed = _coordinator.RemoveAlwaysAllowedKey(canonicalKey, canonicalName);
+        if (removed)
+        {
+            ScheduleImmediateTick();
+        }
+        return removed;
+    }
+
+    public void UpdateSettings(Action<SleepControlSettings> mutator, bool resetKeepAwakeTimerIfRunning = false)
+    {
+        _coordinator.UpdateSettings(mutator, resetKeepAwakeTimerIfRunning);
+        ScheduleImmediateTick();
+    }
+
+    public IReadOnlyList<string> GetNetworkAdapterNames() => _coordinator.GetNetworkAdapterNames();
+    public IReadOnlyList<string> GetRunningProcessNames() => _coordinator.GetRunningProcessNames();
+
+    public Task<bool> ExecuteQuickPowerActionAsync(
+        PowerCompletionAction action,
+        ChangeInitiator initiator = ChangeInitiator.User,
+        DateTimeOffset? nowOverrideUtc = null) =>
+        _coordinator.ExecuteQuickPowerActionAsync(action, initiator, nowOverrideUtc);
+
+    public Task<SleepControlLiveState> TickAsync(DateTimeOffset nowUtc) =>
+        _coordinator.TickAsync(nowUtc);
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        _cts.Cancel();
+        try { _loopTask?.Wait(TimeSpan.FromSeconds(2)); } catch { }
+        _cts.Dispose();
+
+        _coordinator.Dispose();
+        if (_telemetry is IDisposable dispTelemetry)
+        {
+            try { dispTelemetry.Dispose(); } catch { }
+        }
+    }
+}

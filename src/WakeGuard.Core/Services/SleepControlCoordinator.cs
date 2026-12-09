@@ -1,0 +1,1774 @@
+using WakeGuard.Core.Models;
+using WakeGuard.Core.Storage;
+
+namespace WakeGuard.Core.Services;
+
+public enum CountdownOutcome
+{
+    Confirmed = 0,
+    Cancelled = 1,
+    Delayed = 2
+}
+
+public sealed record PowerActionCountdownRequest(
+    string Headline,
+    string ActionLabel,
+    string Reason,
+    int CountdownSeconds,
+    bool AllowDelay);
+
+public sealed record SleepControlLiveState(
+    SleepControlMode Mode,
+    SleepControlSettings Settings,
+    SystemTelemetrySnapshot Telemetry,
+    KeepAwakeEvaluationResult? KeepAwakeEval,
+    AutoSleepEvaluationResult? AutoSleepEval,
+    HeuristicEvaluationResult? HeuristicEval,
+    string ExecutionStateSummary,
+    bool IsShutdownBlockActive,
+    string? ShutdownBlockReason,
+    string LastCommandText,
+    string KeepAwakeTechnicalDetails,
+    string AutoSleepTechnicalDetails,
+    string HeuristicTechnicalDetails);
+
+/// <summary>
+/// Core UI-independent state machine coordinating Keep Awake holds, Auto-Sleep Guard
+/// (with media/video playback protection), startup/wake auto-activation, safe Quick Power Actions,
+/// and full append-only SQLite <c>change_log</c> auditing.
+/// </summary>
+public sealed class SleepControlCoordinator : IDisposable
+{
+    private readonly SleepControlConfigStore _configStore;
+    private readonly WakeGuardStore _store;
+    private readonly ISystemTelemetryProvider _telemetry;
+    private readonly ISystemPowerController _powerController;
+    private readonly ISystemMitigationController? _mitigationController;
+    private readonly Func<LastWakeInfo?>? _lastWakeProvider;
+    private readonly Func<CancellationToken, Task<IReadOnlyList<ExternalRequestInfo>>>? _freshExternalRequestsRefresher;
+    private readonly Func<IReadOnlyList<ExternalRequestInfo>> _externalRequestsProvider;
+    private readonly Func<ActivePowerPlanInfo?> _activePlanProvider;
+    private readonly Func<PowerActionCountdownRequest, Task<CountdownOutcome>>? _countdownPrompter;
+    private readonly Action? _onChangeLogMutated;
+
+    private readonly KeepAwakeRuleEvaluator _keepAwakeEvaluator = new();
+    private readonly AutoSleepEvaluator _autoSleepEvaluator = new();
+    private readonly HeuristicBaselineTracker _baselineTracker;
+    private readonly HeuristicAutoSleepEvaluator _heuristicEvaluator;
+    private readonly SemaphoreSlim _tickLock = new(1, 1);
+
+    private (bool Sleep, bool Display, bool Shutdown)? _appliedHoldSignature;
+    private Guid? _planBeforeAutoSleepSwitch;
+    private string _lastCommandText = "None (Monitor Only)";
+    private bool _isHeuristicHoldingAwake;
+    private DateTimeOffset _lastBaselinePersistUtc = DateTimeOffset.MinValue;
+    private DateTimeOffset? _lastSuspendUtc;
+    private DateTimeOffset? _lastResumeHandledUtc;
+    private volatile bool _isPromptOpen;
+    private bool _disposed;
+
+    public SleepControlCoordinator(
+        SleepControlConfigStore configStore,
+        WakeGuardStore store,
+        ISystemTelemetryProvider telemetry,
+        ISystemPowerController powerController,
+        Func<IReadOnlyList<ExternalRequestInfo>> externalRequestsProvider,
+        Func<ActivePowerPlanInfo?> activePlanProvider,
+        Func<PowerActionCountdownRequest, Task<CountdownOutcome>>? countdownPrompter = null,
+        Action? onChangeLogMutated = null,
+        DateTimeOffset? initialNowUtc = null,
+        ISystemMitigationController? mitigationController = null,
+        Func<LastWakeInfo?>? lastWakeProvider = null,
+        Func<CancellationToken, Task<IReadOnlyList<ExternalRequestInfo>>>? freshExternalRequestsRefresher = null)
+    {
+        _configStore = configStore;
+        _store = store;
+        _telemetry = telemetry;
+        _powerController = powerController;
+        _mitigationController = mitigationController;
+        _lastWakeProvider = lastWakeProvider;
+        _freshExternalRequestsRefresher = freshExternalRequestsRefresher;
+        _externalRequestsProvider = externalRequestsProvider;
+        _activePlanProvider = activePlanProvider;
+        _countdownPrompter = countdownPrompter;
+        _onChangeLogMutated = onChangeLogMutated;
+
+        var now = initialNowUtc ?? DateTimeOffset.UtcNow;
+        Settings = _configStore.Load();
+        var loadedBaseline = _configStore.LoadHeuristicBaseline();
+        var priorSavedUtc = loadedBaseline?.LastSavedUtc ?? default;
+        _baselineTracker = new HeuristicBaselineTracker(loadedBaseline, now);
+        var mitigationState = _configStore.LoadHeuristicMitigations();
+        _heuristicEvaluator = new HeuristicAutoSleepEvaluator(_baselineTracker, mitigationState);
+        _lastBaselinePersistUtc = now;
+
+        if (loadedBaseline is not null
+            && Settings.Heuristic.EnableAdaptiveRoutineLearning
+            && priorSavedUtc != default)
+        {
+            var startupGapMinutes = _baselineTracker.ObserveOfflineOrSleepGap(priorSavedUtc, now);
+            if (startupGapMinutes > 0)
+            {
+                _configStore.SaveHeuristicBaseline(_baselineTracker.State, now);
+                AppendLog(
+                    ChangeActionType.HeuristicAdapted,
+                    target: "Heuristic routine learned offline/sleep gap",
+                    prev: priorSavedUtc.ToLocalTime().ToString("g"),
+                    next: $"+{startupGapMinutes:F0}m quiet",
+                    cmd: null,
+                    exitCode: null,
+                    succeeded: true,
+                    err: $"Recorded {startupGapMinutes:F0}m offline/sleep gap into learned daily routine ({_baselineTracker.FormatLearnedOffHoursSummary()}).",
+                    initiator: ChangeInitiator.System,
+                    nowUtc: now);
+            }
+        }
+
+        if (Settings.KeepAwake.StartupMode == StartupKeepAwakeMode.AutoStartKeepAwake)
+        {
+            StartKeepAwakeInternal(
+                Settings.KeepAwake.StartupDurationMinutes,
+                ChangeInitiator.System,
+                "Keep Awake auto-started on application launch",
+                now);
+        }
+        else if (Settings.KeepAwake.StartupMode == StartupKeepAwakeMode.RestoreHeuristic
+                 || Settings.Mode == SleepControlMode.Heuristic)
+        {
+            ArmHeuristicInternal(
+                ChangeInitiator.System,
+                Settings.KeepAwake.StartupMode == StartupKeepAwakeMode.RestoreHeuristic
+                    ? "Heuristic Auto-Sleep started on application launch"
+                    : "Heuristic Auto-Sleep restored from saved session mode",
+                now);
+        }
+        else if (Settings.Mode == SleepControlMode.KeepAwake)
+        {
+            Settings.Mode = SleepControlMode.MonitorOnly;
+            _configStore.Save(Settings, now);
+        }
+        else if (Settings.Mode == SleepControlMode.AutoSleep)
+        {
+            ArmAutoSleepInternal(
+                ChangeInitiator.System,
+                "Auto-Sleep Guard restored from saved session mode",
+                now);
+        }
+
+        ReconcileMitigationsOnStartup(now);
+    }
+
+    public SleepControlSettings Settings { get; }
+    public SleepControlLiveState? LatestState { get; private set; }
+    public bool IsKeepAwakeActive => Settings.Mode == SleepControlMode.KeepAwake;
+    public bool IsHoldingWakeLock => Settings.Mode == SleepControlMode.KeepAwake || _isHeuristicHoldingAwake;
+    public bool IsHibernateAvailable => _powerController.IsHibernateAvailable();
+    public bool IsModernStandbyS0ix => _powerController.IsModernStandbyS0ix();
+    public bool IsPromptOpen => _isPromptOpen;
+    public bool PollMediaPreview { get; set; }
+    public bool PollHeuristicPreview { get; set; }
+
+    public event EventHandler<SleepControlLiveState>? StateChanged;
+
+    public void NotifySystemSuspending(DateTimeOffset? nowOverrideUtc = null)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        var now = nowOverrideUtc ?? DateTimeOffset.UtcNow;
+        _lastSuspendUtc = now;
+        try
+        {
+            _configStore.SaveHeuristicBaseline(_baselineTracker.State, now);
+            _lastBaselinePersistUtc = now;
+        }
+        catch
+        {
+            // Best-effort baseline persist prior to sleep/hibernate
+        }
+    }
+
+    public void NotifySystemWakeDetected(DateTimeOffset? nowOverrideUtc = null)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        var now = nowOverrideUtc ?? DateTimeOffset.UtcNow;
+        HandleSystemWakeReset(now, wakeInfo: null);
+    }
+
+    public void NotifySystemResumed(DateTimeOffset? nowOverrideUtc = null, LastWakeInfo? wakeInfo = null)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        var now = nowOverrideUtc ?? DateTimeOffset.UtcNow;
+        var alreadyDetected = _lastResumeHandledUtc.HasValue
+            && (now - _lastResumeHandledUtc.Value) >= TimeSpan.Zero
+            && (now - _lastResumeHandledUtc.Value) < TimeSpan.FromSeconds(15);
+
+        if (alreadyDetected)
+        {
+            if (Settings.Mode == SleepControlMode.Heuristic)
+            {
+                _heuristicEvaluator.UpdatePostWakeSource(wakeInfo ?? _lastWakeProvider?.Invoke(), Settings.Heuristic);
+            }
+        }
+        else
+        {
+            HandleSystemWakeReset(now, wakeInfo);
+        }
+
+        if (!Settings.KeepAwake.AutoStartOnWake)
+        {
+            return;
+        }
+
+        if (Settings.Mode != SleepControlMode.KeepAwake)
+        {
+            StartKeepAwake(
+                Settings.KeepAwake.WakeDurationMinutes,
+                ChangeInitiator.System,
+                "Keep Awake auto-started on wake from sleep",
+                now);
+        }
+    }
+
+    private void HandleSystemWakeReset(DateTimeOffset now, LastWakeInfo? wakeInfo)
+    {
+        _telemetry.NotifySystemResumed();
+        _lastResumeHandledUtc = now;
+
+        if (Settings.Heuristic.EnableAdaptiveRoutineLearning)
+        {
+            var gapStart = _lastSuspendUtc
+                ?? (_baselineTracker.State.LastSavedUtc != default ? _baselineTracker.State.LastSavedUtc : DateTimeOffset.MinValue);
+            _lastSuspendUtc = null;
+            if (gapStart != DateTimeOffset.MinValue)
+            {
+                var resumeGapMinutes = _baselineTracker.ObserveOfflineOrSleepGap(gapStart, now);
+                if (resumeGapMinutes > 0)
+                {
+                    try
+                    {
+                        _configStore.SaveHeuristicBaseline(_baselineTracker.State, now);
+                        _lastBaselinePersistUtc = now;
+                    }
+                    catch
+                    {
+                        // Ignore persistence transient on resume
+                    }
+
+                    AppendLog(
+                        ChangeActionType.HeuristicAdapted,
+                        target: "Heuristic routine learned sleep gap",
+                        prev: gapStart.ToLocalTime().ToString("g"),
+                        next: $"+{resumeGapMinutes:F0}m sleep",
+                        cmd: null,
+                        exitCode: null,
+                        succeeded: true,
+                        err: $"Recorded {resumeGapMinutes:F0}m sleep/hibernate gap into learned daily routine ({_baselineTracker.FormatLearnedOffHoursSummary()}).",
+                        initiator: ChangeInitiator.System,
+                        nowUtc: now);
+                }
+            }
+        }
+        else
+        {
+            _lastSuspendUtc = null;
+        }
+
+        if (Settings.Mode == SleepControlMode.Heuristic)
+        {
+            var resolvedWake = wakeInfo ?? _lastWakeProvider?.Invoke();
+            _heuristicEvaluator.Reset(now);
+            _heuristicEvaluator.BeginPostWakeObservation(resolvedWake, now, Settings.Heuristic);
+        }
+        else if (Settings.Mode == SleepControlMode.AutoSleep)
+        {
+            _autoSleepEvaluator.Reset(now);
+        }
+    }
+
+    public void SetMode(
+        SleepControlMode mode,
+        ChangeInitiator initiator = ChangeInitiator.User,
+        string? reason = null,
+        DateTimeOffset? nowOverrideUtc = null)
+    {
+        var now = nowOverrideUtc ?? DateTimeOffset.UtcNow;
+        switch (mode)
+        {
+            case SleepControlMode.MonitorOnly:
+                ActivateMonitorOnlyInternal(initiator, reason ?? "Switched to Monitor Only mode", now);
+                break;
+            case SleepControlMode.KeepAwake:
+                StartKeepAwakeInternal(null, initiator, reason ?? "Keep Awake started by user", now);
+                break;
+            case SleepControlMode.AutoSleep:
+                ArmAutoSleepInternal(initiator, reason ?? "Auto-Sleep Guard armed by user", now);
+                break;
+            case SleepControlMode.Heuristic:
+                ArmHeuristicInternal(initiator, reason ?? "Heuristic Auto-Sleep armed by user", now);
+                break;
+        }
+    }
+
+    public void DelayHeuristic(int addMinutes, DateTimeOffset? nowOverrideUtc = null)
+    {
+        var now = nowOverrideUtc ?? DateTimeOffset.UtcNow;
+        _heuristicEvaluator.RecordUserCancelOrDelay(TimeSpan.FromMinutes(addMinutes), now);
+        AppendLog(
+            ChangeActionType.PowerActionCancelled,
+            target: $"Heuristic Auto-Sleep (+{addMinutes}m delay)",
+            prev: Settings.Mode.ToString(),
+            next: $"Delayed +{addMinutes}m",
+            cmd: null,
+            exitCode: null,
+            succeeded: true,
+            err: $"User delayed Heuristic Auto-Sleep by {addMinutes} minutes.",
+            initiator: ChangeInitiator.User,
+            nowUtc: now);
+    }
+
+    public void ResetHeuristicBaseline(DateTimeOffset? nowOverrideUtc = null)
+    {
+        var now = nowOverrideUtc ?? DateTimeOffset.UtcNow;
+        _baselineTracker.Reset(now);
+        _configStore.SaveHeuristicBaseline(_baselineTracker.State, now);
+        _lastBaselinePersistUtc = now;
+        AppendLog(
+            ChangeActionType.HeuristicAdapted,
+            target: "Reset Heuristic learned rolling baseline",
+            prev: "Learned baseline",
+            next: "Default (Warming Up)",
+            cmd: null,
+            exitCode: null,
+            succeeded: true,
+            err: "Cleared learned signal baselines and restored default weights.",
+            initiator: ChangeInitiator.User,
+            nowUtc: now);
+    }
+
+    public async Task<bool> UndoHeuristicMitigationAsync(string mitigationId, DateTimeOffset? nowOverrideUtc = null)
+    {
+        var now = nowOverrideUtc ?? DateTimeOffset.UtcNow;
+        var removed = _heuristicEvaluator.UndoMitigation(mitigationId);
+        if (removed is null)
+        {
+            return false;
+        }
+
+        var cmdRes = await RevertSystemMitigationAsync(removed).ConfigureAwait(false);
+        _configStore.SaveHeuristicMitigations(_heuristicEvaluator.Mitigations, now);
+
+        AppendLog(
+            ChangeActionType.HeuristicMitigationReverted,
+            target: $"Reverted mitigation for {removed.TargetName}",
+            prev: $"{removed.Kind} ({removed.State})",
+            next: "RevertedByUser",
+            cmd: cmdRes?.CommandText,
+            exitCode: cmdRes?.ExitCode,
+            succeeded: cmdRes?.Succeeded ?? true,
+            err: cmdRes?.ErrorMessage,
+            initiator: ChangeInitiator.User,
+            nowUtc: now);
+        return true;
+    }
+
+    public async Task<bool> ProbeHeuristicMitigationNowAsync(string mitigationId, DateTimeOffset? nowOverrideUtc = null)
+    {
+        var now = nowOverrideUtc ?? DateTimeOffset.UtcNow;
+        var rec = _heuristicEvaluator.StartProbeNow(mitigationId, now, Settings.Heuristic);
+        if (rec is null)
+        {
+            return false;
+        }
+
+        var cmdRes = await RevertSystemMitigationAsync(rec).ConfigureAwait(false);
+        _configStore.SaveHeuristicMitigations(_heuristicEvaluator.Mitigations, now);
+
+        AppendLog(
+            ChangeActionType.HeuristicProbeCompleted,
+            target: $"Started manual probe for {rec.TargetName}",
+            prev: "Active",
+            next: $"Probing ({Settings.Heuristic.MitigationProbeWindowMinutes}m)",
+            cmd: cmdRes?.CommandText,
+            exitCode: cmdRes?.ExitCode,
+            succeeded: cmdRes?.Succeeded ?? true,
+            err: cmdRes?.ErrorMessage,
+            initiator: ChangeInitiator.User,
+            nowUtc: now);
+        return true;
+    }
+
+    public async Task<bool> AlwaysAllowHeuristicTargetAsync(string mitigationIdOrKey, DateTimeOffset? nowOverrideUtc = null)
+    {
+        var now = nowOverrideUtc ?? DateTimeOffset.UtcNow;
+        var removed = _heuristicEvaluator.MarkAlwaysAllowed(mitigationIdOrKey);
+        if (removed.Count == 0)
+        {
+            var byId = _heuristicEvaluator.Mitigations.ActiveMitigations
+                .FirstOrDefault(m => string.Equals(m.MitigationId, mitigationIdOrKey, StringComparison.OrdinalIgnoreCase));
+            if (byId is not null)
+            {
+                removed = _heuristicEvaluator.MarkAlwaysAllowed(byId.CanonicalKey);
+            }
+        }
+
+        foreach (var r in removed)
+        {
+            var cmdRes = await RevertSystemMitigationAsync(r).ConfigureAwait(false);
+            if (!string.IsNullOrWhiteSpace(r.CanonicalKey))
+            {
+                var entity = _store.GetEntityByCanonicalKey(r.CanonicalKey, includeInstances: false);
+                if (entity is not null && entity.Status != EntityStatus.Allowed)
+                {
+                    var oldStatus = entity.Status;
+                    entity.Status = EntityStatus.Allowed;
+                    entity.IsManaged = true;
+                    entity.IsDrifted = false;
+                    entity.DesiredOverrideTypes = PowerRequestTypeFlags.None;
+                    _store.UpsertEntity(entity);
+                    AppendLog(
+                        ChangeActionType.EntityStatusChanged,
+                        target: $"{entity.CanonicalName} (Blockers & Overrides)",
+                        prev: oldStatus.ToString(),
+                        next: EntityStatus.Allowed.ToString(),
+                        cmd: null,
+                        exitCode: null,
+                        succeeded: true,
+                        err: null,
+                        initiator: ChangeInitiator.User,
+                        nowUtc: now);
+                }
+            }
+
+            AppendLog(
+                ChangeActionType.HeuristicMitigationReverted,
+                target: $"Always Allow enabled for {r.TargetName}",
+                prev: r.Kind.ToString(),
+                next: "AlwaysAllowed",
+                cmd: cmdRes?.CommandText,
+                exitCode: cmdRes?.ExitCode,
+                succeeded: cmdRes?.Succeeded ?? true,
+                err: cmdRes?.ErrorMessage,
+                initiator: ChangeInitiator.User,
+                nowUtc: now);
+        }
+
+        _configStore.SaveHeuristicMitigations(_heuristicEvaluator.Mitigations, now);
+        return removed.Count > 0;
+    }
+
+    public bool RemoveAlwaysAllowedKey(string? canonicalKey, string? canonicalName, DateTimeOffset? nowOverrideUtc = null)
+    {
+        var now = nowOverrideUtc ?? DateTimeOffset.UtcNow;
+        var changed = _heuristicEvaluator.RemoveAlwaysAllowedKey(canonicalKey, canonicalName);
+        if (changed)
+        {
+            _configStore.SaveHeuristicMitigations(_heuristicEvaluator.Mitigations, now);
+        }
+        return changed;
+    }
+
+    public void StartKeepAwake(
+        int? presetDurationMinutes,
+        ChangeInitiator initiator = ChangeInitiator.User,
+        string? reason = null,
+        DateTimeOffset? nowOverrideUtc = null)
+    {
+        var now = nowOverrideUtc ?? DateTimeOffset.UtcNow;
+        if (presetDurationMinutes is > 0)
+        {
+            Settings.KeepAwake.TimerEnabled = true;
+            Settings.KeepAwake.TimerKind = KeepAwakeTimerKind.Duration;
+            Settings.KeepAwake.TimerDurationMinutes = presetDurationMinutes.Value;
+        }
+        else if (presetDurationMinutes == 0)
+        {
+            Settings.KeepAwake.TimerEnabled = false;
+        }
+
+        StartKeepAwakeInternal(
+            presetDurationMinutes,
+            initiator,
+            reason ?? BuildKeepAwakeStartDescription(presetDurationMinutes),
+            now);
+    }
+
+    public void ExtendKeepAwakeTimer(int addMinutes, DateTimeOffset? nowOverrideUtc = null)
+    {
+        var now = nowOverrideUtc ?? DateTimeOffset.UtcNow;
+        Settings.KeepAwake.TimerEnabled = true;
+        Settings.KeepAwake.TimerKind = KeepAwakeTimerKind.Duration;
+        Settings.KeepAwake.TimerDurationMinutes = Math.Max(1, Settings.KeepAwake.TimerDurationMinutes + addMinutes);
+        _keepAwakeEvaluator.ExtendTimer(TimeSpan.FromMinutes(addMinutes), now);
+        _configStore.Save(Settings, now);
+    }
+
+    public void DelayAutoSleep(int addMinutes, DateTimeOffset? nowOverrideUtc = null)
+    {
+        var now = nowOverrideUtc ?? DateTimeOffset.UtcNow;
+        _autoSleepEvaluator.DelaySleep(TimeSpan.FromMinutes(addMinutes), now);
+        AppendLog(
+            ChangeActionType.PowerActionCancelled,
+            target: $"Auto-Sleep Guard (+{addMinutes}m delay)",
+            prev: Settings.Mode.ToString(),
+            next: $"Delayed +{addMinutes}m",
+            cmd: null,
+            exitCode: null,
+            succeeded: true,
+            err: $"User delayed Auto-Sleep by {addMinutes} minutes.",
+            initiator: ChangeInitiator.User,
+            nowUtc: now);
+    }
+
+    public void UpdateSettings(
+        Action<SleepControlSettings> mutator,
+        bool resetKeepAwakeTimerIfRunning = false,
+        DateTimeOffset? nowOverrideUtc = null)
+    {
+        var now = nowOverrideUtc ?? DateTimeOffset.UtcNow;
+        mutator(Settings);
+        _configStore.Save(Settings, now);
+
+        if (!Settings.Heuristic.EnableTemporarySystemMitigations)
+        {
+            TeardownTemporarySystemMitigationsSync(now, ChangeInitiator.User, "Temporary system mitigations disabled by user");
+            _configStore.SaveHeuristicMitigations(_heuristicEvaluator.Mitigations, now);
+        }
+
+        if (Settings.Mode == SleepControlMode.KeepAwake)
+        {
+            if (resetKeepAwakeTimerIfRunning)
+            {
+                _keepAwakeEvaluator.Reset(now, Settings.KeepAwake);
+            }
+            EnsureHoldApplied();
+        }
+    }
+
+    public IReadOnlyList<string> GetNetworkAdapterNames() => _telemetry.GetNetworkAdapterNames();
+    public IReadOnlyList<string> GetRunningProcessNames() => _telemetry.GetRunningProcessNames();
+
+    public async Task<bool> ExecuteQuickPowerActionAsync(
+        PowerCompletionAction action,
+        ChangeInitiator initiator = ChangeInitiator.User,
+        DateTimeOffset? nowOverrideUtc = null)
+    {
+        var now = nowOverrideUtc ?? DateTimeOffset.UtcNow;
+
+        var needsRelease = Settings.Mode == SleepControlMode.KeepAwake || _isHeuristicHoldingAwake;
+        if (needsRelease)
+        {
+            ActivateMonitorOnlyInternal(initiator, $"Released {Settings.Mode} before {action}", now);
+        }
+        else
+        {
+            _powerController.ClearKeepAwakeHold();
+        }
+
+        var needsConfirmation = action is PowerCompletionAction.Sleep
+            or PowerCompletionAction.Hibernate
+            or PowerCompletionAction.ShutDown
+            or PowerCompletionAction.Restart
+            or PowerCompletionAction.LogOff;
+
+        if (needsConfirmation && _countdownPrompter is not null)
+        {
+            var outcome = await PromptUserAsync(new PowerActionCountdownRequest(
+                Headline: $"{FormatActionVerb(action)} Confirmation",
+                ActionLabel: FormatActionVerb(action),
+                Reason: "Quick Power Action requested. Keep Awake holds have been released.",
+                CountdownSeconds: Math.Clamp(Settings.PowerActionCountdownSeconds, 3, 60),
+                AllowDelay: false)).ConfigureAwait(false);
+
+            if (outcome != CountdownOutcome.Confirmed)
+            {
+                AppendLog(
+                    ChangeActionType.PowerActionCancelled,
+                    target: $"Quick action: {action}",
+                    prev: Settings.Mode.ToString(),
+                    next: "Cancelled",
+                    cmd: null,
+                    exitCode: null,
+                    succeeded: true,
+                    err: "Cancelled by user during countdown.",
+                    initiator: initiator,
+                    nowUtc: now);
+                await TickAsync(now).ConfigureAwait(false);
+                return false;
+            }
+        }
+
+        var result = _powerController.ExecutePowerAction(action);
+        _lastCommandText = result.CommandText;
+        AppendLog(
+            ChangeActionType.PowerActionExecuted,
+            target: $"Quick action: {action}",
+            prev: null,
+            next: action.ToString(),
+            cmd: result.CommandText,
+            exitCode: result.ExitCode,
+            succeeded: result.Succeeded,
+            err: result.ErrorMessage,
+            initiator: initiator,
+            nowUtc: now);
+
+        await TickAsync(now).ConfigureAwait(false);
+        return result.Succeeded;
+    }
+
+    public async Task<SleepControlLiveState> TickAsync(DateTimeOffset nowUtc)
+    {
+        if (_disposed || _isPromptOpen)
+        {
+            return LatestState!;
+        }
+
+        if (!await _tickLock.WaitAsync(0).ConfigureAwait(false))
+        {
+            return LatestState!;
+        }
+
+        try
+        {
+            if (Settings.Mode == SleepControlMode.KeepAwake)
+            {
+                EnsureHoldApplied();
+            }
+
+            var extReqs = _externalRequestsProvider();
+            var activePlan = _activePlanProvider();
+            var pollAudio = Settings.Mode is SleepControlMode.AutoSleep or SleepControlMode.Heuristic || PollMediaPreview || PollHeuristicPreview;
+            var pollFs = Settings.Mode is SleepControlMode.AutoSleep or SleepControlMode.Heuristic || PollMediaPreview || PollHeuristicPreview;
+            var pollResources = Settings.Mode == SleepControlMode.Heuristic || PollHeuristicPreview;
+            var pollGame = Settings.Mode is SleepControlMode.AutoSleep or SleepControlMode.Heuristic || PollMediaPreview || PollHeuristicPreview;
+            var pollRdp = Settings.Mode is SleepControlMode.AutoSleep or SleepControlMode.Heuristic || PollMediaPreview || PollHeuristicPreview;
+
+            var jitterPx = Settings.Mode == SleepControlMode.Heuristic
+                ? Settings.Heuristic.MouseJitterTolerancePx
+                : Settings.AutoSleep.MouseJitterTolerancePx;
+            var altTabGraceSec = Settings.Mode == SleepControlMode.Heuristic
+                ? Settings.Heuristic.GameAltTabGraceSeconds
+                : Settings.AutoSleep.GameAltTabGraceSeconds;
+
+            var telemetry = _telemetry.Sample(
+                mouseJitterTolerancePx: jitterPx,
+                pollXInput: Settings.Mode == SleepControlMode.Heuristic || Settings.AutoSleep.RespectXInputControllers,
+                includeProcesses: Settings.Mode == SleepControlMode.KeepAwake && Settings.KeepAwake.ProcessRuleEnabled,
+                pollAudioPlayback: pollAudio,
+                pollFullscreen: pollFs,
+                pollSystemResources: pollResources,
+                activeExternalRequests: extReqs,
+                activePlan: activePlan,
+                pollGameDetection: pollGame,
+                gameFilters: Settings.GameFilters,
+                gameAltTabGraceSeconds: altTabGraceSec,
+                pollRemoteSession: pollRdp);
+
+            KeepAwakeEvaluationResult? keepAwakeEval = null;
+            AutoSleepEvaluationResult? autoSleepEval = null;
+            HeuristicEvaluationResult? heuristicEval = null;
+
+            if (Settings.Mode == SleepControlMode.KeepAwake)
+            {
+                keepAwakeEval = _keepAwakeEvaluator.Evaluate(Settings.KeepAwake, telemetry, nowUtc);
+                if (keepAwakeEval.ShouldRelease)
+                {
+                    await HandleKeepAwakeCompletionAsync(keepAwakeEval, nowUtc).ConfigureAwait(false);
+                }
+            }
+            else if (Settings.Mode == SleepControlMode.AutoSleep)
+            {
+                autoSleepEval = _autoSleepEvaluator.Evaluate(Settings.AutoSleep, telemetry, nowUtc);
+                await HandleAutoSleepEvaluationAsync(autoSleepEval, telemetry, nowUtc).ConfigureAwait(false);
+            }
+            else if (Settings.Mode == SleepControlMode.Heuristic)
+            {
+                heuristicEval = _heuristicEvaluator.Evaluate(Settings.Heuristic, telemetry, nowUtc);
+                await HandleHeuristicEvaluationAsync(heuristicEval, nowUtc, telemetry.GameDetection?.ProcessName).ConfigureAwait(false);
+            }
+
+            var kaDetails = SleepControlTechnicalDetailsFormatter.BuildKeepAwakeDetails(
+                Settings,
+                telemetry,
+                keepAwakeEval,
+                _powerController.CurrentExecutionStateSummary,
+                _powerController.IsShutdownBlockActive,
+                _powerController.ShutdownBlockReason,
+                _lastCommandText);
+
+            var asDetails = SleepControlTechnicalDetailsFormatter.BuildAutoSleepDetails(
+                Settings,
+                telemetry,
+                autoSleepEval,
+                _lastCommandText);
+
+            var hDetails = SleepControlTechnicalDetailsFormatter.BuildHeuristicDetails(
+                Settings,
+                telemetry,
+                heuristicEval,
+                _baselineTracker,
+                _powerController.CurrentExecutionStateSummary,
+                _lastCommandText,
+                _powerController.IsHibernateAvailable(),
+                _powerController.IsModernStandbyS0ix());
+
+            var live = new SleepControlLiveState(
+                Mode: Settings.Mode,
+                Settings: Settings,
+                Telemetry: telemetry,
+                KeepAwakeEval: keepAwakeEval,
+                AutoSleepEval: autoSleepEval,
+                HeuristicEval: heuristicEval,
+                ExecutionStateSummary: _powerController.CurrentExecutionStateSummary,
+                IsShutdownBlockActive: _powerController.IsShutdownBlockActive,
+                ShutdownBlockReason: _powerController.ShutdownBlockReason,
+                LastCommandText: _lastCommandText,
+                KeepAwakeTechnicalDetails: kaDetails,
+                AutoSleepTechnicalDetails: asDetails,
+                HeuristicTechnicalDetails: hDetails);
+
+            LatestState = live;
+            StateChanged?.Invoke(this, live);
+            return live;
+        }
+        finally
+        {
+            _tickLock.Release();
+        }
+    }
+
+    private async Task<CountdownOutcome> PromptUserAsync(PowerActionCountdownRequest request)
+    {
+        if (_countdownPrompter is null)
+        {
+            return CountdownOutcome.Confirmed;
+        }
+
+        _isPromptOpen = true;
+        try
+        {
+            return await _countdownPrompter(request).ConfigureAwait(false);
+        }
+        finally
+        {
+            _isPromptOpen = false;
+        }
+    }
+
+    private void StartKeepAwakeInternal(int? presetDurationMinutes, ChangeInitiator initiator, string targetDesc, DateTimeOffset nowUtc)
+    {
+        var prevMode = Settings.Mode;
+        if (prevMode == SleepControlMode.AutoSleep)
+        {
+            RestoreAutoSleepPowerPlanIfNeeded(nowUtc, initiator);
+        }
+        else if (prevMode == SleepControlMode.Heuristic)
+        {
+            DisarmHeuristicLog(nowUtc, initiator, "Switched to Keep Awake", null);
+        }
+
+        Settings.Mode = SleepControlMode.KeepAwake;
+        _appliedHoldSignature = null;
+        _keepAwakeEvaluator.Reset(nowUtc, Settings.KeepAwake, presetDurationMinutes);
+        var cmdResult = EnsureHoldApplied();
+        _configStore.Save(Settings, nowUtc);
+
+        AppendLog(
+            ChangeActionType.KeepAwakeStarted,
+            target: targetDesc,
+            prev: prevMode.ToString(),
+            next: "KeepAwake",
+            cmd: cmdResult.CommandText,
+            exitCode: cmdResult.ExitCode,
+            succeeded: cmdResult.Succeeded,
+            err: cmdResult.ErrorMessage,
+            initiator: initiator,
+            nowUtc: nowUtc);
+    }
+
+    private void ActivateMonitorOnlyInternal(ChangeInitiator initiator, string targetDesc, DateTimeOffset nowUtc)
+    {
+        var prevMode = Settings.Mode;
+        var clearRes = _powerController.ClearKeepAwakeHold();
+        _appliedHoldSignature = null;
+        _lastCommandText = clearRes.CommandText;
+
+        if (prevMode == SleepControlMode.AutoSleep)
+        {
+            RestoreAutoSleepPowerPlanIfNeeded(nowUtc, initiator);
+        }
+
+        Settings.Mode = SleepControlMode.MonitorOnly;
+        _configStore.Save(Settings, nowUtc);
+
+        if (prevMode == SleepControlMode.KeepAwake)
+        {
+            AppendLog(
+                ChangeActionType.KeepAwakeStopped,
+                target: targetDesc,
+                prev: "KeepAwake",
+                next: "MonitorOnly",
+                cmd: clearRes.CommandText,
+                exitCode: clearRes.ExitCode,
+                succeeded: clearRes.Succeeded,
+                err: clearRes.ErrorMessage,
+                initiator: initiator,
+                nowUtc: nowUtc);
+        }
+        else if (prevMode == SleepControlMode.AutoSleep)
+        {
+            AppendLog(
+                ChangeActionType.AutoSleepDisarmed,
+                target: targetDesc,
+                prev: "AutoSleep",
+                next: "MonitorOnly",
+                cmd: clearRes.CommandText,
+                exitCode: clearRes.ExitCode,
+                succeeded: clearRes.Succeeded,
+                err: clearRes.ErrorMessage,
+                initiator: initiator,
+                nowUtc: nowUtc);
+        }
+        else if (prevMode == SleepControlMode.Heuristic)
+        {
+            DisarmHeuristicLog(nowUtc, initiator, targetDesc, clearRes);
+        }
+    }
+
+    private void ArmAutoSleepInternal(ChangeInitiator initiator, string targetDesc, DateTimeOffset nowUtc)
+    {
+        var prevMode = Settings.Mode;
+        var clearRes = _powerController.ClearKeepAwakeHold();
+        _appliedHoldSignature = null;
+        _isHeuristicHoldingAwake = false;
+
+        if (prevMode == SleepControlMode.KeepAwake)
+        {
+            AppendLog(
+                ChangeActionType.KeepAwakeStopped,
+                target: "Stopped Keep Awake when switching to Auto-Sleep Guard",
+                prev: "KeepAwake",
+                next: "AutoSleep",
+                cmd: clearRes.CommandText,
+                exitCode: clearRes.ExitCode,
+                succeeded: clearRes.Succeeded,
+                err: clearRes.ErrorMessage,
+                initiator: initiator,
+                nowUtc: nowUtc);
+        }
+        else if (prevMode == SleepControlMode.Heuristic)
+        {
+            DisarmHeuristicLog(nowUtc, initiator, "Disarmed Heuristic when switching to Auto-Sleep Guard", clearRes);
+        }
+
+        Settings.Mode = SleepControlMode.AutoSleep;
+        _planBeforeAutoSleepSwitch = _activePlanProvider()?.SchemeGuid;
+        _autoSleepEvaluator.Reset(nowUtc);
+        _configStore.Save(Settings, nowUtc);
+
+        AppendLog(
+            ChangeActionType.AutoSleepArmed,
+            target: targetDesc,
+            prev: prevMode.ToString(),
+            next: "AutoSleep",
+            cmd: null,
+            exitCode: null,
+            succeeded: true,
+            err: null,
+            initiator: initiator,
+            nowUtc: nowUtc);
+    }
+
+    private void ArmHeuristicInternal(ChangeInitiator initiator, string targetDesc, DateTimeOffset nowUtc)
+    {
+        var prevMode = Settings.Mode;
+        var clearRes = _powerController.ClearKeepAwakeHold();
+        _appliedHoldSignature = null;
+        _isHeuristicHoldingAwake = false;
+
+        if (prevMode == SleepControlMode.KeepAwake)
+        {
+            AppendLog(
+                ChangeActionType.KeepAwakeStopped,
+                target: "Stopped Keep Awake when switching to Heuristic Auto-Sleep",
+                prev: "KeepAwake",
+                next: "Heuristic",
+                cmd: clearRes.CommandText,
+                exitCode: clearRes.ExitCode,
+                succeeded: clearRes.Succeeded,
+                err: clearRes.ErrorMessage,
+                initiator: initiator,
+                nowUtc: nowUtc);
+        }
+        else if (prevMode == SleepControlMode.AutoSleep)
+        {
+            RestoreAutoSleepPowerPlanIfNeeded(nowUtc, initiator);
+            AppendLog(
+                ChangeActionType.AutoSleepDisarmed,
+                target: "Disarmed Auto-Sleep Guard when switching to Heuristic Auto-Sleep",
+                prev: "AutoSleep",
+                next: "Heuristic",
+                cmd: clearRes.CommandText,
+                exitCode: clearRes.ExitCode,
+                succeeded: clearRes.Succeeded,
+                err: clearRes.ErrorMessage,
+                initiator: initiator,
+                nowUtc: nowUtc);
+        }
+
+        Settings.Mode = SleepControlMode.Heuristic;
+        _heuristicEvaluator.Reset(nowUtc);
+        _configStore.Save(Settings, nowUtc);
+
+        AppendLog(
+            ChangeActionType.HeuristicArmed,
+            target: targetDesc,
+            prev: prevMode.ToString(),
+            next: "Heuristic",
+            cmd: null,
+            exitCode: null,
+            succeeded: true,
+            err: null,
+            initiator: initiator,
+            nowUtc: nowUtc);
+    }
+
+    private void DisarmHeuristicLog(DateTimeOffset nowUtc, ChangeInitiator initiator, string targetDesc, PowerCommandResult? clearRes)
+    {
+        _isHeuristicHoldingAwake = false;
+        TeardownTemporarySystemMitigationsSync(nowUtc, initiator, "Heuristic mode disarmed");
+        _configStore.SaveHeuristicBaseline(_baselineTracker.State, nowUtc);
+        _configStore.SaveHeuristicMitigations(_heuristicEvaluator.Mitigations, nowUtc);
+        _lastBaselinePersistUtc = nowUtc;
+        AppendLog(
+            ChangeActionType.HeuristicDisarmed,
+            target: targetDesc,
+            prev: "Heuristic",
+            next: Settings.Mode.ToString(),
+            cmd: clearRes?.CommandText,
+            exitCode: clearRes?.ExitCode,
+            succeeded: clearRes?.Succeeded ?? true,
+            err: clearRes?.ErrorMessage,
+            initiator: initiator,
+            nowUtc: nowUtc);
+    }
+
+    private PowerCommandResult EnsureHoldApplied()
+    {
+        var sig = (Settings.KeepAwake.BlockSleep, Settings.KeepAwake.BlockDisplay, Settings.KeepAwake.BlockInteractiveShutdown);
+        if (_appliedHoldSignature == sig)
+        {
+            return new PowerCommandResult(true, _lastCommandText);
+        }
+
+        var res = _powerController.ApplyKeepAwakeHold(
+            sig.BlockSleep,
+            sig.BlockDisplay,
+            sig.BlockInteractiveShutdown,
+            "WakeGuard Keep Awake is active");
+        _appliedHoldSignature = sig;
+        _lastCommandText = res.CommandText;
+        return res;
+    }
+
+    private async Task HandleKeepAwakeCompletionAsync(KeepAwakeEvaluationResult eval, DateTimeOffset nowUtc)
+    {
+        var clearRes = _powerController.ClearKeepAwakeHold();
+        _appliedHoldSignature = null;
+        _lastCommandText = clearRes.CommandText;
+
+        var completion = Settings.KeepAwake.CompletionAction;
+        var nextModeName = completion switch
+        {
+            PowerCompletionAction.SwitchToAutoSleep => "AutoSleep",
+            PowerCompletionAction.SwitchToHeuristic => "Heuristic",
+            _ => "MonitorOnly"
+        };
+        AppendLog(
+            ChangeActionType.KeepAwakeCompleted,
+            target: $"Keep Awake rules met ({completion})",
+            prev: "KeepAwake",
+            next: nextModeName,
+            cmd: clearRes.CommandText,
+            exitCode: clearRes.ExitCode,
+            succeeded: clearRes.Succeeded,
+            err: eval.HoldingExplanationText,
+            initiator: ChangeInitiator.System,
+            nowUtc: nowUtc);
+
+        if (completion == PowerCompletionAction.SwitchToAutoSleep)
+        {
+            ArmAutoSleepInternal(ChangeInitiator.System, "Auto-switched to Auto-Sleep Guard after Keep Awake completed", nowUtc);
+            return;
+        }
+
+        if (completion == PowerCompletionAction.SwitchToHeuristic)
+        {
+            ArmHeuristicInternal(ChangeInitiator.System, "Returned to Heuristic Auto-Sleep after Keep Awake completed", nowUtc);
+            return;
+        }
+
+        Settings.Mode = SleepControlMode.MonitorOnly;
+        _configStore.Save(Settings, nowUtc);
+
+        if (completion == PowerCompletionAction.MonitorOnly)
+        {
+            return;
+        }
+
+        var needsCountdown = completion is PowerCompletionAction.Sleep
+            or PowerCompletionAction.Hibernate
+            or PowerCompletionAction.ShutDown
+            or PowerCompletionAction.Restart
+            or PowerCompletionAction.LogOff;
+
+        if (needsCountdown && _countdownPrompter is not null)
+        {
+            var outcome = await PromptUserAsync(new PowerActionCountdownRequest(
+                Headline: $"Keep Awake Finished — {FormatActionVerb(completion)}",
+                ActionLabel: FormatActionVerb(completion),
+                Reason: eval.SummaryStatusText,
+                CountdownSeconds: Math.Clamp(Settings.PowerActionCountdownSeconds, 3, 60),
+                AllowDelay: false)).ConfigureAwait(false);
+
+            if (outcome != CountdownOutcome.Confirmed)
+            {
+                AppendLog(
+                    ChangeActionType.PowerActionCancelled,
+                    target: $"Keep Awake completion action: {completion}",
+                    prev: "Pending",
+                    next: "Cancelled",
+                    cmd: null,
+                    exitCode: null,
+                    succeeded: true,
+                    err: "Cancelled by user during completion countdown.",
+                    initiator: ChangeInitiator.User,
+                    nowUtc: nowUtc);
+                return;
+            }
+        }
+
+        var actionRes = _powerController.ExecutePowerAction(completion);
+        _lastCommandText = actionRes.CommandText;
+        AppendLog(
+            ChangeActionType.PowerActionExecuted,
+            target: $"Keep Awake completion action: {completion}",
+            prev: "KeepAwake",
+            next: completion.ToString(),
+            cmd: actionRes.CommandText,
+            exitCode: actionRes.ExitCode,
+            succeeded: actionRes.Succeeded,
+            err: actionRes.ErrorMessage,
+            initiator: ChangeInitiator.System,
+            nowUtc: nowUtc);
+    }
+
+    private async Task HandleAutoSleepEvaluationAsync(
+        AutoSleepEvaluationResult eval,
+        SystemTelemetrySnapshot telemetry,
+        DateTimeOffset nowUtc)
+    {
+        if (eval.DesiredPowerPlanGuid is { } desiredPlan)
+        {
+            var planRes = await _powerController.SetActivePowerPlanAsync(desiredPlan).ConfigureAwait(false);
+            _lastCommandText = planRes.CommandText;
+            _autoSleepEvaluator.MarkPlanSwitched(nowUtc);
+            AppendLog(
+                ChangeActionType.PowerSettingChanged,
+                target: "Auto Power Plan Switcher",
+                prev: telemetry.ActivePowerPlanGuid?.ToString("D"),
+                next: desiredPlan.ToString("D"),
+                cmd: planRes.CommandText,
+                exitCode: planRes.ExitCode,
+                succeeded: planRes.Succeeded,
+                err: planRes.ErrorMessage,
+                initiator: ChangeInitiator.System,
+                nowUtc: nowUtc);
+        }
+
+        if (eval.ShouldTurnOffDisplays)
+        {
+            var dispRes = _powerController.TurnOffDisplays();
+            _lastCommandText = dispRes.CommandText;
+            _autoSleepEvaluator.MarkDisplayTurnedOff();
+            AppendLog(
+                ChangeActionType.PowerActionExecuted,
+                target: "Auto-Sleep Display Turn-Off",
+                prev: "Displays On",
+                next: "Displays Off",
+                cmd: dispRes.CommandText,
+                exitCode: dispRes.ExitCode,
+                succeeded: dispRes.Succeeded,
+                err: dispRes.ErrorMessage,
+                initiator: ChangeInitiator.System,
+                nowUtc: nowUtc);
+        }
+
+        if (eval.ShouldTriggerSleepWarning)
+        {
+            var action = Settings.AutoSleep.SleepAction;
+            var warnSeconds = Math.Clamp(Settings.AutoSleep.PreSleepWarningSeconds, 0, 120);
+
+            if (warnSeconds > 0 && _countdownPrompter is not null)
+            {
+                var outcome = await PromptUserAsync(new PowerActionCountdownRequest(
+                    Headline: $"Auto-Sleep Guard — {FormatActionVerb(action)}",
+                    ActionLabel: FormatActionVerb(action),
+                    Reason: $"No qualifying {eval.EffectiveInputSourceText} activity or media playback was detected for {Settings.AutoSleep.SleepIdleMinutes} minute(s).",
+                    CountdownSeconds: warnSeconds,
+                    AllowDelay: true)).ConfigureAwait(false);
+
+                if (outcome == CountdownOutcome.Delayed)
+                {
+                    _autoSleepEvaluator.DelaySleep(TimeSpan.FromMinutes(15), nowUtc);
+                    AppendLog(
+                        ChangeActionType.PowerActionCancelled,
+                        target: $"Auto-Sleep Guard ({action})",
+                        prev: "Countdown",
+                        next: "Delayed +15m",
+                        cmd: null,
+                        exitCode: null,
+                        succeeded: true,
+                        err: "User clicked Delay +15 min.",
+                        initiator: ChangeInitiator.User,
+                        nowUtc: nowUtc);
+                    return;
+                }
+
+                if (outcome == CountdownOutcome.Cancelled)
+                {
+                    _autoSleepEvaluator.DelaySleep(TimeSpan.FromMinutes(Math.Max(1, Settings.AutoSleep.SleepIdleMinutes)), nowUtc);
+                    AppendLog(
+                        ChangeActionType.PowerActionCancelled,
+                        target: $"Auto-Sleep Guard ({action})",
+                        prev: "Countdown",
+                        next: "Cancelled (timer reset)",
+                        cmd: null,
+                        exitCode: null,
+                        succeeded: true,
+                        err: "User cancelled Auto-Sleep warning.",
+                        initiator: ChangeInitiator.User,
+                        nowUtc: nowUtc);
+                    return;
+                }
+            }
+
+            if (action == PowerCompletionAction.TurnOffDisplays)
+            {
+                var dRes = _powerController.TurnOffDisplays();
+                _lastCommandText = dRes.CommandText;
+                _autoSleepEvaluator.DelaySleep(TimeSpan.FromMinutes(Math.Max(1, Settings.AutoSleep.SleepIdleMinutes)), nowUtc);
+                AppendLog(
+                    ChangeActionType.PowerActionExecuted,
+                    target: "Auto-Sleep Guard action (TurnOffDisplays)",
+                    prev: "AutoSleep",
+                    next: "TurnOffDisplays",
+                    cmd: dRes.CommandText,
+                    exitCode: dRes.ExitCode,
+                    succeeded: dRes.Succeeded,
+                    err: dRes.ErrorMessage,
+                    initiator: ChangeInitiator.System,
+                    nowUtc: nowUtc);
+                return;
+            }
+
+            ActivateMonitorOnlyInternal(ChangeInitiator.System, $"Disarmed Auto-Sleep before executing {action}", nowUtc);
+            var res = _powerController.ExecutePowerAction(action);
+            _lastCommandText = res.CommandText;
+            AppendLog(
+                ChangeActionType.PowerActionExecuted,
+                target: $"Auto-Sleep Guard action: {action}",
+                prev: "AutoSleep",
+                next: action.ToString(),
+                cmd: res.CommandText,
+                exitCode: res.ExitCode,
+                succeeded: res.Succeeded,
+                err: res.ErrorMessage,
+                initiator: ChangeInitiator.System,
+                nowUtc: nowUtc);
+        }
+    }
+
+    private async Task HandleHeuristicEvaluationAsync(HeuristicEvaluationResult eval, DateTimeOffset nowUtc, string? activeGameProcessName = null)
+    {
+        // Log adaptation events (signal pruning, shadow recovery, stuck external request down-weighting)
+        if (eval.AdaptationEvents.Count > 0)
+        {
+            foreach (var evt in eval.AdaptationEvents)
+            {
+                AppendLog(
+                    ChangeActionType.HeuristicAdapted,
+                    target: "Heuristic signal adaptation",
+                    prev: null,
+                    next: evt,
+                    cmd: null,
+                    exitCode: null,
+                    succeeded: true,
+                    err: null,
+                    initiator: ChangeInitiator.System,
+                    nowUtc: nowUtc);
+            }
+            _configStore.SaveHeuristicBaseline(_baselineTracker.State, nowUtc);
+            _lastBaselinePersistUtc = nowUtc;
+        }
+        else if (nowUtc - _lastBaselinePersistUtc >= TimeSpan.FromSeconds(60))
+        {
+            _configStore.SaveHeuristicBaseline(_baselineTracker.State, nowUtc);
+            _lastBaselinePersistUtc = nowUtc;
+        }
+
+        if (eval.MitigationEvents is { Count: > 0 } mitEvents)
+        {
+            foreach (var me in mitEvents)
+            {
+                await ProcessMitigationEventAsync(me, nowUtc).ConfigureAwait(false);
+            }
+            _configStore.SaveHeuristicMitigations(_heuristicEvaluator.Mitigations, nowUtc);
+        }
+
+        // Apply or release ES_SYSTEM_REQUIRED (and optional ES_DISPLAY_REQUIRED strictly for visual ActiveUse vetoes)
+        var wantBlockDisplay = eval.ShouldHoldSystemAwake && eval.Phase switch
+        {
+            HeuristicPhase.ActiveUse => eval.HoldOrQuietReason.StartsWith("active game", StringComparison.Ordinal)
+                                        || eval.HoldOrQuietReason.StartsWith("fullscreen app or video", StringComparison.Ordinal)
+                                        || eval.HoldOrQuietReason.StartsWith("video playback", StringComparison.Ordinal)
+                                        || eval.HoldOrQuietReason.StartsWith("active display wake request", StringComparison.Ordinal)
+                                        || eval.HoldOrQuietReason.StartsWith("active Remote Desktop (RDP)", StringComparison.Ordinal)
+                                        || eval.HoldOrQuietReason.StartsWith("active webcam / video call", StringComparison.Ordinal),
+            HeuristicPhase.BackgroundWork => !Settings.Heuristic.AllowDisplayOffDuringBackgroundWork,
+            _ => false
+        };
+        if (eval.ShouldHoldSystemAwake && (!_isHeuristicHoldingAwake || _appliedHoldSignature != (true, wantBlockDisplay, false)))
+        {
+            var holdRes = _powerController.ApplyKeepAwakeHold(
+                blockSleep: true,
+                blockDisplay: wantBlockDisplay,
+                blockInteractiveShutdown: false,
+                reason: $"Heuristic hold ({eval.Phase}): {eval.HoldOrQuietReason}");
+            _isHeuristicHoldingAwake = true;
+            _appliedHoldSignature = (true, wantBlockDisplay, false);
+            _lastCommandText = holdRes.CommandText;
+        }
+        else if (!eval.ShouldHoldSystemAwake && _isHeuristicHoldingAwake)
+        {
+            var clearRes = _powerController.ClearKeepAwakeHold();
+            _isHeuristicHoldingAwake = false;
+            _appliedHoldSignature = null;
+            _lastCommandText = clearRes.CommandText;
+        }
+
+        // On Modern Standby (S0ix) devices, SC_MONITORPOWER=2 triggers Connected Standby immediately,
+        // so skip TurnOffDisplaysBeforeSleep during QuietObservation/DisplayDimmed and let the final countdown enter sleep cleanly.
+        var skipPreSleepDisplayOffForS0ix = _powerController.IsModernStandbyS0ix()
+            && eval.Phase is HeuristicPhase.QuietObservation or HeuristicPhase.DisplayDimmed;
+        if (eval.ShouldTurnOffDisplays && !skipPreSleepDisplayOffForS0ix)
+        {
+            var dispRes = _powerController.TurnOffDisplays();
+            _lastCommandText = dispRes.CommandText;
+            _heuristicEvaluator.MarkDisplayTurnedOff();
+            AppendLog(
+                ChangeActionType.PowerActionExecuted,
+                target: "Heuristic Display Turn-Off",
+                prev: "Displays On",
+                next: "Displays Off",
+                cmd: dispRes.CommandText,
+                exitCode: dispRes.ExitCode,
+                succeeded: dispRes.Succeeded,
+                err: dispRes.ErrorMessage,
+                initiator: ChangeInitiator.System,
+                nowUtc: nowUtc);
+        }
+
+        if (eval.ShouldTriggerSleepWarning)
+        {
+            var action = Settings.Heuristic.SleepAction;
+            var warnSec = Math.Clamp(Settings.Heuristic.PreSleepWarningSeconds, 0, 120);
+
+            // Final pre-countdown fresh powercfg /requests check (catches wakelocks acquired between 30s polls)
+            if (action != PowerCompletionAction.TurnOffDisplays
+                && !eval.IsLowBatterySafetyOverrideActive
+                && _freshExternalRequestsRefresher is not null)
+            {
+                try
+                {
+                    using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                    var freshReqs = await _freshExternalRequestsRefresher(cts.Token).ConfigureAwait(false);
+                    var mitigatedKeys = _heuristicEvaluator.Mitigations.ActiveMitigations
+                        .Where(m => m.State == MitigationState.Active
+                                    && m.Kind is MitigationKind.SoftStuckRequest or MitigationKind.TemporaryRequestOverride)
+                        .SelectMany(m => new[] { m.CanonicalKey, m.TargetName })
+                        .Where(k => !string.IsNullOrWhiteSpace(k))
+                        .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+                    var newlyBlocking = freshReqs
+                        .Where(r => !mitigatedKeys.Contains(!string.IsNullOrWhiteSpace(r.CanonicalKey) ? r.CanonicalKey : r.CallerName)
+                                    && !mitigatedKeys.Contains(r.CallerName)
+                                    && !(eval.IsUnattendedGameFallbackActive && HeuristicAutoSleepEvaluator.MatchesGameProcess(r.CallerName, activeGameProcessName)))
+                        .ToList();
+
+                    if (newlyBlocking.Count > 0)
+                    {
+                        var names = string.Join(", ", newlyBlocking.Select(r => r.CallerName).Take(2));
+                        _heuristicEvaluator.RecordDisplayOnlyActionCompleted(TimeSpan.FromSeconds(15), nowUtc);
+                        AppendLog(
+                            ChangeActionType.HeuristicAdapted,
+                            target: "Pre-sleep wakelock check",
+                            prev: eval.Phase.ToString(),
+                            next: $"Deferred sleep ({names})",
+                            cmd: "powercfg /requests",
+                            exitCode: 0,
+                            succeeded: true,
+                            err: $"Pre-sleep verification detected newly active power request ({names}) — deferred sleep.",
+                            initiator: ChangeInitiator.System,
+                            nowUtc: nowUtc);
+                        return;
+                    }
+                }
+                catch
+                {
+                    // Never block sleep countdown if pre-sleep refresh times out
+                }
+            }
+
+            if (warnSec > 0 && _countdownPrompter is not null)
+            {
+                var outcome = await PromptUserAsync(new PowerActionCountdownRequest(
+                    Headline: $"Heuristic Auto-Sleep — {FormatActionVerb(action)}",
+                    ActionLabel: FormatActionVerb(action),
+                    Reason: eval.PlainEnglishSummary,
+                    CountdownSeconds: warnSec,
+                    AllowDelay: true)).ConfigureAwait(false);
+
+                if (outcome == CountdownOutcome.Delayed)
+                {
+                    _heuristicEvaluator.RecordUserCancelOrDelay(TimeSpan.FromMinutes(15), nowUtc);
+                    _configStore.SaveHeuristicBaseline(_baselineTracker.State, nowUtc);
+                    _lastBaselinePersistUtc = nowUtc;
+                    AppendLog(
+                        ChangeActionType.PowerActionCancelled,
+                        target: $"Heuristic Auto-Sleep ({action})",
+                        prev: "Countdown",
+                        next: "Delayed +15m",
+                        cmd: null,
+                        exitCode: null,
+                        succeeded: true,
+                        err: "User clicked Delay +15 min (+session patience).",
+                        initiator: ChangeInitiator.User,
+                        nowUtc: nowUtc);
+                    return;
+                }
+
+                if (outcome == CountdownOutcome.Cancelled)
+                {
+                    _heuristicEvaluator.RecordUserCancelOrDelay(eval.QuietTarget, nowUtc);
+                    _configStore.SaveHeuristicBaseline(_baselineTracker.State, nowUtc);
+                    _lastBaselinePersistUtc = nowUtc;
+                    AppendLog(
+                        ChangeActionType.PowerActionCancelled,
+                        target: $"Heuristic Auto-Sleep ({action})",
+                        prev: "Countdown",
+                        next: "Cancelled (timer reset)",
+                        cmd: null,
+                        exitCode: null,
+                        succeeded: true,
+                        err: "User cancelled Heuristic countdown (+session patience).",
+                        initiator: ChangeInitiator.User,
+                        nowUtc: nowUtc);
+                    return;
+                }
+            }
+
+            if (action == PowerCompletionAction.TurnOffDisplays)
+            {
+                var dRes = _powerController.TurnOffDisplays();
+                _lastCommandText = dRes.CommandText;
+                _heuristicEvaluator.RecordDisplayOnlyActionCompleted(eval.QuietTarget, nowUtc);
+                AppendLog(
+                    ChangeActionType.PowerActionExecuted,
+                    target: "Heuristic action (TurnOffDisplays)",
+                    prev: "Heuristic",
+                    next: "TurnOffDisplays",
+                    cmd: dRes.CommandText,
+                    exitCode: dRes.ExitCode,
+                    succeeded: dRes.Succeeded,
+                    err: dRes.ErrorMessage,
+                    initiator: ChangeInitiator.System,
+                    nowUtc: nowUtc);
+                return;
+            }
+
+            // If Hibernate is configured but disabled in Windows (no hiberfil.sys), fall back safely to Sleep
+            var effectiveAction = action;
+            string? fallbackNote = null;
+            if (effectiveAction == PowerCompletionAction.Hibernate && !_powerController.IsHibernateAvailable())
+            {
+                effectiveAction = PowerCompletionAction.Sleep;
+                fallbackNote = "Hibernate is disabled on this PC (no hiberfil.sys); fell back safely to Sleep.";
+            }
+
+            // Keep Heuristic armed across sleep only if RestoreHeuristic startup or re-reset after wake; disarm hold cleanly first
+            if (_isHeuristicHoldingAwake)
+            {
+                _powerController.ClearKeepAwakeHold();
+                _isHeuristicHoldingAwake = false;
+                _appliedHoldSignature = null;
+            }
+            _heuristicEvaluator.Reset(nowUtc);
+            _configStore.SaveHeuristicBaseline(_baselineTracker.State, nowUtc);
+
+            var res = _powerController.ExecutePowerAction(effectiveAction);
+            _lastCommandText = res.CommandText;
+            AppendLog(
+                ChangeActionType.PowerActionExecuted,
+                target: $"Heuristic Auto-Sleep action: {effectiveAction}",
+                prev: "Heuristic",
+                next: effectiveAction.ToString(),
+                cmd: res.CommandText,
+                exitCode: res.ExitCode,
+                succeeded: res.Succeeded,
+                err: fallbackNote is not null && string.IsNullOrWhiteSpace(res.ErrorMessage) ? fallbackNote : res.ErrorMessage,
+                initiator: ChangeInitiator.System,
+                nowUtc: nowUtc);
+        }
+    }
+
+    private void RestoreAutoSleepPowerPlanIfNeeded(DateTimeOffset nowUtc, ChangeInitiator initiator)
+    {
+        if (!Settings.AutoSleep.AutoPowerPlanSwitchEnabled || !Settings.AutoSleep.RestorePreviousPlanOnDisarm)
+        {
+            return;
+        }
+
+        if (_planBeforeAutoSleepSwitch is not { } prevGuid || prevGuid == Guid.Empty)
+        {
+            return;
+        }
+
+        var currentGuid = _activePlanProvider()?.SchemeGuid;
+        if (currentGuid == prevGuid)
+        {
+            return;
+        }
+
+        var res = _powerController.SetActivePowerPlanAsync(prevGuid).GetAwaiter().GetResult();
+        AppendLog(
+            ChangeActionType.PowerSettingReverted,
+            target: "Restore power plan on Auto-Sleep disarm",
+            prev: currentGuid?.ToString("D"),
+            next: prevGuid.ToString("D"),
+            cmd: res.CommandText,
+            exitCode: res.ExitCode,
+            succeeded: res.Succeeded,
+            err: res.ErrorMessage,
+            initiator: initiator,
+            nowUtc: nowUtc);
+    }
+
+    private void AppendLog(
+        ChangeActionType actionType,
+        string target,
+        string? prev,
+        string? next,
+        string? cmd,
+        int? exitCode,
+        bool succeeded,
+        string? err,
+        ChangeInitiator initiator,
+        DateTimeOffset nowUtc)
+    {
+        _store.AppendChangeLog(new ChangeLogEntry
+        {
+            TimestampUtc = nowUtc,
+            ActionType = actionType,
+            SettingKey = "sleep_control",
+            TargetDescription = target,
+            PreviousValue = prev,
+            NewValue = next,
+            CommandExecuted = cmd,
+            ExitCode = exitCode,
+            Succeeded = succeeded,
+            ErrorMessage = err,
+            Initiator = initiator
+        });
+        _onChangeLogMutated?.Invoke();
+    }
+
+    private static string BuildKeepAwakeStartDescription(int? presetMinutes) =>
+        presetMinutes switch
+        {
+            0 => "Keep Awake started indefinitely",
+            > 0 => $"Keep Awake started with {presetMinutes}m timer",
+            _ => "Keep Awake started"
+        };
+
+    private static string FormatActionVerb(PowerCompletionAction action) =>
+        action switch
+        {
+            PowerCompletionAction.TurnOffDisplays => "Turning off displays",
+            PowerCompletionAction.Sleep => "Putting PC to sleep",
+            PowerCompletionAction.Hibernate => "Hibernating PC",
+            PowerCompletionAction.LockPc => "Locking PC",
+            PowerCompletionAction.ShutDown => "Shutting down PC",
+            PowerCompletionAction.Restart => "Restarting PC",
+            PowerCompletionAction.LogOff => "Signing out",
+            _ => "Completing action"
+        };
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        try { TeardownTemporarySystemMitigationsSync(DateTimeOffset.UtcNow, ChangeInitiator.System, "Application shutdown"); } catch { }
+        try { _configStore.SaveHeuristicBaseline(_baselineTracker.State, DateTimeOffset.UtcNow); } catch { }
+        try { _configStore.SaveHeuristicMitigations(_heuristicEvaluator.Mitigations, DateTimeOffset.UtcNow); } catch { }
+        try { _powerController.Dispose(); } catch { }
+        _tickLock.Dispose();
+    }
+
+    private void ReconcileMitigationsOnStartup(DateTimeOffset nowUtc)
+    {
+        var list = _heuristicEvaluator.Mitigations.ActiveMitigations;
+        var changed = false;
+
+        for (var i = list.Count - 1; i >= 0; i--)
+        {
+            var m = list[i];
+            var isSystemMitigation = m.Kind is MitigationKind.TemporaryRequestOverride or MitigationKind.TemporaryWakeArmDisable;
+            var isOverdue = nowUtc >= m.ExpiresUtc;
+            var modeNotHeuristic = Settings.Mode != SleepControlMode.Heuristic;
+
+            if ((isSystemMitigation && (modeNotHeuristic || isOverdue)) || isOverdue)
+            {
+                var cmdRes = RevertSystemMitigationAsync(m).GetAwaiter().GetResult();
+                list.RemoveAt(i);
+                changed = true;
+                AppendLog(
+                    ChangeActionType.HeuristicMitigationExpired,
+                    target: $"Startup reconciliation cleared {m.TargetName}",
+                    prev: $"{m.Kind} ({m.State})",
+                    next: "Expired/Cleared",
+                    cmd: cmdRes?.CommandText,
+                    exitCode: cmdRes?.ExitCode,
+                    succeeded: cmdRes?.Succeeded ?? true,
+                    err: cmdRes?.ErrorMessage,
+                    initiator: ChangeInitiator.System,
+                    nowUtc: nowUtc);
+            }
+        }
+
+        if (changed)
+        {
+            _configStore.SaveHeuristicMitigations(_heuristicEvaluator.Mitigations, nowUtc);
+        }
+    }
+
+    private void TeardownTemporarySystemMitigationsSync(DateTimeOffset nowUtc, ChangeInitiator initiator, string reason)
+    {
+        var list = _heuristicEvaluator.Mitigations.ActiveMitigations;
+        for (var i = list.Count - 1; i >= 0; i--)
+        {
+            var m = list[i];
+            if (m.Kind is MitigationKind.TemporaryRequestOverride or MitigationKind.TemporaryWakeArmDisable)
+            {
+                var cmdRes = RevertSystemMitigationAsync(m).GetAwaiter().GetResult();
+                list.RemoveAt(i);
+                AppendLog(
+                    ChangeActionType.HeuristicMitigationExpired,
+                    target: $"{reason}: reverted temporary system mitigation ({m.TargetName})",
+                    prev: m.Kind.ToString(),
+                    next: "Restored",
+                    cmd: cmdRes?.CommandText,
+                    exitCode: cmdRes?.ExitCode,
+                    succeeded: cmdRes?.Succeeded ?? true,
+                    err: cmdRes?.ErrorMessage,
+                    initiator: initiator,
+                    nowUtc: nowUtc);
+            }
+        }
+    }
+
+    private async Task ProcessMitigationEventAsync(HeuristicMitigationEvent me, DateTimeOffset nowUtc)
+    {
+        switch (me.EventKind)
+        {
+            case HeuristicMitigationEventKind.GhostWakeDetected:
+                AppendLog(
+                    ChangeActionType.HeuristicGhostWakeDetected,
+                    target: $"Ghost wake: {me.GhostWake?.RawWakeSource ?? "Unknown"}",
+                    prev: "Resumed",
+                    next: me.Summary,
+                    cmd: null,
+                    exitCode: null,
+                    succeeded: true,
+                    err: me.Evidence,
+                    initiator: ChangeInitiator.System,
+                    nowUtc: nowUtc);
+                break;
+
+            case HeuristicMitigationEventKind.MitigationApplied:
+                AppendLog(
+                    ChangeActionType.HeuristicMitigationApplied,
+                    target: me.Mitigation?.TargetName ?? me.Summary,
+                    prev: "Monitoring",
+                    next: me.Mitigation?.Kind.ToString() ?? "SoftMitigation",
+                    cmd: null,
+                    exitCode: null,
+                    succeeded: true,
+                    err: me.Evidence,
+                    initiator: ChangeInitiator.System,
+                    nowUtc: nowUtc);
+                break;
+
+            case HeuristicMitigationEventKind.TemporarySystemMitigationRequested when me.Mitigation is { } m:
+            {
+                var res = await ApplySystemMitigationAsync(m).ConfigureAwait(false);
+                if (res is { Succeeded: false })
+                {
+                    m.Kind = m.Kind == MitigationKind.TemporaryWakeArmDisable
+                        ? MitigationKind.SoftGhostWakeAlert
+                        : MitigationKind.SoftStuckRequest;
+                }
+                AppendLog(
+                    ChangeActionType.HeuristicMitigationApplied,
+                    target: m.TargetName,
+                    prev: m.PreviousSystemState ?? "Active",
+                    next: $"{m.Kind} (TTL {Settings.Heuristic.MitigationTtlHours}h)",
+                    cmd: res?.CommandText,
+                    exitCode: res?.ExitCode,
+                    succeeded: res?.Succeeded ?? true,
+                    err: res?.ErrorMessage ?? me.Evidence,
+                    initiator: ChangeInitiator.System,
+                    nowUtc: nowUtc);
+                break;
+            }
+
+            case HeuristicMitigationEventKind.ProbeStarted when me.Mitigation is { } mp:
+            {
+                var res = await RevertSystemMitigationAsync(mp).ConfigureAwait(false);
+                AppendLog(
+                    ChangeActionType.HeuristicProbeCompleted,
+                    target: $"Probe started for {mp.TargetName}",
+                    prev: "Active",
+                    next: $"Probing ({Settings.Heuristic.MitigationProbeWindowMinutes}m)",
+                    cmd: res?.CommandText,
+                    exitCode: res?.ExitCode,
+                    succeeded: res?.Succeeded ?? true,
+                    err: res?.ErrorMessage ?? me.Evidence,
+                    initiator: ChangeInitiator.System,
+                    nowUtc: nowUtc);
+                break;
+            }
+
+            case HeuristicMitigationEventKind.ProbeReMitigated when me.Mitigation is { } mr:
+            {
+                PowerCommandResult? res = null;
+                if (mr.Kind is MitigationKind.TemporaryRequestOverride or MitigationKind.TemporaryWakeArmDisable
+                    && Settings.Heuristic.EnableTemporarySystemMitigations)
+                {
+                    res = await ApplySystemMitigationAsync(mr).ConfigureAwait(false);
+                }
+                AppendLog(
+                    ChangeActionType.HeuristicProbeCompleted,
+                    target: $"Probe re-mitigated {mr.TargetName}",
+                    prev: "Probing",
+                    next: $"{mr.Kind} (TTL {Settings.Heuristic.MitigationTtlHours}h)",
+                    cmd: res?.CommandText,
+                    exitCode: res?.ExitCode,
+                    succeeded: res?.Succeeded ?? true,
+                    err: res?.ErrorMessage ?? me.Evidence,
+                    initiator: ChangeInitiator.System,
+                    nowUtc: nowUtc);
+                break;
+            }
+
+            case HeuristicMitigationEventKind.ProbeRecovered:
+                AppendLog(
+                    ChangeActionType.HeuristicMitigationExpired,
+                    target: $"Probe recovered: cleared mitigation for {me.Mitigation?.TargetName}",
+                    prev: "Probing",
+                    next: "Cleared (Recovered)",
+                    cmd: null,
+                    exitCode: null,
+                    succeeded: true,
+                    err: me.Evidence,
+                    initiator: ChangeInitiator.System,
+                    nowUtc: nowUtc);
+                break;
+
+            case HeuristicMitigationEventKind.MitigationBlockedByWolLock:
+                AppendLog(
+                    ChangeActionType.BlockedByLock,
+                    target: me.Mitigation?.TargetName ?? "Ethernet Adapter",
+                    prev: "TemporaryWakeArmDisable requested",
+                    next: "SoftGhostWakeAlert (WoL Locked)",
+                    cmd: null,
+                    exitCode: null,
+                    succeeded: false,
+                    err: me.Evidence,
+                    initiator: ChangeInitiator.System,
+                    nowUtc: nowUtc);
+                break;
+        }
+    }
+
+    private Task<PowerCommandResult?> ApplySystemMitigationAsync(TemporaryMitigationRecord m)
+    {
+        if (_mitigationController is null)
+        {
+            return Task.FromResult<PowerCommandResult?>(null);
+        }
+
+        if (m.Kind == MitigationKind.TemporaryRequestOverride)
+        {
+            var flags = m.MitigatedRequestFlags == PowerRequestTypeFlags.None
+                ? PowerRequestTypeFlags.System
+                : m.MitigatedRequestFlags;
+            return _mitigationController.ApplyTemporaryRequestOverrideAsync(m.CallerType, m.RawTargetName, flags)
+                .ContinueWith<PowerCommandResult?>(t => t.Result, TaskScheduler.Default);
+        }
+
+        if (m.Kind == MitigationKind.TemporaryWakeArmDisable)
+        {
+            return _mitigationController.ApplyTemporaryDisableDeviceWakeAsync(m.RawTargetName)
+                .ContinueWith<PowerCommandResult?>(t => t.Result, TaskScheduler.Default);
+        }
+
+        return Task.FromResult<PowerCommandResult?>(null);
+    }
+
+    private Task<PowerCommandResult?> RevertSystemMitigationAsync(TemporaryMitigationRecord m)
+    {
+        if (_mitigationController is null)
+        {
+            return Task.FromResult<PowerCommandResult?>(null);
+        }
+
+        if (m.Kind == MitigationKind.TemporaryRequestOverride)
+        {
+            return _mitigationController.RemoveTemporaryRequestOverrideAsync(m.CallerType, m.RawTargetName)
+                .ContinueWith<PowerCommandResult?>(t => t.Result, TaskScheduler.Default);
+        }
+
+        if (m.Kind == MitigationKind.TemporaryWakeArmDisable)
+        {
+            return _mitigationController.RestoreDeviceWakeAsync(m.RawTargetName)
+                .ContinueWith<PowerCommandResult?>(t => t.Result, TaskScheduler.Default);
+        }
+
+        return Task.FromResult<PowerCommandResult?>(null);
+    }
+}

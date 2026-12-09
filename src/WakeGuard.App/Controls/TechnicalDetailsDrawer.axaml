@@ -1,0 +1,54 @@
+<UserControl
+    x:Class="WakeGuard.App.Controls.TechnicalDetailsDrawer"
+    x:Name="Root"
+    xmlns="https://github.com/avaloniaui"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:controls="using:WakeGuard.App.Controls"
+    x:CompileBindings="True"
+    x:DataType="controls:TechnicalDetailsDrawer">
+    <Border Classes="card" Width="336" Padding="16,14">
+        <Grid RowDefinitions="Auto,*">
+            <Grid Grid.Row="0" ColumnDefinitions="*,Auto,Auto" ColumnSpacing="4" Margin="0,0,0,10">
+                <TextBlock
+                    Grid.Column="0"
+                    Classes="card-title"
+                    Text="{Binding #Root.Title}"
+                    VerticalAlignment="Center"
+                    TextTrimming="CharacterEllipsis" />
+                <Button
+                    Grid.Column="1"
+                    Theme="{StaticResource GhostButton}"
+                    Content="Copy"
+                    IsVisible="{Binding #Root.HasSelection}"
+                    Command="{Binding #Root.CopyCommand}"
+                    ToolTip.Tip="Copy full technical details to clipboard." />
+                <Button
+                    Grid.Column="2"
+                    Theme="{StaticResource IconButton}"
+                    Width="26"
+                    Height="26"
+                    Content="&#x2715;"
+                    IsVisible="{Binding #Root.CloseCommand, Converter={x:Static ObjectConverters.IsNotNull}}"
+                    Command="{Binding #Root.CloseCommand}"
+                    ToolTip.Tip="Close technical details drawer." />
+            </Grid>
+
+            <Grid Grid.Row="1">
+                <TextBlock
+                    Text="{Binding #Root.EmptyMessage}"
+                    Foreground="{DynamicResource TextMutedBrush}"
+                    FontSize="12"
+                    TextWrapping="Wrap"
+                    IsVisible="{Binding !#Root.HasSelection}" />
+
+                <TextBox
+                    Theme="{StaticResource MonospacePreviewBox}"
+                    Text="{Binding #Root.DetailsText, Mode=OneWay}"
+                    Padding="10,8,16,8"
+                    MinHeight="200"
+                    MaxHeight="380"
+                    IsVisible="{Binding #Root.HasSelection}" />
+            </Grid>
+        </Grid>
+    </Border>
+</UserControl>

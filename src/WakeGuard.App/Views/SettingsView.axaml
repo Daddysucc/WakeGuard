@@ -1,0 +1,420 @@
+<UserControl
+    x:Class="WakeGuard.App.Views.SettingsView"
+    xmlns="https://github.com/avaloniaui"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:vm="using:WakeGuard.App.ViewModels"
+    xmlns:controls="using:WakeGuard.App.Controls"
+    xmlns:svc="using:WakeGuard.App.Services"
+    xmlns:conv="using:WakeGuard.App.Converters"
+    x:CompileBindings="True"
+    x:DataType="vm:SettingsViewModel"
+    Classes="window-surface">
+    <Grid Margin="22,18,22,22" ColumnDefinitions="*,Auto" ColumnSpacing="14">
+        <Grid Grid.Column="0" RowDefinitions="Auto,Auto,*">
+            <!-- Header & Actions -->
+            <Grid Grid.Row="0" Margin="0,0,0,10" ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                <StackPanel Grid.Column="0" Spacing="2">
+                    <TextBlock Classes="page-title" Text="Settings &amp; Change Log" />
+                    <TextBlock
+                        Classes="card-subtitle"
+                        Text="Append-only audit trail, reverse-order Revert All, theme, startup scheduling, shared game lists, backups, and monitoring options." />
+                </StackPanel>
+
+                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                    <Button
+                        Content="Revert All Managed Changes"
+                        Theme="{StaticResource SecondaryButton}"
+                        Classes="danger"
+                        Command="{Binding RevertAllManagedChangesCommand}"
+                        ToolTip.Tip="Reverts every change WakeGuard made in strict reverse order with read-back verification. Never touches locked Ethernet Wake-on-LAN settings." />
+                    <Button
+                        Content="Refresh"
+                        Theme="{StaticResource GhostButton}"
+                        Command="{Binding RefreshAllCommand}"
+                        ToolTip.Tip="Reload Change Log entries, saved settings, and Windows Task Scheduler startup status." />
+                    <Button
+                        Content="{Binding DetailToggleLabel}"
+                        Theme="{StaticResource GhostButton}"
+                        Command="{Binding ToggleDetailPanelCommand}"
+                        ToolTip.Tip="Show or hide full before/after values, command strings, and exit codes." />
+                </StackPanel>
+            </Grid>
+
+            <!-- Section Sub-Tab Toggle Bar -->
+            <Border Grid.Row="1" Classes="segmented" HorizontalAlignment="Left" Margin="0,0,0,12">
+                <StackPanel Orientation="Horizontal" Spacing="2">
+                    <Button
+                        Theme="{StaticResource SegmentButton}"
+                        Classes.on="{Binding IsChangeLogSelected}"
+                        Content="Audit Change Log"
+                        Command="{Binding SelectChangeLogSectionCommand}"
+                        ToolTip.Tip="Inspect the chronological history of every setting, override, mode transition, and revert executed by WakeGuard." />
+                    <Button
+                        Theme="{StaticResource SegmentButton}"
+                        Classes.on="{Binding IsSettingsSelected}"
+                        Content="Settings, Startup &amp; Backups"
+                        Command="{Binding SelectSettingsSectionCommand}"
+                        ToolTip.Tip="Configure theme, polling intervals, tray notifications, Windows startup task, shared game lists, and JSON backups." />
+                </StackPanel>
+            </Border>
+
+            <!-- Sub-Tab 1: Audit Change Log -->
+            <Border Grid.Row="2" Classes="table-shell" IsVisible="{Binding IsChangeLogSelected}">
+                <ScrollViewer
+                    HorizontalScrollBarVisibility="Auto"
+                    VerticalScrollBarVisibility="Disabled">
+                    <Grid MinWidth="840" RowDefinitions="Auto,*">
+                        <Border Grid.Row="0" Classes="table-header">
+                            <Grid ColumnSpacing="12">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="142" />
+                                    <ColumnDefinition Width="150" />
+                                    <ColumnDefinition Width="1.4*" MinWidth="180" />
+                                    <ColumnDefinition Width="1.1*" MinWidth="150" />
+                                    <ColumnDefinition Width="105" />
+                                    <ColumnDefinition Width="100" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Classes="table-col-header" Text="Timestamp" ToolTip.Tip="Local date and time when the change was recorded." />
+                                <TextBlock Grid.Column="1" Classes="table-col-header" Text="Action" ToolTip.Tip="Type of configuration change or power mode transition." />
+                                <TextBlock Grid.Column="2" Classes="table-col-header" Text="Target" ToolTip.Tip="Target entity, power setting, adapter, or mode affected." />
+                                <TextBlock Grid.Column="3" Classes="table-col-header" Text="Before &#x2192; After" ToolTip.Tip="Previous value and resulting new value." />
+                                <TextBlock Grid.Column="4" Classes="table-col-header" Text="Result" ToolTip.Tip="Whether the command passed verification, was recorded, blocked by WoL lock, or failed." />
+                                <TextBlock Grid.Column="5" Classes="table-col-header" Text="Source" ToolTip.Tip="Who or what initiated the change (User, Setup Wizard, Revert All, Drift Monitor, System)." />
+                            </Grid>
+                        </Border>
+
+                        <ListBox
+                            Grid.Row="1"
+                            Classes="data-table"
+                            ItemsSource="{Binding ChangeLogEntries}"
+                            SelectedItem="{Binding SelectedChangeLogEntry}">
+                            <ListBox.ItemTemplate>
+                                <DataTemplate x:DataType="vm:ChangeLogRowViewModel">
+                                    <Border
+                                        BorderBrush="{DynamicResource InsetDividerBrush}"
+                                        BorderThickness="0,0,0,1"
+                                        Padding="14,8">
+                                        <Grid ColumnSpacing="12">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="142" />
+                                                <ColumnDefinition Width="150" />
+                                                <ColumnDefinition Width="1.4*" MinWidth="180" />
+                                                <ColumnDefinition Width="1.1*" MinWidth="150" />
+                                                <ColumnDefinition Width="105" />
+                                                <ColumnDefinition Width="100" />
+                                            </Grid.ColumnDefinitions>
+
+                                            <TextBlock
+                                                Grid.Column="0"
+                                                Classes="tnum"
+                                                Text="{Binding TimestampText}"
+                                                FontSize="11.5"
+                                                Foreground="{DynamicResource TextSecondaryBrush}"
+                                                MaxLines="1"
+                                                VerticalAlignment="Center" />
+
+                                            <TextBlock
+                                                Grid.Column="1"
+                                                Text="{Binding ActionText}"
+                                                FontSize="12"
+                                                FontWeight="Medium"
+                                                Foreground="{DynamicResource TextPrimaryBrush}"
+                                                TextTrimming="CharacterEllipsis"
+                                                MaxLines="1"
+                                                VerticalAlignment="Center"
+                                                ToolTip.Tip="{Binding ActionText}" />
+
+                                            <TextBlock
+                                                Grid.Column="2"
+                                                Text="{Binding TargetDescription}"
+                                                FontSize="12"
+                                                Foreground="{DynamicResource TextSecondaryBrush}"
+                                                TextWrapping="WrapWithOverflow"
+                                                VerticalAlignment="Center" />
+
+                                            <TextBlock
+                                                Grid.Column="3"
+                                                Text="{Binding TransitionText}"
+                                                FontSize="11.5"
+                                                Foreground="{DynamicResource TextMutedBrush}"
+                                                TextWrapping="WrapWithOverflow"
+                                                VerticalAlignment="Center" />
+
+                                            <Border
+                                                Grid.Column="4"
+                                                Classes="status-chip"
+                                                Classes.ok="{Binding IsStatusOk}"
+                                                Classes.warn="{Binding IsStatusWarn}"
+                                                Classes.bad="{Binding IsStatusBad}"
+                                                HorizontalAlignment="Left"
+                                                VerticalAlignment="Center"
+                                                ToolTip.Tip="{Binding ResultToolTip, Converter={x:Static conv:NonEmptyToolTipConverter.Instance}}">
+                                                <StackPanel Orientation="Horizontal" Spacing="5">
+                                                    <Ellipse
+                                                        Classes="status-dot"
+                                                        Classes.ok="{Binding IsStatusOk}"
+                                                        Classes.warn="{Binding IsStatusWarn}"
+                                                        Classes.bad="{Binding IsStatusBad}" />
+                                                    <TextBlock
+                                                        Text="{Binding ResultBadgeText}"
+                                                        FontSize="11"
+                                                        FontWeight="SemiBold"
+                                                        Foreground="{DynamicResource TextPrimaryBrush}" />
+                                                </StackPanel>
+                                            </Border>
+
+                                            <TextBlock
+                                                Grid.Column="5"
+                                                Text="{Binding InitiatorText}"
+                                                FontSize="11.5"
+                                                Foreground="{DynamicResource TextSecondaryBrush}"
+                                                TextTrimming="CharacterEllipsis"
+                                                MaxLines="1"
+                                                VerticalAlignment="Center" />
+                                        </Grid>
+                                    </Border>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+                    </Grid>
+                </ScrollViewer>
+            </Border>
+
+            <!-- Sub-Tab 2: Settings, Startup & Backups (Scrollbar Clearance) -->
+            <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto" IsVisible="{Binding IsSettingsSelected}">
+                <StackPanel Spacing="14" MaxWidth="920" HorizontalAlignment="Stretch" Margin="0,0,14,0">
+                    <!-- Appearance -->
+                    <Border Classes="card" Padding="16,14">
+                        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="16">
+                            <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                                <TextBlock Classes="card-title" Text="Appearance &amp; Theme" />
+                                <TextBlock
+                                    Classes="card-subtitle"
+                                    Text="Match Windows System theme automatically or pin Light / Dark mode with Windows 11 Mica backdrop." />
+                            </StackPanel>
+                            <ComboBox
+                                Grid.Column="1"
+                                Width="200"
+                                ItemsSource="{Binding ThemeChoices}"
+                                SelectedValue="{Binding SelectedTheme}"
+                                SelectedValueBinding="{ReflectionBinding Value}"
+                                VerticalAlignment="Center"
+                                ToolTip.Tip="Choose System (follow Windows Dark/Light mode), Light, or Dark theme." />
+                        </Grid>
+                    </Border>
+
+                    <!-- Monitoring & Notification Settings -->
+                    <Border Classes="card" Padding="16,14">
+                        <StackPanel Spacing="12">
+                            <TextBlock Classes="card-title" Text="Monitoring &amp; Notification Settings" />
+
+                            <Grid
+                                ColumnDefinitions="*,Auto"
+                                ColumnSpacing="12"
+                                Background="Transparent"
+                                ToolTip.Tip="How frequently WakeGuard polls powercfg /requests, idle time, and power plan state.">
+                                <StackPanel Grid.Column="0" Spacing="1" VerticalAlignment="Center">
+                                    <TextBlock
+                                        Text="Poll interval"
+                                        FontSize="13"
+                                        FontWeight="SemiBold"
+                                        Foreground="{DynamicResource TextPrimaryBrush}" />
+                                    <TextBlock
+                                        Text="Default: 30 sec (allowed 5–300)"
+                                        FontSize="11.5"
+                                        Foreground="{DynamicResource TextMutedBrush}" />
+                                </StackPanel>
+                                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                    <TextBox Theme="{StaticResource ValueTextBox}" Width="68" Text="{Binding PollIntervalSecondsText}" />
+                                    <TextBlock Classes="control-label" Width="32" Text="sec" />
+                                </StackPanel>
+                            </Grid>
+
+                            <Grid
+                                ColumnDefinitions="*,Auto"
+                                ColumnSpacing="12"
+                                Background="Transparent"
+                                ToolTip.Tip="Extra grace seconds past your Windows Display/Sleep timeout before recording a violation or popping an alert.">
+                                <StackPanel Grid.Column="0" Spacing="1" VerticalAlignment="Center">
+                                    <TextBlock
+                                        Text="Grace buffer past timeout"
+                                        FontSize="13"
+                                        FontWeight="SemiBold"
+                                        Foreground="{DynamicResource TextPrimaryBrush}" />
+                                    <TextBlock
+                                        Text="Default: 60 sec (allowed 0–600)"
+                                        FontSize="11.5"
+                                        Foreground="{DynamicResource TextMutedBrush}" />
+                                </StackPanel>
+                                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                    <TextBox Theme="{StaticResource ValueTextBox}" Width="68" Text="{Binding GraceBufferSecondsText}" />
+                                    <TextBlock Classes="control-label" Width="32" Text="sec" />
+                                </StackPanel>
+                            </Grid>
+
+                            <Grid
+                                ColumnDefinitions="*,Auto"
+                                ColumnSpacing="12"
+                                Background="Transparent"
+                                ToolTip.Tip="How many days of historical poll snapshots and violation logs are retained in WakeGuard's SQLite database.">
+                                <StackPanel Grid.Column="0" Spacing="1" VerticalAlignment="Center">
+                                    <TextBlock
+                                        Text="History / snapshot retention"
+                                        FontSize="13"
+                                        FontWeight="SemiBold"
+                                        Foreground="{DynamicResource TextPrimaryBrush}" />
+                                    <TextBlock
+                                        Text="Default: 14 days (allowed 1–365)"
+                                        FontSize="11.5"
+                                        Foreground="{DynamicResource TextMutedBrush}" />
+                                </StackPanel>
+                                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                    <TextBox Theme="{StaticResource ValueTextBox}" Width="68" Text="{Binding SnapshotRetentionDaysText}" />
+                                    <TextBlock Classes="control-label" Width="32" Text="days" />
+                                </StackPanel>
+                            </Grid>
+
+                            <Button
+                                Content="Save Timing Settings"
+                                Theme="{StaticResource SecondaryButton}"
+                                HorizontalAlignment="Right"
+                                Command="{Binding SaveTimingSettingsCommand}"
+                                ToolTip.Tip="Validate and apply the new poll interval, grace buffer, and retention settings." />
+
+                            <Border Classes="divider" />
+
+                            <controls:SettingRowControl
+                                Title="Minimize to system tray when minimized or closed"
+                                IsChecked="{Binding MinimizeToTray}"
+                                ToggleToolTip="Keep WakeGuard monitoring quietly in the Windows notification tray when closing the window." />
+
+                            <Border Classes="divider" />
+
+                            <controls:SettingRowControl
+                                Title="Show in-app toast notifications when sleep or display-off is blocked"
+                                IsChecked="{Binding ToastNotificationsEnabled}"
+                                ToggleToolTip="Show quick action toast popups when an unexpected app or driver blocks display-off or sleep past timeout." />
+
+                            <Border Classes="divider" />
+
+                            <controls:SettingRowControl
+                                Title="Don't ask again for standard Block / Unblock actions"
+                                IsChecked="{Binding SkipBlockUnblockConfirmation}"
+                                ToggleToolTip="Skip the confirmation prompt for standard single-item Block and Unblock overrides (advanced OS changes still ask)." />
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Start with Windows -->
+                    <Border Classes="card" Padding="16,14">
+                        <StackPanel Spacing="10">
+                            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="16">
+                                <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                                    <TextBlock Classes="card-title" Text="Start with Windows (Task Scheduler)" />
+                                    <TextBlock
+                                        Text="{Binding ScheduledTaskStatusText}"
+                                        FontSize="12"
+                                        Foreground="{DynamicResource TextSecondaryBrush}"
+                                        TextWrapping="Wrap" />
+                                </StackPanel>
+                                <ToggleSwitch
+                                    Grid.Column="1"
+                                    IsChecked="{Binding IsStartWithWindowsEnabled, Mode=OneWay}"
+                                    Command="{Binding ToggleStartWithWindowsCommand}"
+                                    VerticalAlignment="Center"
+                                    ToolTip.Tip="Create or remove the Windows Task Scheduler logon task for WakeGuard." />
+                            </Grid>
+
+                            <StackPanel Spacing="4">
+                                <TextBlock
+                                    Classes="control-label"
+                                    Text="Executable path registered for Task Scheduler (--tray):"
+                                    TextWrapping="Wrap" />
+                                <TextBox
+                                    Theme="{StaticResource MonospacePreviewBox}"
+                                    Padding="10,8,16,8"
+                                    Text="{Binding CurrentExecutablePath, Mode=OneWay}"
+                                    ToolTip.Tip="Full path of the running WakeGuard executable launched by Task Scheduler at logon." />
+                            </StackPanel>
+
+                            <Border
+                                Classes="hint-box"
+                                Background="{DynamicResource StatusWarnBgBrush}"
+                                BorderBrush="{DynamicResource StatusWarnBrush}"
+                                IsVisible="{Binding IsDebugExecutable}">
+                                <TextBlock
+                                    Text="Note: WakeGuard is running from a bin\Debug build. Publish or build Release before registering Start with Windows permanently."
+                                    Foreground="{DynamicResource StatusWarnBrush}"
+                                    FontSize="11.5"
+                                    TextWrapping="Wrap" />
+                            </Border>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Shared Game Detection Filter Lists -->
+                    <Border Classes="card" Padding="16,14">
+                        <StackPanel Spacing="10">
+                            <TextBlock Classes="card-title" Text="Game Detection Filter Lists (Shared Across Heuristic &amp; Auto-Sleep)" />
+                            <Grid ColumnDefinitions="*,14,*" RowDefinitions="Auto,Auto" RowSpacing="6">
+                                <TextBlock
+                                    Grid.Row="0"
+                                    Grid.Column="0"
+                                    Classes="control-label"
+                                    Text="Game Allowlist (always treat as game, comma-separated .exe)"
+                                    TextWrapping="Wrap" />
+                                <TextBlock
+                                    Grid.Row="0"
+                                    Grid.Column="2"
+                                    Classes="control-label"
+                                    Text="Game Ignore List (never treat as game, comma-separated .exe)"
+                                    TextWrapping="Wrap" />
+                                <TextBox
+                                    Grid.Row="1"
+                                    Grid.Column="0"
+                                    Text="{Binding GameAllowlistText}"
+                                    PlaceholderText="e.g. game.exe"
+                                    ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.GameAllowlistTooltip}" />
+                                <TextBox
+                                    Grid.Row="1"
+                                    Grid.Column="2"
+                                    Text="{Binding GameIgnoreListText}"
+                                    PlaceholderText="e.g. editor.exe"
+                                    ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.GameIgnoreListTooltip}" />
+                            </Grid>
+                            <Button
+                                Content="Apply Game Filter Lists"
+                                Theme="{StaticResource SecondaryButton}"
+                                HorizontalAlignment="Right"
+                                Command="{Binding ApplyGameListsCommand}"
+                                ToolTip.Tip="Save the shared Game Allowlist and Ignore List across Heuristic Auto-Sleep and Auto-Sleep Guard." />
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Backups, Seed Profile & Onboarding -->
+                    <Border Classes="card" Padding="16,14">
+                        <StackPanel Spacing="10">
+                            <TextBlock Classes="card-title" Text="Backups, Seed Profile &amp; Initial Setup" />
+                            <WrapPanel Orientation="Horizontal">
+                                <Button Content="Export State JSON..." Theme="{StaticResource SecondaryButton}" Command="{Binding ExportStateJsonCommand}" ToolTip.Tip="Save all tracked entities, managed settings, and notes to a portable JSON backup." Margin="0,0,8,6" />
+                                <Button Content="Import State JSON..." Theme="{StaticResource SecondaryButton}" Command="{Binding ImportStateJsonCommand}" ToolTip.Tip="Restore entities, managed settings, and notes from a WakeGuard JSON backup." Margin="0,0,8,6" />
+                                <Button Content="Import seed.json..." Theme="{StaticResource SecondaryButton}" Command="{Binding ImportSeedFileCommand}" ToolTip.Tip="Preview and import a seed.json configuration profile into WakeGuard." Margin="0,0,8,6" />
+                                <Button Content="Re-run Setup Wizard..." Theme="{StaticResource SecondaryButton}" Command="{Binding RunOnboardingWizardCommand}" ToolTip.Tip="Re-open the initial onboarding wizard to reconcile settings and apply recommended defaults." Margin="0,0,0,6" />
+                            </WrapPanel>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+            </ScrollViewer>
+        </Grid>
+
+        <!-- Collapsible Technical Details Drawer (Default Closed) -->
+        <controls:TechnicalDetailsDrawer
+            Grid.Column="1"
+            Title="Change Log Details"
+            DetailsText="{Binding SelectedTechnicalDetails}"
+            EmptyMessage="Select any Change Log entry to inspect its full before/after values, executed command, and verification result."
+            HasSelection="{Binding HasSelectedChangeLogEntry}"
+            CopyCommand="{Binding CopyTechnicalDetailsCommand}"
+            CloseCommand="{Binding CloseDetailPanelCommand}"
+            IsVisible="{Binding IsDetailPanelVisible}"
+            VerticalAlignment="Top" />
+    </Grid>
+</UserControl>

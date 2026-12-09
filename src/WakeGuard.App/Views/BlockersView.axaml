@@ -1,0 +1,473 @@
+<UserControl
+    x:Class="WakeGuard.App.Views.BlockersView"
+    xmlns="https://github.com/avaloniaui"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:vm="using:WakeGuard.App.ViewModels"
+    xmlns:models="using:WakeGuard.Core.Models"
+    xmlns:conv="using:WakeGuard.App.Converters"
+    x:CompileBindings="True"
+    x:DataType="vm:BlockersViewModel"
+    Classes="window-surface">
+    <Grid Margin="22,18,22,22" RowDefinitions="Auto,Auto,*">
+        <!-- Header & Primary Actions -->
+        <Grid Grid.Row="0" ColumnDefinitions="*,Auto" ColumnSpacing="12" Margin="0,0,0,10">
+            <StackPanel Grid.Column="0" Spacing="2">
+                <TextBlock Classes="page-title" Text="Blockers &amp; Overrides" />
+                <TextBlock
+                    Classes="card-subtitle"
+                    Text="Track historical sleep blockers and manage persistent Windows powercfg overrides." />
+            </StackPanel>
+
+            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                <Button
+                    Content="+ Add Override"
+                    Theme="{StaticResource AccentButton}"
+                    Command="{Binding AddManualOverrideCommand}"
+                    ToolTip.Tip="Manually block an app, service, or driver from keeping your PC awake." />
+                <Button
+                    Content="Export CSV"
+                    Theme="{StaticResource GhostButton}"
+                    Command="{Binding ExportCsvCommand}"
+                    ToolTip.Tip="Export the filtered blockers and overrides list to a CSV file." />
+                <Button
+                    Content="{Binding DetailPanelToggleLabel}"
+                    Theme="{StaticResource GhostButton}"
+                    Command="{Binding ToggleDetailPanelCommand}"
+                    ToolTip.Tip="Show or hide the Historical Detail Panel on the right." />
+            </StackPanel>
+        </Grid>
+
+        <!-- Single-Row Filter Toolbar -->
+        <Grid Grid.Row="1" ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8" Margin="0,0,0,12">
+            <TextBox
+                Grid.Column="0"
+                MinWidth="170"
+                HorizontalAlignment="Stretch"
+                PlaceholderText="Search blockers, paths, driver IDs, or notes..."
+                Text="{Binding SearchText}"
+                ToolTip.Tip="Filter by name, path, driver ID, or note." />
+
+            <ComboBox
+                Grid.Column="1"
+                Width="136"
+                ItemsSource="{Binding StatusFilterOptions}"
+                SelectedItem="{Binding SelectedStatusFilter}"
+                ToolTip.Tip="Filter rows by override status." />
+
+            <ComboBox
+                Grid.Column="2"
+                Width="148"
+                ItemsSource="{Binding DateFilterOptions}"
+                SelectedItem="{Binding SelectedDateFilter}"
+                ToolTip.Tip="Filter rows by how recently they blocked display-off or sleep." />
+        </Grid>
+
+        <!-- Main Shared Table + Collapsible Historical Detail Sidebar -->
+        <Grid Grid.Row="2" ColumnDefinitions="*,Auto" ColumnSpacing="14">
+            <Border Grid.Column="0" Classes="table-shell">
+                <ScrollViewer
+                    HorizontalScrollBarVisibility="Auto"
+                    VerticalScrollBarVisibility="Disabled">
+                    <Grid MinWidth="700" RowDefinitions="Auto,*">
+                        <Border Grid.Row="0" Classes="table-header" Padding="10,9">
+                            <Grid ColumnSpacing="8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="1.6*" MinWidth="130" />
+                                    <ColumnDefinition Width="68" />
+                                    <ColumnDefinition Width="114" />
+                                    <ColumnDefinition Width="1.2*" MinWidth="110" />
+                                    <ColumnDefinition Width="112" />
+                                    <ColumnDefinition Width="38" />
+                                    <ColumnDefinition Width="80" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Classes="table-col-header" Text="Caller" ToolTip.Tip="Process, service, or driver name (hover a row to see its full resolved path)." />
+                                <TextBlock Grid.Column="1" Classes="table-col-header" Text="Type" ToolTip.Tip="Caller classification: Process, Service, or Kernel Driver." />
+                                <TextBlock Grid.Column="2" Classes="table-col-header" Text="Status" ToolTip.Tip="Override state (Blocked, Unblocked, Allowed, Drifted, or External) plus D/S violation tags." />
+                                <TextBlock Grid.Column="3" Classes="table-col-header" Text="Request Types" ToolTip.Tip="Power request types covered by the override or observed blocking sleep." />
+                                <TextBlock Grid.Column="4" Classes="table-col-header" Text="Last Seen" ToolTip.Tip="Most recent date and time this caller was recorded." />
+                                <TextBlock Grid.Column="5" Classes="table-col-header" HorizontalAlignment="Right" Text="Hits" ToolTip.Tip="Total sleep/display timeout violations attributed to this caller." />
+                                <TextBlock Grid.Column="6" Classes="table-col-header" HorizontalAlignment="Right" Text="Action" ToolTip.Tip="Apply or remove the Windows powercfg override for this caller." />
+                            </Grid>
+                        </Border>
+
+                        <ListBox
+                            Grid.Row="1"
+                            Classes="data-table"
+                            ItemsSource="{Binding FilteredEntities}"
+                            SelectedItem="{Binding SelectedRow}">
+                            <ListBox.ContextMenu>
+                                <ContextMenu>
+                                    <MenuItem Header="Edit request types..." Command="{Binding EditRequestTypesCommand}" CommandParameter="{Binding SelectedRow}" />
+                                    <MenuItem Header="Adopt as Managed" Command="{Binding AdoptExternalCommand}" CommandParameter="{Binding SelectedRow}" />
+                                    <MenuItem Header="Re-apply drifted override" Command="{Binding ReapplyDriftedCommand}" CommandParameter="{Binding SelectedRow}" />
+                                    <MenuItem Header="Update driver block (new hardware ID)" Command="{Binding UpdateDriverBlockCommand}" CommandParameter="{Binding SelectedRow}" />
+                                    <MenuItem Header="Mark as Allowed" Command="{Binding MarkAllowedCommand}" CommandParameter="{Binding SelectedRow}" />
+                                    <MenuItem Header="Open file location" Command="{Binding OpenRowFileLocationCommand}" CommandParameter="{Binding SelectedRow}" />
+                                    <Separator />
+                                    <MenuItem Header="Delete from WakeGuard" Command="{Binding DeleteEntityCommand}" CommandParameter="{Binding SelectedRow}" />
+                                </ContextMenu>
+                            </ListBox.ContextMenu>
+                            <ListBox.ItemTemplate>
+                                <DataTemplate x:DataType="vm:BlockerEntityRowViewModel">
+                                    <Border
+                                        BorderBrush="{DynamicResource InsetDividerBrush}"
+                                        BorderThickness="0,0,0,1"
+                                        Padding="10,8">
+                                        <Grid ColumnSpacing="8">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="1.6*" MinWidth="130" />
+                                                <ColumnDefinition Width="68" />
+                                                <ColumnDefinition Width="114" />
+                                                <ColumnDefinition Width="1.2*" MinWidth="110" />
+                                                <ColumnDefinition Width="112" />
+                                                <ColumnDefinition Width="38" />
+                                                <ColumnDefinition Width="80" />
+                                            </Grid.ColumnDefinitions>
+
+                                            <!-- Caller (Icon + Truncated Name) -->
+                                            <Grid
+                                                Grid.Column="0"
+                                                ColumnDefinitions="Auto,*"
+                                                ColumnSpacing="8"
+                                                VerticalAlignment="Center"
+                                                ToolTip.Tip="{Binding NameToolTip, Converter={x:Static conv:NonEmptyToolTipConverter.Instance}}">
+                                                <Image
+                                                    Grid.Column="0"
+                                                    Source="{Binding ExeIcon}"
+                                                    Width="16"
+                                                    Height="16"
+                                                    VerticalAlignment="Center"
+                                                    IsVisible="{Binding ExeIcon, Converter={x:Static ObjectConverters.IsNotNull}}" />
+                                                <TextBlock
+                                                    Grid.Column="1"
+                                                    Text="{Binding CanonicalName}"
+                                                    FontSize="12.5"
+                                                    FontWeight="Medium"
+                                                    Foreground="{DynamicResource TextPrimaryBrush}"
+                                                    MaxLines="1"
+                                                    TextTrimming="CharacterEllipsis"
+                                                    VerticalAlignment="Center" />
+                                            </Grid>
+
+                                            <!-- Type Tag -->
+                                            <Border Grid.Column="1" Classes="req-tag" HorizontalAlignment="Left">
+                                                <TextBlock
+                                                    Text="{Binding CallerTypeLabel}"
+                                                    FontSize="11"
+                                                    Foreground="{DynamicResource TextSecondaryBrush}" />
+                                            </Border>
+
+                                            <!-- Status Pill + Optional Compact D/S Badges (Beside, Never Overlapping) -->
+                                            <StackPanel
+                                                Grid.Column="2"
+                                                Orientation="Horizontal"
+                                                Spacing="4"
+                                                VerticalAlignment="Center">
+                                                <Border
+                                                    Classes="status-chip"
+                                                    Classes.ok="{Binding IsStatusOk}"
+                                                    Classes.warn="{Binding IsStatusWarn}"
+                                                    Classes.accent="{Binding IsStatusAccent}"
+                                                    ToolTip.Tip="{Binding StatusToolTip, Converter={x:Static conv:NonEmptyToolTipConverter.Instance}}">
+                                                    <StackPanel Orientation="Horizontal" Spacing="5">
+                                                        <Ellipse
+                                                            Classes="status-dot"
+                                                            Classes.ok="{Binding IsStatusOk}"
+                                                            Classes.warn="{Binding IsStatusWarn}"
+                                                            Classes.accent="{Binding IsStatusAccent}" />
+                                                        <TextBlock
+                                                            Text="{Binding StatusBadgeText}"
+                                                            FontSize="11"
+                                                            FontWeight="SemiBold"
+                                                            Foreground="{DynamicResource TextPrimaryBrush}" />
+                                                    </StackPanel>
+                                                </Border>
+
+                                                <StackPanel Orientation="Horizontal" Spacing="3" VerticalAlignment="Center">
+                                                    <Border
+                                                        Classes="req-tag"
+                                                        Padding="5,1"
+                                                        Background="{DynamicResource StatusAccentBgBrush}"
+                                                        BorderBrush="{DynamicResource AccentBorderBrush}"
+                                                        IsVisible="{Binding HasDisplayViolation}"
+                                                        ToolTip.Tip="Observed blocking display turn-off">
+                                                        <TextBlock Text="D" FontSize="10" FontWeight="SemiBold" Foreground="{DynamicResource AccentTextBrush}" />
+                                                    </Border>
+                                                    <Border
+                                                        Classes="req-tag"
+                                                        Padding="5,1"
+                                                        Background="{DynamicResource StatusWarnBgBrush}"
+                                                        BorderBrush="{DynamicResource StatusWarnBrush}"
+                                                        IsVisible="{Binding HasSleepViolation}"
+                                                        ToolTip.Tip="Observed blocking system sleep">
+                                                        <TextBlock Text="S" FontSize="10" FontWeight="SemiBold" Foreground="{DynamicResource StatusWarnBrush}" />
+                                                    </Border>
+                                                </StackPanel>
+                                            </StackPanel>
+
+                                            <!-- Request Types as Horizontal Pill Tags -->
+                                            <Grid
+                                                Grid.Column="3"
+                                                VerticalAlignment="Center"
+                                                ToolTip.Tip="{Binding RequestTypesToolTip, Converter={x:Static conv:NonEmptyToolTipConverter.Instance}}">
+                                                <TextBlock
+                                                    Text="&#x2014;"
+                                                    FontSize="12"
+                                                    Foreground="{DynamicResource TextMutedBrush}"
+                                                    IsVisible="{Binding !HasRequestTypeBadges}"
+                                                    VerticalAlignment="Center" />
+                                                <ItemsControl
+                                                    ItemsSource="{Binding RequestTypeBadges}"
+                                                    IsVisible="{Binding HasRequestTypeBadges}"
+                                                    VerticalAlignment="Center">
+                                                    <ItemsControl.ItemsPanel>
+                                                        <ItemsPanelTemplate>
+                                                            <WrapPanel Orientation="Horizontal" />
+                                                        </ItemsPanelTemplate>
+                                                    </ItemsControl.ItemsPanel>
+                                                    <ItemsControl.ItemTemplate>
+                                                        <DataTemplate x:DataType="x:String">
+                                                            <Border Classes="req-tag" Margin="0,2,4,2">
+                                                                <TextBlock
+                                                                    Text="{Binding}"
+                                                                    FontSize="10.5"
+                                                                    FontWeight="SemiBold"
+                                                                    Foreground="{DynamicResource TextSecondaryBrush}" />
+                                                            </Border>
+                                                        </DataTemplate>
+                                                    </ItemsControl.ItemTemplate>
+                                                </ItemsControl>
+                                            </Grid>
+
+                                            <!-- Last Seen -->
+                                            <TextBlock
+                                                Grid.Column="4"
+                                                Classes="tnum"
+                                                Text="{Binding LastOccurrenceText}"
+                                                FontSize="11.5"
+                                                Foreground="{DynamicResource TextSecondaryBrush}"
+                                                MaxLines="1"
+                                                VerticalAlignment="Center" />
+
+                                            <!-- Hits -->
+                                            <TextBlock
+                                                Grid.Column="5"
+                                                Classes="tnum"
+                                                Text="{Binding TotalViolations}"
+                                                FontSize="12"
+                                                Foreground="{DynamicResource TextPrimaryBrush}"
+                                                HorizontalAlignment="Right"
+                                                VerticalAlignment="Center" />
+
+                                            <!-- Action -->
+                                            <Button
+                                                Grid.Column="6"
+                                                HorizontalAlignment="Right"
+                                                Theme="{StaticResource SecondaryButton}"
+                                                Padding="8,4"
+                                                Content="{Binding ToggleLabel}"
+                                                ToolTip.Tip="{Binding ActionToolTip}"
+                                                Command="{Binding $parent[UserControl].((vm:BlockersViewModel)DataContext).ToggleEntityCommand}"
+                                                CommandParameter="{Binding}" />
+                                        </Grid>
+                                    </Border>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+                    </Grid>
+                </ScrollViewer>
+            </Border>
+
+            <!-- Collapsible Historical Detail Sidebar (Default Closed, Scrollbar Safe) -->
+            <Border
+                Grid.Column="1"
+                Classes="card"
+                Width="348"
+                Padding="16,14"
+                IsVisible="{Binding IsDetailPanelVisible}">
+                <Grid RowDefinitions="Auto,*">
+                    <Grid Grid.Row="0" ColumnDefinitions="*,Auto" ColumnSpacing="4" Margin="0,0,0,10">
+                        <TextBlock
+                            Grid.Column="0"
+                            Classes="card-title"
+                            Text="Historical Details"
+                            VerticalAlignment="Center" />
+                        <Button
+                            Grid.Column="1"
+                            Theme="{StaticResource IconButton}"
+                            Width="26"
+                            Height="26"
+                            Content="&#x2715;"
+                            Command="{Binding CloseDetailPanelCommand}"
+                            ToolTip.Tip="Close historical details" />
+                    </Grid>
+
+                    <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+                        <StackPanel Spacing="10" Margin="0,0,14,0">
+                            <TextBlock
+                                Text="Select a row on the left to inspect violation history, override changes, notes, and paths/IDs."
+                                Foreground="{DynamicResource TextMutedBrush}"
+                                FontSize="12"
+                                TextWrapping="Wrap"
+                                IsVisible="{Binding SelectedRow, Converter={x:Static ObjectConverters.IsNull}}" />
+
+                            <StackPanel Spacing="10" IsVisible="{Binding SelectedRow, Converter={x:Static ObjectConverters.IsNotNull}}">
+                                <StackPanel Spacing="2">
+                                    <TextBlock
+                                        Text="{Binding SelectedRow.CanonicalName, FallbackValue=''}"
+                                        FontSize="15.5"
+                                        FontWeight="SemiBold"
+                                        Foreground="{DynamicResource TextPrimaryBrush}"
+                                        TextWrapping="Wrap" />
+                                    <TextBlock FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}">
+                                        <Run Text="{Binding SelectedRow.CallerTypeLabel, FallbackValue=''}" />
+                                        <Run Text=" &#x00B7; Added " />
+                                        <Run Text="{Binding SelectedDateAddedText}" />
+                                    </TextBlock>
+                                </StackPanel>
+
+                                <WrapPanel Orientation="Horizontal">
+                                    <Button Content="Edit Types" Theme="{StaticResource SecondaryButton}" Command="{Binding EditRequestTypesCommand}" CommandParameter="{Binding SelectedRow}" ToolTip.Tip="Choose which power request types (DISPLAY, SYSTEM, AWAYMODE, EXECUTION) are overridden." Margin="0,0,6,6" />
+                                    <Button Content="Adopt as Managed" Theme="{StaticResource AccentButton}" Command="{Binding AdoptExternalCommand}" CommandParameter="{Binding SelectedRow}" IsVisible="{Binding SelectedRow.IsExternal, FallbackValue=False}" ToolTip.Tip="Adopt this external Windows override under WakeGuard management so drift checks and Revert All include it." Margin="0,0,6,6" />
+                                    <Button Content="Re-apply" Theme="{StaticResource SecondaryButton}" Command="{Binding ReapplyDriftedCommand}" CommandParameter="{Binding SelectedRow}" IsVisible="{Binding SelectedRow.IsDrifted, FallbackValue=False}" ToolTip.Tip="Re-apply the managed Windows override after drift was detected." Margin="0,0,6,6" />
+                                    <Button Content="Update Block" Theme="{StaticResource SecondaryButton}" Classes="danger" Command="{Binding UpdateDriverBlockCommand}" CommandParameter="{Binding SelectedRow}" IsVisible="{Binding SelectedRow.HasDriverHardwareIdDrift, FallbackValue=False}" ToolTip.Tip="Update this driver override to the newly detected hardware instance ID and remove stale IDs." Margin="0,0,6,6" />
+                                    <Button Content="Allow" Theme="{StaticResource SecondaryButton}" Command="{Binding MarkAllowedCommand}" CommandParameter="{Binding SelectedRow}" ToolTip.Tip="Remove any active override and mark this caller as Allowed so alerts are suppressed." Margin="0,0,6,6" />
+                                    <Button Content="Delete" Theme="{StaticResource SecondaryButton}" Classes="danger" Command="{Binding DeleteEntityCommand}" CommandParameter="{Binding SelectedRow}" ToolTip.Tip="Delete this caller record and its history from WakeGuard's local database." Margin="0,0,0,6" />
+                                </WrapPanel>
+
+                                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8" IsVisible="{Binding SelectedRow.HasResolvedPath, FallbackValue=False}">
+                                    <TextBlock
+                                        Grid.Column="0"
+                                        Text="{Binding SelectedResolvedPath}"
+                                        FontSize="11.5"
+                                        Foreground="{DynamicResource TextMutedBrush}"
+                                        TextTrimming="CharacterEllipsis"
+                                        VerticalAlignment="Center"
+                                        ToolTip.Tip="{Binding SelectedResolvedPath, Converter={x:Static conv:NonEmptyToolTipConverter.Instance}}" />
+                                    <Button
+                                        Grid.Column="1"
+                                        Content="Open location"
+                                        Theme="{StaticResource GhostButton}"
+                                        Command="{Binding OpenSelectedFileLocationCommand}"
+                                        ToolTip.Tip="Open the containing folder and select the executable in Windows Explorer." />
+                                </Grid>
+
+                                <Border Classes="divider" />
+
+                                <StackPanel Spacing="6">
+                                    <TextBlock Classes="control-label" Text="Note" />
+                                    <TextBox
+                                        Text="{Binding SelectedNoteDraft}"
+                                        AcceptsReturn="True"
+                                        TextWrapping="Wrap"
+                                        MinHeight="56"
+                                        MaxHeight="96"
+                                        VerticalContentAlignment="Top"
+                                        ToolTip.Tip="Optional personal note saved locally for this caller." />
+                                    <Button
+                                        Content="Save Note"
+                                        Theme="{StaticResource SecondaryButton}"
+                                        HorizontalAlignment="Right"
+                                        Command="{Binding SaveSelectedNoteCommand}"
+                                        ToolTip.Tip="Save this note locally to WakeGuard's database." />
+                                </StackPanel>
+
+                                <Border Classes="divider" />
+
+                                <TextBlock Text="Observed Paths / Hardware Instance IDs" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondaryBrush}" />
+                                <ItemsControl ItemsSource="{Binding SelectedInstances}">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate x:DataType="models:RequestEntityInstance">
+                                            <Border Classes="inset" Padding="8,6" Margin="0,0,0,4">
+                                                <StackPanel Spacing="2">
+                                                    <TextBlock Text="{Binding RawCallerName}" FontSize="11.5" Foreground="{DynamicResource TextPrimaryBrush}" TextWrapping="Wrap" />
+                                                    <TextBlock Classes="tnum" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}">
+                                                        <Run Text="Seen " />
+                                                        <Run Text="{Binding SeenCount}" />
+                                                        <Run Text="x &#x00B7; Override active: " />
+                                                        <Run Text="{Binding IsOverrideActive}" />
+                                                    </TextBlock>
+                                                </StackPanel>
+                                            </Border>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+
+                                <TextBlock Text="Violation History" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondaryBrush}" />
+                                <TextBlock Text="No violations recorded yet." FontSize="11.5" Foreground="{DynamicResource TextMutedBrush}" IsVisible="{Binding HasNoViolations}" />
+                                <ItemsControl ItemsSource="{Binding SelectedViolations}">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate x:DataType="vm:EntityViolationHistoryItem">
+                                            <Border Classes="inset" Padding="8,6" Margin="0,0,0,4">
+                                                <StackPanel Spacing="2">
+                                                    <TextBlock Classes="tnum" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}">
+                                                        <Run Text="{Binding TimestampText}" />
+                                                        <Run Text=" &#x00B7; " />
+                                                        <Run Text="{Binding KindText}" />
+                                                    </TextBlock>
+                                                    <TextBlock FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap">
+                                                        <Run Text="{Binding DurationText}" />
+                                                        <Run Text=" &#x00B7; Plan: " />
+                                                        <Run Text="{Binding PlanName}" />
+                                                        <Run Text=" &#x00B7; " />
+                                                        <Run Text="{Binding RequestTypes}" />
+                                                    </TextBlock>
+                                                    <TextBlock Text="{Binding Reason}" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" TextWrapping="Wrap" IsVisible="{Binding HasReason}" />
+                                                    <TextBlock Text="{Binding AudioSessionsSummary}" FontSize="11" Foreground="{DynamicResource AccentTextBrush}" TextWrapping="Wrap" IsVisible="{Binding HasAudioSummary}" />
+                                                </StackPanel>
+                                            </Border>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+
+                                <TextBlock Text="Override Change History" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondaryBrush}" />
+                                <TextBlock Text="No override changes recorded yet." FontSize="11.5" Foreground="{DynamicResource TextMutedBrush}" IsVisible="{Binding HasNoChangeLog}" />
+                                <ItemsControl ItemsSource="{Binding SelectedChangeLog}">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate x:DataType="vm:EntityChangeHistoryItem">
+                                            <Border Classes="inset" Padding="8,6" Margin="0,0,0,4">
+                                                <StackPanel Spacing="2">
+                                                    <TextBlock Classes="tnum" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}">
+                                                        <Run Text="{Binding TimestampText}" />
+                                                        <Run Text=" &#x00B7; " />
+                                                        <Run Text="{Binding ActionText}" />
+                                                    </TextBlock>
+                                                    <TextBlock FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap">
+                                                        <Run Text="{Binding TransitionText}" />
+                                                        <Run Text=" (" />
+                                                        <Run Text="{Binding InitiatorText}" />
+                                                        <Run Text=")" />
+                                                    </TextBlock>
+                                                </StackPanel>
+                                            </Border>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+
+                                <Expander
+                                    Header="Technical Details"
+                                    IsExpanded="False"
+                                    HorizontalAlignment="Stretch">
+                                    <StackPanel Spacing="6" Margin="0,6,0,0">
+                                        <Button
+                                            Content="Copy"
+                                            Theme="{StaticResource GhostButton}"
+                                            HorizontalAlignment="Right"
+                                            Command="{Binding CopyTechnicalDetailsCommand}"
+                                            ToolTip.Tip="Copy raw entity keys, registry paths, and powercfg commands to clipboard." />
+                                        <TextBox
+                                            Theme="{StaticResource MonospacePreviewBox}"
+                                            Text="{Binding SelectedTechnicalDetails, Mode=OneWay}"
+                                            Padding="10,8,16,8"
+                                            MinHeight="120"
+                                            MaxHeight="220" />
+                                    </StackPanel>
+                                </Expander>
+                            </StackPanel>
+                        </StackPanel>
+                    </ScrollViewer>
+                </Grid>
+            </Border>
+        </Grid>
+    </Grid>
+</UserControl>

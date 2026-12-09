@@ -1,0 +1,111 @@
+<Window
+    x:Class="WakeGuard.App.Views.PowerActionCountdownWindow"
+    xmlns="https://github.com/avaloniaui"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    x:CompileBindings="True"
+    x:DataType="x:Object"
+    Classes="app-window"
+    Title="WakeGuard — Power Action Countdown"
+    Icon="avares://WakeGuard.App/Assets/WakeGuard.ico"
+    WindowStartupLocation="CenterScreen"
+    CanResize="False"
+    Topmost="True"
+    ShowInTaskbar="False"
+    SizeToContent="Height"
+    Width="450"
+    ExtendClientAreaToDecorationsHint="True"
+    ExtendClientAreaTitleBarHeightHint="0"
+    WindowDecorations="BorderOnly">
+    <Grid RowDefinitions="32,*">
+        <Border
+            Grid.Row="0"
+            Classes="title-surface"
+            BorderBrush="{DynamicResource TitleBorderBrush}"
+            BorderThickness="0,0,0,1"
+            PointerPressed="OnTitleBarPointerPressed">
+            <Grid ColumnDefinitions="*,Auto">
+                <TextBlock
+                    Margin="12,0,0,0"
+                    VerticalAlignment="Center"
+                    FontSize="12"
+                    FontWeight="SemiBold"
+                    Foreground="{DynamicResource StatusWarnBrush}"
+                    Text="WakeGuard — Power Action Countdown" />
+                <Button
+                    Grid.Column="1"
+                    Theme="{StaticResource CaptionButton}"
+                    Classes="close"
+                    Content="&#x2715;"
+                    Click="OnCancelClick" />
+            </Grid>
+        </Border>
+
+        <Border
+            Grid.Row="1"
+            Classes="card"
+            CornerRadius="0"
+            BorderBrush="{DynamicResource StatusWarnBrush}"
+            BorderThickness="0,2,0,0"
+            Padding="18">
+            <StackPanel>
+                <TextBlock
+                    x:Name="HeadlineText"
+                    Text="Preparing power action..."
+                    FontSize="16"
+                    FontWeight="SemiBold"
+                    Foreground="{DynamicResource TextPrimaryBrush}"
+                    TextWrapping="Wrap" />
+
+                <TextBlock
+                    x:Name="ReasonText"
+                    Margin="0,8,0,0"
+                    FontSize="12.5"
+                    Foreground="{DynamicResource TextSecondaryBrush}"
+                    TextWrapping="Wrap" />
+
+                <TextBlock
+                    x:Name="CountdownText"
+                    Classes="tnum"
+                    Margin="0,14,0,6"
+                    FontSize="13.5"
+                    FontWeight="SemiBold"
+                    Foreground="{DynamicResource StatusWarnBrush}" />
+
+                <ProgressBar
+                    x:Name="CountdownBar"
+                    Height="6"
+                    Minimum="0"
+                    Maximum="100"
+                    Value="100"
+                    Foreground="{DynamicResource StatusWarnBrush}"
+                    Background="{DynamicResource InsetBrush}" />
+
+                <StackPanel
+                    Margin="0,16,0,0"
+                    Orientation="Horizontal"
+                    HorizontalAlignment="Right"
+                    Spacing="8">
+                    <Button
+                        x:Name="CancelButton"
+                        Content="Cancel"
+                        Theme="{StaticResource SecondaryButton}"
+                        IsCancel="True"
+                        Click="OnCancelClick" />
+                    <Button
+                        x:Name="DelayButton"
+                        Content="Delay +15 min"
+                        Theme="{StaticResource SecondaryButton}"
+                        IsVisible="False"
+                        Click="OnDelayClick" />
+                    <Button
+                        x:Name="ConfirmNowButton"
+                        Content="Do It Now"
+                        Theme="{StaticResource SecondaryButton}"
+                        Classes="accent"
+                        IsDefault="True"
+                        Click="OnConfirmNowClick" />
+                </StackPanel>
+            </StackPanel>
+        </Border>
+    </Grid>
+</Window>
