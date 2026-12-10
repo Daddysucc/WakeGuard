@@ -37,7 +37,7 @@ VersionInfoProductTextVersion={#AppVersion}
 VersionInfoVersion={#AppVersionNumber}
 VersionInfoProductVersion={#AppVersionNumber}
 #endif
-; WakeGuard always runs elevated (requireAdministrator), so it installs for all users
+; WakeGuard always runs elevated, so it installs for all users (and registers its launcher task, below)
 PrivilegesRequired=admin
 ; Files can't be replaced while WakeGuard is running (the app's single-instance mutex)
 AppMutex=Local\WakeGuard_SingleInstance_Mutex_v1
@@ -72,6 +72,9 @@ Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: desktopicon
 
 [Run]
+; Registers the "WakeGuard Launcher" task (highest privileges, this user), so that opening WakeGuard starts it
+; elevated without a UAC prompt. Runs elevated, as part of the installation.
+Filename: "{app}\{#AppExeName}"; Parameters: "--register-launcher"; Flags: runhidden waituntilterminated; StatusMsg: "Registering WakeGuard to start with administrator rights..."
 Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
 ; When the app updates itself (installing silently), it's started again afterwards
 Filename: "{app}\{#AppExeName}"; Flags: nowait; Check: IsUpdating
@@ -79,6 +82,8 @@ Filename: "{app}\{#AppExeName}"; Flags: nowait; Check: IsUpdating
 [UninstallRun]
 ; Removes the "Start with Windows" logon task that WakeGuard registers in Task Scheduler
 Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN ""WakeGuard"" /F"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveStartupTask"
+; Removes the "WakeGuard Launcher" task that starts WakeGuard elevated without a UAC prompt
+Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN ""WakeGuard Launcher"" /F"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveLauncherTask"
 
 [UninstallDelete]
 ; Leftovers from in-place updates (settings and history in %ProgramData%\WakeGuard are kept)

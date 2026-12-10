@@ -80,6 +80,7 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
     private DateTimeOffset _lastTopCpuSampleUtc = DateTimeOffset.MinValue;
     private Dictionary<int, (string Name, double CpuMs)> _prevProcCpuMs = new();
     private string? _cachedTopCpuProcessName;
+    private readonly RequestOwnerActivitySampler _requestOwnerSampler = new();
     private readonly InputIdleFilter.PhysicalKeyTransitionTracker _physicalKeyTracker = new();
 
     private IntPtr _pdhDiskQuery = IntPtr.Zero;
@@ -223,6 +224,19 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
 
+        IReadOnlyDictionary<string, RequestOwnerActivity>? requestOwnerActivity = null;
+        if (pollSystemResources)
+        {
+            try
+            {
+                requestOwnerActivity = _requestOwnerSampler.Sample(extList, nowUtc);
+            }
+            catch
+            {
+                // Per-process attribution is best effort; the evaluator falls back to whole-system signals
+            }
+        }
+
         var minInputIdle = keyboardIdle < mouseIdle ? keyboardIdle : mouseIdle;
         if (hasController && controllerIdle < minInputIdle)
         {
@@ -278,7 +292,8 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
             IsSessionLocked: isSessionLocked,
             GpuVideoDecodePercent: gpuVideoDecodePct,
             ForegroundAppName: foregroundApp,
-            DisplayPowerState: displayPowerState);
+            DisplayPowerState: displayPowerState,
+            RequestOwnerActivity: requestOwnerActivity);
     }
 
     public IReadOnlyList<string> GetNetworkAdapterNames()

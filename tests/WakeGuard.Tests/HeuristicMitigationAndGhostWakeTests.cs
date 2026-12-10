@@ -107,6 +107,9 @@ public sealed class HeuristicMitigationAndGhostWakeTests
         public List<(CallerType Type, string Raw)> RemovedOverrides { get; } = [];
         public List<string> DisabledWakeDevices { get; } = [];
         public List<string> RestoredWakeDevices { get; } = [];
+        public PowerRequestTypeFlags PreviousFlagsOnApply { get; set; } = PowerRequestTypeFlags.None;
+        public string? ResolvedWakeDeviceName { get; set; }
+        public bool FailReverts { get; set; }
 
         public Task<PowerCommandResult> ApplyTemporaryRequestOverrideAsync(
             CallerType callerType,
@@ -115,16 +118,20 @@ public sealed class HeuristicMitigationAndGhostWakeTests
             CancellationToken ct = default)
         {
             AppliedOverrides.Add((callerType, rawCallerName, flags));
-            return Task.FromResult(new PowerCommandResult(true, $"FAKE_powercfg /requestsoverride {callerType} \"{rawCallerName}\" {flags}"));
+            return Task.FromResult(new PowerCommandResult(true, $"FAKE_powercfg /requestsoverride {callerType} \"{rawCallerName}\" {flags}", 0, null, PreviousFlagsOnApply));
         }
+
+        public List<PowerRequestTypeFlags> RestoredOverrideFlags { get; } = [];
 
         public Task<PowerCommandResult> RemoveTemporaryRequestOverrideAsync(
             CallerType callerType,
             string rawCallerName,
+            PowerRequestTypeFlags previousFlags,
             CancellationToken ct = default)
         {
             RemovedOverrides.Add((callerType, rawCallerName));
-            return Task.FromResult(new PowerCommandResult(true, $"FAKE_powercfg /requestsoverride {callerType} \"{rawCallerName}\""));
+            RestoredOverrideFlags.Add(previousFlags);
+            return Task.FromResult(new PowerCommandResult(!FailReverts, $"FAKE_powercfg /requestsoverride {callerType} \"{rawCallerName}\""));
         }
 
         public Task<PowerCommandResult> ApplyTemporaryDisableDeviceWakeAsync(
@@ -132,7 +139,7 @@ public sealed class HeuristicMitigationAndGhostWakeTests
             CancellationToken ct = default)
         {
             DisabledWakeDevices.Add(deviceName);
-            return Task.FromResult(new PowerCommandResult(true, $"FAKE_powercfg /devicedisablewake \"{deviceName}\""));
+            return Task.FromResult(new PowerCommandResult(true, $"FAKE_powercfg /devicedisablewake \"{deviceName}\"", AppliedTarget: ResolvedWakeDeviceName ?? deviceName));
         }
 
         public Task<PowerCommandResult> RestoreDeviceWakeAsync(
@@ -140,7 +147,7 @@ public sealed class HeuristicMitigationAndGhostWakeTests
             CancellationToken ct = default)
         {
             RestoredWakeDevices.Add(deviceName);
-            return Task.FromResult(new PowerCommandResult(true, $"FAKE_powercfg /deviceenablewake \"{deviceName}\""));
+            return Task.FromResult(new PowerCommandResult(!FailReverts, $"FAKE_powercfg /deviceenablewake \"{deviceName}\""));
         }
     }
 
@@ -546,5 +553,115 @@ public sealed class HeuristicMitigationAndGhostWakeTests
         Assert.Contains(ChangeActionType.HeuristicMitigationApplied, actions);
         Assert.Contains(ChangeActionType.HeuristicProbeCompleted, actions);
         Assert.Contains(ChangeActionType.HeuristicMitigationReverted, actions);
+    }
+
+    private static TemporaryMitigationRecord OverdueOverride(PowerRequestTypeFlags? previousFlags) => new()
+    {
+        MitigationId = "ov_1",
+        Kind = MitigationKind.TemporaryRequestOverride,
+        State = MitigationState.Active,
+        TargetName = "sync-agent.exe",
+        CanonicalKey = "PROCESS:sync-agent.exe",
+        RawTargetName = "sync-agent.exe",
+        CallerType = CallerType.Process,
+        MitigatedRequestFlags = PowerRequestTypeFlags.System,
+        PreviousOverrideFlags = previousFlags,
+        CreatedUtc = T0.AddHours(-30),
+        ExpiresUtc = T0.AddHours(-6)
+    };
+
+    private static SleepControlCoordinator StartCoordinator(
+        TempDatabaseFixture db,
+        SleepControlConfigStore configStore,
+        FakeMitigationController mitController,
+        HeuristicMitigationStoreState state)
+    {
+        configStore.SaveHeuristicMitigations(state, T0.AddHours(-30));
+        var cfg = configStore.Load();
+        cfg.Mode = SleepControlMode.Heuristic;
+        cfg.Heuristic.EnableTemporarySystemMitigations = true;
+        configStore.Save(cfg, T0.AddMinutes(-1));
+        var plan = new ActivePowerPlanInfo(PowerBroadcastConstants.SchemeBalanced, "Balanced", 600, 1800);
+        return new SleepControlCoordinator(
+            configStore, db.Store, new FakeTelemetryProvider(), new FakePowerController(), () => [], () => plan,
+            initialNowUtc: T0, mitigationController: mitController);
+    }
+
+    [Fact]
+    public void Revert_RestoresTheUsersOwnPreviousOverride_InsteadOfDeletingIt()
+    {
+        using var db = new TempDatabaseFixture();
+        var configStore = new SleepControlConfigStore(db.Store);
+        var mitController = new FakeMitigationController();
+
+        using var coord = StartCoordinator(db, configStore, mitController, new HeuristicMitigationStoreState
+        {
+            ActiveMitigations = [OverdueOverride(PowerRequestTypeFlags.Display)]
+        });
+
+        // The user had their own DISPLAY override before the temporary SYSTEM one: it is put back, not removed
+        Assert.Equal([PowerRequestTypeFlags.Display], mitController.RestoredOverrideFlags);
+        Assert.Empty(configStore.LoadHeuristicMitigations().ActiveMitigations);
+    }
+
+    [Fact]
+    public void Revert_OfRecordsFromOlderVersions_StillRemovesTheOverride()
+    {
+        using var db = new TempDatabaseFixture();
+        var configStore = new SleepControlConfigStore(db.Store);
+        var mitController = new FakeMitigationController();
+
+        using var coord = StartCoordinator(db, configStore, mitController, new HeuristicMitigationStoreState
+        {
+            ActiveMitigations = [OverdueOverride(previousFlags: null)]
+        });
+
+        Assert.Equal([PowerRequestTypeFlags.None], mitController.RestoredOverrideFlags);
+    }
+
+    [Fact]
+    public void WakeArmRestore_UsesTheExactDeviceNameThatWasDisarmed()
+    {
+        using var db = new TempDatabaseFixture();
+        var configStore = new SleepControlConfigStore(db.Store);
+        var mitController = new FakeMitigationController();
+
+        using var coord = StartCoordinator(db, configStore, mitController, new HeuristicMitigationStoreState
+        {
+            ActiveMitigations =
+            [
+                new TemporaryMitigationRecord
+                {
+                    MitigationId = "gw_1",
+                    Kind = MitigationKind.TemporaryWakeArmDisable,
+                    State = MitigationState.Active,
+                    TargetName = "USB Mouse",
+                    CanonicalKey = "USB Mouse",
+                    RawTargetName = "USB Mouse",
+                    AppliedTargetName = "HID-compliant mouse (002)",
+                    CreatedUtc = T0.AddHours(-30),
+                    ExpiresUtc = T0.AddHours(-6)
+                }
+            ]
+        });
+
+        Assert.Equal(["HID-compliant mouse (002)"], mitController.RestoredWakeDevices);
+    }
+
+    [Fact]
+    public void FailedAutomaticRevert_KeepsTheMitigation_SoItIsRetried()
+    {
+        using var db = new TempDatabaseFixture();
+        var configStore = new SleepControlConfigStore(db.Store);
+        var mitController = new FakeMitigationController { FailReverts = true };
+
+        using var coord = StartCoordinator(db, configStore, mitController, new HeuristicMitigationStoreState
+        {
+            ActiveMitigations = [OverdueOverride(PowerRequestTypeFlags.None)]
+        });
+
+        var kept = Assert.Single(configStore.LoadHeuristicMitigations().ActiveMitigations);
+        Assert.Equal(1, kept.RevertFailureCount);
+        Assert.Contains(db.Store.GetChangeLog(50), e => e.ActionType == ChangeActionType.HeuristicMitigationExpired && !e.Succeeded);
     }
 }

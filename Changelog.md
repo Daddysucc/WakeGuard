@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- WakeGuard now always starts with Administrator rights and no UAC prompt: the installer registers a `WakeGuard Launcher` task that opening WakeGuard uses to start elevated. Previously the app launched by the installer could run without Administrator rights, and every later start showed a UAC prompt.
+- Heuristic Auto-Sleep no longer mistakes long unattended jobs (downloads, renders, backups) for idle noise: they used to be pruned after about 15 minutes and the PC slept about 22 minutes in. Only low-level chatter is pruned now.
+- Stuck wakelocks are judged by the CPU and disk activity of the process that holds them, when it can be measured: a working process keeps its wakelock (up to 3 hours while you're away), and an idle one is treated as stuck even while other work keeps the machine busy.
+- Temporary request overrides now keep and restore your own existing override for the same program instead of replacing and then deleting it; temporary wake disables re-arm the exact device that was disarmed; and a failed automatic revert is retried instead of forgotten.
+- A mitigation probe no longer re-applies a mitigation because a program held its wakelock while you were using the PC.
+- The Start with Windows task now runs WakeGuard at normal priority (it ran at below-normal CPU and low I/O priority).
+
 ## 1.0.1
 
 - Added Windows Installer packages (`WakeGuard-Installer.win-x64.exe` and `WakeGuard-Installer.win-arm64.exe`) that install to `Program Files`, create a Start Menu shortcut and optional Desktop shortcut, register a Windows Installed Apps uninstaller, and clean up the Windows startup task on uninstall while keeping user history and settings intact.

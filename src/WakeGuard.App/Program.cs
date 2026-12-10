@@ -109,6 +109,13 @@ public static partial class Program
     public static int Main(string[] args)
     {
         CrashLogger.RegisterGlobalHandlers();
+
+        // Unelevated starts hand off to the elevated copy (via the launcher task, so without a UAC prompt) and exit
+        if (ElevationLauncher.HandleStartup(args, ExecutableFilePath, IsInstalled) is { } handoffExitCode)
+        {
+            return handoffExitCode;
+        }
+
         TrySetAppUserModelId();
 
         if (UpdateHandoff.TryParsePreviousVersionProcessId(args) is { } previousPid)
@@ -128,6 +135,7 @@ public static partial class Program
         try
         {
             UpdateHandoff.CleanUp(ExecutableFilePath);
+            ElevationLauncher.EnsureLauncherTaskInBackground(ExecutableFilePath, IsInstalled);
             return BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
         }
         catch (Exception ex)

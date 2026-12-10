@@ -6,7 +6,9 @@ public sealed record PowerCommandResult(
     bool Succeeded,
     string CommandText,
     int? ExitCode = null,
-    string? ErrorMessage = null);
+    string? ErrorMessage = null,
+    PowerRequestTypeFlags? PreviousOverrideFlags = null,
+    string? AppliedTarget = null);
 
 public interface IGameDetectionProvider
 {
@@ -77,17 +79,27 @@ public interface ISystemPowerController : IDisposable
 
 public interface ISystemMitigationController
 {
+    /// <summary>
+    /// Adds <paramref name="flags"/> to the caller's override, keeping any request types it already overrides.
+    /// The result's <see cref="PowerCommandResult.PreviousOverrideFlags"/> holds the types it had before.
+    /// </summary>
     Task<PowerCommandResult> ApplyTemporaryRequestOverrideAsync(
         CallerType callerType,
         string rawCallerName,
         PowerRequestTypeFlags flags,
         CancellationToken ct = default);
 
+    /// <summary>
+    /// Restores the caller's override to <paramref name="previousFlags"/>: removes it when None, otherwise sets it
+    /// back to exactly those request types.
+    /// </summary>
     Task<PowerCommandResult> RemoveTemporaryRequestOverrideAsync(
         CallerType callerType,
         string rawCallerName,
+        PowerRequestTypeFlags previousFlags,
         CancellationToken ct = default);
 
+    /// <summary>The result's <see cref="PowerCommandResult.AppliedTarget"/> is the exact device name disarmed.</summary>
     Task<PowerCommandResult> ApplyTemporaryDisableDeviceWakeAsync(
         string deviceName,
         CancellationToken ct = default);

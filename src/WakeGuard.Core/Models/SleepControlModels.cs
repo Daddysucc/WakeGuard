@@ -164,6 +164,22 @@ public sealed class TemporaryMitigationRecord
     public DateTimeOffset? ProbeEndsUtc { get; set; }
     public int RepeatCount { get; set; } = 1;
     public string EvidenceSummary { get; set; } = string.Empty;
+
+    /// <summary>
+    /// The request types the caller's override already had before this mitigation was applied (None when it had no
+    /// override), so reverting restores them instead of deleting the user's own override. Null for records saved
+    /// before this was tracked: those revert by removing the override, as before.
+    /// </summary>
+    public PowerRequestTypeFlags? PreviousOverrideFlags { get; set; }
+
+    /// <summary>
+    /// The exact <c>powercfg /devicequery wake_armed</c> name that was disarmed, which can differ from the wake
+    /// source name (<see cref="RawTargetName"/>); restoring must use this name.
+    /// </summary>
+    public string? AppliedTargetName { get; set; }
+
+    /// <summary>Failed automatic reverts so far; the record is kept (and retried) until a revert succeeds.</summary>
+    public int RevertFailureCount { get; set; }
 }
 
 public sealed class HeuristicMitigationStoreState
@@ -344,7 +360,15 @@ public sealed record SystemTelemetrySnapshot(
     bool IsSessionLocked = false,
     double GpuVideoDecodePercent = 0,
     string? ForegroundAppName = null,
-    DisplayState DisplayPowerState = DisplayState.On);
+    DisplayState DisplayPowerState = DisplayState.On,
+    IReadOnlyDictionary<string, RequestOwnerActivity>? RequestOwnerActivity = null);
+
+/// <summary>
+/// Recent activity of the process(es) behind one power request (keyed by the request's caller key), used to
+/// tell a wakelock whose owner is working from one whose owner sits idle. CPU is a percentage of the whole
+/// machine; I/O counts reads, writes and other transfers.
+/// </summary>
+public sealed record RequestOwnerActivity(double CpuPercent, double IoKBps, int ProcessCount);
 
 public sealed record HeuristicSignalScore(
     string SignalKey,

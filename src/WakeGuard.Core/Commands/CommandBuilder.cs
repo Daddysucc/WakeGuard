@@ -109,6 +109,12 @@ public static class CommandBuilder
         return new ProcessCommand("schtasks", ["/query", "/tn", taskName.Trim(), "/xml"]);
     }
 
+    public static ProcessCommand BuildRunScheduledTask(string taskName)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(taskName);
+        return new ProcessCommand("schtasks", ["/run", "/tn", taskName.Trim()]);
+    }
+
     public static ProcessCommand BuildDeleteScheduledTask(string taskName)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(taskName);

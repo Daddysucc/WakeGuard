@@ -39,6 +39,20 @@ public sealed class HeuristicAutoSleepEvaluator
     private const double PrunedSurgeResidualWeight = 0.55;
     private const double BriefBlipGraceSeconds = 15.0;
 
+    /// <summary>
+    /// A request's owning process counts as working (so its wakelock isn't stuck) at or above this share of the
+    /// whole machine's CPU (1% = a sixth of one core on a 16-thread CPU) or this much disk/other I/O.
+    /// </summary>
+    public const double OwnerBusyCpuPercent = 1.0;
+    public const double OwnerBusyIoKBps = 100.0;
+
+    /// <summary>
+    /// How long a busy owner can keep its wakelock exempt from the stuck timer while the user is away. Past this,
+    /// the wakelock is judged by whole-system activity again, so a process that spins forever can't hold the PC
+    /// awake indefinitely (heavy work still holds it through the CPU/GPU/Disk/Network signals).
+    /// </summary>
+    public static readonly TimeSpan OwnerBusyMaxHold = TimeSpan.FromHours(3);
+
     private readonly HeuristicBaselineTracker _tracker;
     private readonly HeuristicMitigationStoreState _mitigationState;
 
@@ -48,6 +62,7 @@ public sealed class HeuristicAutoSleepEvaluator
     private readonly Dictionary<string, TimeSpan> _perCallerCumulativeQuietElapsed = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, int> _perCallerIdleRenewals = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, TimeSpan> _perCallerDisplayQuietElapsed = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, TimeSpan> _perCallerOwnerBusyElapsed = new(StringComparer.OrdinalIgnoreCase);
     private HashSet<string> _previousNonAllowedSystemKeys = new(StringComparer.OrdinalIgnoreCase);
 
     private DateTimeOffset _armedUtc;
@@ -126,6 +141,7 @@ public sealed class HeuristicAutoSleepEvaluator
         _perCallerCumulativeQuietElapsed.Clear();
         _perCallerIdleRenewals.Clear();
         _perCallerDisplayQuietElapsed.Clear();
+        _perCallerOwnerBusyElapsed.Clear();
         _previousNonAllowedSystemKeys.Clear();
         _smoothedSignals.Clear();
     }
@@ -562,9 +578,6 @@ public sealed class HeuristicAutoSleepEvaluator
         var anyNonExtWork = compositeScore >= profile.HoldThreshold;
         var isMultiPrimaryWork = activePrimarySignals >= 2;
 
-        // Advance active/probing mitigation TTL lifecycles
-        AdvanceMitigationTtlAndProbes(config, extRequests, anyNonExtWork, nowUtc, adaptationEvents, mitigationEvents);
-
         // Check Tier-1 presence/media/game/RDP/Allowed vetoes first (bypassed under critical low-battery safety when user is idle >= 2m).
         // Passing gamePastFallbackTimeout lets an idle patching game drop its display/game Tier-1 lock
         // while diskOrNetActive guarantees BackgroundWork holds the PC awake (and lets displays dim).
@@ -573,6 +586,12 @@ public sealed class HeuristicAutoSleepEvaluator
             : DetectNonDisplayTier1Veto(
                 telemetry, allowedRequests, rdpWithinHold, rdpClientSuffix,
                 game, gamePastFallbackTimeout, config.StuckDisplayRequestThresholdMinutes, anyNonExtWork, elapsedSec, nowUtc);
+
+        // Advance active/probing mitigation TTL lifecycles (after the veto, so a probe never re-mitigates a request
+        // that is only being held while the user is at the PC)
+        AdvanceMitigationTtlAndProbes(
+            config, extRequests, telemetry, anyNonExtWork, userPresent: nonDisplayVeto is not null,
+            nowUtc, adaptationEvents, mitigationEvents);
 
         // Evaluate ghost wake observation window BEFORE computing OS sleep timeout conflict so fast re-sleep caps quietTarget cleanly
         EvaluatePostWakeObservation(config, nonDisplayVeto is not null, anyNonExtWork, nowUtc, adaptationEvents, mitigationEvents);
@@ -699,6 +718,7 @@ public sealed class HeuristicAutoSleepEvaluator
                 _perCallerQuietElapsed.Clear();
                 _perCallerCumulativeQuietElapsed.Clear();
                 _perCallerIdleRenewals.Clear();
+                _perCallerOwnerBusyElapsed.Clear();
                 _previousNonAllowedSystemKeys.Clear();
 
                 if (_sessionExtraPatienceMinutes > 0)
@@ -762,6 +782,7 @@ public sealed class HeuristicAutoSleepEvaluator
         var anySilentAudioHolding = false;
         string? stuckNote = stuckDisplayNote;
         var anyNonMitigatedSysReq = false;
+        var busyOwnerCallers = new List<string>();
         double maxQuietMinutes = 0;
 
         var currentSysKeys = new HashSet<string>(nonAllowedSystemRequests.Select(GetCallerKey), StringComparer.OrdinalIgnoreCase);
@@ -783,7 +804,27 @@ public sealed class HeuristicAutoSleepEvaluator
                 var key = GetCallerKey(sr);
                 var isNewAppearanceInIdle = !_previousNonAllowedSystemKeys.Contains(key);
 
-                if (anyNonExtWork)
+                // Judge the wakelock by its own process when that can be measured: a working owner isn't stuck
+                // however quiet the machine is, and an idle owner is stuck however busy the rest of the machine is.
+                // Unknown owners (drivers, protected processes) fall back to whole-system activity.
+                var ownerBusy = GetOwnerBusy(telemetry, key);
+                if (ownerBusy == true)
+                {
+                    var busyFor = (_perCallerOwnerBusyElapsed.TryGetValue(key, out var b) ? b : TimeSpan.Zero)
+                                  + TimeSpan.FromSeconds(elapsedSec);
+                    _perCallerOwnerBusyElapsed[key] = busyFor;
+                    if (busyFor < OwnerBusyMaxHold)
+                    {
+                        _perCallerQuietElapsed[key] = TimeSpan.Zero;
+                        anyNonMitigatedSysReq = true;
+                        busyOwnerCallers.Add(sr.CallerName);
+                        continue;
+                    }
+
+                    ownerBusy = null;
+                }
+
+                if (ownerBusy is null && anyNonExtWork)
                 {
                     _perCallerQuietElapsed[key] = TimeSpan.Zero;
                     anyNonMitigatedSysReq = true;
@@ -857,7 +898,9 @@ public sealed class HeuristicAutoSleepEvaluator
                 : "stuck threshold";
             if (anyNonMitigatedSysReq)
             {
-                stuckNote = anyNonExtWork
+                stuckNote = busyOwnerCallers.Count > 0
+                    ? $"Actively holding sleep: {string.Join(", ", busyOwnerCallers.Take(2))} is still working (its own CPU or disk activity)."
+                    : anyNonExtWork
                     ? $"Actively holding sleep: external request ({callersPreview}) with active system workload."
                     : $"Actively holding sleep for external request ({callersPreview}): quiet for {maxQuietMinutes:F1}m / {activeCutoffMinutes:F0}m {cutoffLabel}.";
             }
@@ -1028,7 +1071,9 @@ public sealed class HeuristicAutoSleepEvaluator
     private void AdvanceMitigationTtlAndProbes(
         HeuristicConfig config,
         IReadOnlyList<ExternalRequestInfo> currentRequests,
+        SystemTelemetrySnapshot telemetry,
         bool anyNonExtWork,
+        bool userPresent,
         DateTimeOffset nowUtc,
         List<string> adaptationEvents,
         List<HeuristicMitigationEvent> mitigationEvents)
@@ -1058,11 +1103,16 @@ public sealed class HeuristicAutoSleepEvaluator
 
                 if (m.Kind is MitigationKind.SoftStuckRequest or MitigationKind.TemporaryRequestOverride)
                 {
-                    var stillHoldingQuietly = !anyNonExtWork
+                    var holding = currentRequests.FirstOrDefault(r =>
+                        string.Equals(GetCallerKey(r), m.CanonicalKey, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(r.CallerName, m.TargetName, StringComparison.OrdinalIgnoreCase));
+                    // Quietly = the user is away and the owner is idle (or, when the owner can't be measured,
+                    // the whole machine is quiet). Holding while the user is present is normal, not misbehaving.
+                    var ownerBusy = holding is null ? null : GetOwnerBusy(telemetry, GetCallerKey(holding));
+                    var stillHoldingQuietly = holding is not null
+                        && !userPresent
                         && probeElapsed >= TimeSpan.FromMinutes(2)
-                        && currentRequests.Any(r =>
-                            string.Equals(GetCallerKey(r), m.CanonicalKey, StringComparison.OrdinalIgnoreCase)
-                            || string.Equals(r.CallerName, m.TargetName, StringComparison.OrdinalIgnoreCase));
+                        && (ownerBusy == false || (ownerBusy is null && !anyNonExtWork));
 
                     if (stillHoldingQuietly)
                     {
@@ -1792,6 +1842,12 @@ public sealed class HeuristicAutoSleepEvaluator
     private bool IsKeyAlwaysAllowed(string key) =>
         !string.IsNullOrWhiteSpace(key) && _mitigationState.AlwaysAllowedKeys.Contains(key);
 
+    /// <summary>True/false when the request's owning process was measured, null when it couldn't be.</summary>
+    private static bool? GetOwnerBusy(SystemTelemetrySnapshot telemetry, string callerKey) =>
+        telemetry.RequestOwnerActivity is { } activity && activity.TryGetValue(callerKey, out var owner)
+            ? owner.CpuPercent >= OwnerBusyCpuPercent || owner.IoKBps >= OwnerBusyIoKBps
+            : null;
+
     private static string GetCallerKey(ExternalRequestInfo req) =>
         !string.IsNullOrWhiteSpace(req.CanonicalKey) ? req.CanonicalKey : req.CallerName;
 
@@ -1810,6 +1866,7 @@ public sealed class HeuristicAutoSleepEvaluator
         _perCallerCumulativeQuietElapsed.Remove(canonicalKey);
         _perCallerIdleRenewals.Remove(canonicalKey);
         _perCallerDisplayQuietElapsed.Remove(canonicalKey);
+        _perCallerOwnerBusyElapsed.Remove(canonicalKey);
     }
 
     private IReadOnlyList<GhostWakeIncident> GetRecentGhostWakes(HeuristicConfig config, DateTimeOffset nowUtc)

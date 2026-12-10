@@ -1,5 +1,6 @@
 using WakeGuard.Core.Commands;
 using WakeGuard.Core.Models;
+using WakeGuard.Core.Parsing;
 using WakeGuard.Core.Services;
 
 namespace WakeGuard.App.Services;
@@ -30,7 +31,48 @@ public sealed class WindowsSystemMitigationController : ISystemMitigationControl
             return new PowerCommandResult(false, string.Empty, null, "No overridable request types or caller name.");
         }
 
-        var cmd = CommandBuilder.BuildSetOverride(callerType, rawCallerName.Trim(), filtered);
+        // powercfg /requestsoverride replaces a caller's whole override, so merge with what's there already
+        // (e.g. the user's own DISPLAY override) and remember it, so reverting can put it back.
+        var previous = await QueryExistingOverrideFlagsAsync(callerType, rawCallerName.Trim(), ct).ConfigureAwait(false);
+        if (previous is null)
+        {
+            return new PowerCommandResult(false, "powercfg /requestsoverride", null,
+                "Could not read the current overrides, so the temporary override was not applied (it could overwrite one of yours).");
+        }
+
+        var merged = previous.Value | filtered;
+        if (merged == previous.Value)
+        {
+            // Already overridden for these types: nothing to change, and nothing to undo later
+            return new PowerCommandResult(true, "(already overridden)", 0, null, previous.Value);
+        }
+
+        var cmd = CommandBuilder.BuildSetOverride(callerType, rawCallerName.Trim(), merged);
+        var cmdText = CommandBuilder.FormatForLog(cmd);
+        var res = await _runner.RunAsync(cmd, ct).ConfigureAwait(false);
+        return new PowerCommandResult(
+            res.IsSuccess,
+            cmdText,
+            res.ExitCode,
+            res.IsSuccess ? null : res.StandardError.Trim(),
+            previous.Value);
+    }
+
+    public async Task<PowerCommandResult> RemoveTemporaryRequestOverrideAsync(
+        CallerType callerType,
+        string rawCallerName,
+        PowerRequestTypeFlags previousFlags,
+        CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(rawCallerName))
+        {
+            return new PowerCommandResult(false, string.Empty, null, "Caller name was empty.");
+        }
+
+        var restore = PowerRequestTypeHelper.FilterOverridable(previousFlags);
+        var cmd = restore == PowerRequestTypeFlags.None
+            ? CommandBuilder.BuildRemoveOverride(callerType, rawCallerName.Trim())
+            : CommandBuilder.BuildSetOverride(callerType, rawCallerName.Trim(), restore);
         var cmdText = CommandBuilder.FormatForLog(cmd);
         var res = await _runner.RunAsync(cmd, ct).ConfigureAwait(false);
         return new PowerCommandResult(
@@ -40,24 +82,30 @@ public sealed class WindowsSystemMitigationController : ISystemMitigationControl
             res.IsSuccess ? null : res.StandardError.Trim());
     }
 
-    public async Task<PowerCommandResult> RemoveTemporaryRequestOverrideAsync(
+    /// <summary>The caller's current override types (None when it has none), or null if they couldn't be read.</summary>
+    private async Task<PowerRequestTypeFlags?> QueryExistingOverrideFlagsAsync(
         CallerType callerType,
         string rawCallerName,
-        CancellationToken ct = default)
+        CancellationToken ct)
     {
-        if (string.IsNullOrWhiteSpace(rawCallerName))
+        try
         {
-            return new PowerCommandResult(false, string.Empty, null, "Caller name was empty.");
-        }
+            var res = await _runner.RunAsync(CommandBuilder.BuildQueryOverrides(), ct).ConfigureAwait(false);
+            if (!res.IsSuccess)
+            {
+                return null;
+            }
 
-        var cmd = CommandBuilder.BuildRemoveOverride(callerType, rawCallerName.Trim());
-        var cmdText = CommandBuilder.FormatForLog(cmd);
-        var res = await _runner.RunAsync(cmd, ct).ConfigureAwait(false);
-        return new PowerCommandResult(
-            res.IsSuccess,
-            cmdText,
-            res.ExitCode,
-            res.IsSuccess ? null : res.StandardError.Trim());
+            var existing = new PowerOverridesParser().Parse(res.StandardOutput)
+                .Where(o => o.CallerType == callerType
+                            && string.Equals(o.RawCallerName.Trim(), rawCallerName, StringComparison.OrdinalIgnoreCase))
+                .Aggregate(PowerRequestTypeFlags.None, (acc, o) => acc | o.RequestTypes);
+            return existing;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     public async Task<PowerCommandResult> ApplyTemporaryDisableDeviceWakeAsync(
@@ -103,7 +151,8 @@ public sealed class WindowsSystemMitigationController : ISystemMitigationControl
             res.IsSuccess,
             cmdText,
             res.ExitCode,
-            res.IsSuccess ? null : res.StandardError.Trim());
+            res.IsSuccess ? null : res.StandardError.Trim(),
+            AppliedTarget: resolvedTarget);
     }
 
     private async Task<string?> ResolveWakeArmedDeviceNameAsync(string candidateName, CancellationToken ct)

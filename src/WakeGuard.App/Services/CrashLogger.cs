@@ -51,6 +51,9 @@ public static class CrashLogger
         WriteEntry(sb.ToString());
     }
 
+    public static void LogMessage(string context, string message) =>
+        WriteEntry($"[{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss.fff zzz}] INFO ({context})\n  {message}\n{new string('-', 72)}\n");
+
     public static void LogObjectException(string context, object? exceptionObject, bool isTerminating)
     {
         if (exceptionObject is Exception ex)

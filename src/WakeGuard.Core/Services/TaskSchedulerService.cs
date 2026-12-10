@@ -45,6 +45,7 @@ public interface ITaskSchedulerService
 public sealed class TaskSchedulerService : ITaskSchedulerService
 {
     public const string TaskName = "WakeGuard";
+    public const string LauncherTaskName = "WakeGuard Launcher";
     public const string SettingKey = "task.startup.wakeguard";
     private const string TaskNamespace = "http://schemas.microsoft.com/windows/2004/02/mit/task";
 
@@ -273,22 +274,56 @@ public sealed class TaskSchedulerService : ITaskSchedulerService
         return new ScheduledTaskOperationResult(true, verifiedStatus);
     }
 
-    public static string BuildTaskXml(string userId, string targetExePath)
+    public static string BuildTaskXml(string userId, string targetExePath) =>
+        BuildTaskXml(
+            userId,
+            targetExePath,
+            arguments: "--tray",
+            includeLogonTrigger: true,
+            description: "Launches WakeGuard minimized to the system tray at user logon with administrator privileges.");
+
+    /// <summary>
+    /// The on-demand (no trigger) task that lets an unelevated launch of WakeGuard start the elevated app
+    /// without a UAC prompt: registering a highest-privileges task needs one elevation (the installer, or
+    /// the first elevated run), and running it afterwards does not.
+    /// </summary>
+    public static string BuildLauncherTaskXml(string userId, string targetExePath) =>
+        BuildTaskXml(
+            userId,
+            targetExePath,
+            arguments: null,
+            includeLogonTrigger: false,
+            description: "Starts WakeGuard with administrator privileges when it is opened from the Start menu or a shortcut, without a UAC prompt.");
+
+    public static string BuildTaskXml(
+        string userId,
+        string targetExePath,
+        string? arguments,
+        bool includeLogonTrigger,
+        string description)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(userId);
         ArgumentException.ThrowIfNullOrWhiteSpace(targetExePath);
 
         XNamespace ns = TaskNamespace;
+        var exec = new XElement(ns + "Exec", new XElement(ns + "Command", targetExePath.Trim()));
+        if (!string.IsNullOrWhiteSpace(arguments))
+        {
+            exec.Add(new XElement(ns + "Arguments", arguments.Trim()));
+        }
+
         var doc = new XDocument(
             new XDeclaration("1.0", "UTF-16", null),
             new XElement(ns + "Task",
                 new XAttribute("version", "1.2"),
                 new XElement(ns + "RegistrationInfo",
-                    new XElement(ns + "Description", "Launches WakeGuard minimized to the system tray at user logon with administrator privileges.")),
-                new XElement(ns + "Triggers",
-                    new XElement(ns + "LogonTrigger",
-                        new XElement(ns + "Enabled", "true"),
-                        new XElement(ns + "UserId", userId.Trim()))),
+                    new XElement(ns + "Description", description)),
+                includeLogonTrigger
+                    ? new XElement(ns + "Triggers",
+                        new XElement(ns + "LogonTrigger",
+                            new XElement(ns + "Enabled", "true"),
+                            new XElement(ns + "UserId", userId.Trim())))
+                    : null,
                 new XElement(ns + "Principals",
                     new XElement(ns + "Principal",
                         new XAttribute("id", "Author"),
@@ -311,12 +346,12 @@ public sealed class TaskSchedulerService : ITaskSchedulerService
                     new XElement(ns + "RunOnlyIfIdle", "false"),
                     new XElement(ns + "WakeToRun", "false"),
                     new XElement(ns + "ExecutionTimeLimit", "PT0S"),
-                    new XElement(ns + "Priority", "7")),
+                    // 5 = normal process priority. Task Scheduler's default (7) would run WakeGuard at
+                    // below-normal CPU priority with low I/O and memory priority.
+                    new XElement(ns + "Priority", "5")),
                 new XElement(ns + "Actions",
                     new XAttribute("Context", "Author"),
-                    new XElement(ns + "Exec",
-                        new XElement(ns + "Command", targetExePath.Trim()),
-                        new XElement(ns + "Arguments", "--tray")))));
+                    exec)));
 
         using var writer = new StringWriter();
         doc.Save(writer);

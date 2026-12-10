@@ -112,6 +112,14 @@ public sealed class HeuristicBaselineTracker
     private const double PruneThresholdWeight = 0.25;
     private const double RecoveryThresholdWeight = 0.45;
 
+    /// <summary>
+    /// Pruning is for chatter: an idle signal that sits a little above its quiet threshold for hours. A reading
+    /// above this multiple of the effective threshold is real work (a download, render, backup), never evidence of
+    /// noise; it neither counts toward pruning nor moves the noise reference. Without this ceiling, any long
+    /// unattended job looked like "sustained uncorroborated chatter" and was pruned after ~15 minutes.
+    /// </summary>
+    public const double ChatterAmplitudeCeilingMultiplier = 3.0;
+
     private HeuristicBaselineState _state;
 
     public HeuristicBaselineTracker(HeuristicBaselineState? initialState = null, DateTimeOffset? nowUtc = null)
@@ -239,7 +247,14 @@ public sealed class HeuristicBaselineTracker
         }
 
         // 2. Dynamic noise pruning vs shadow recovery during uncorroborated quiet observation
-        if (!isCorroboratedByOtherWork)
+        var chatterCeiling = effectiveThreshold * ChatterAmplitudeCeilingMultiplier;
+        if (!isCorroboratedByOtherWork && rawValue > chatterCeiling)
+        {
+            // Work-level reading: real work, not chatter. Pruning evidence only builds from chatter-range readings.
+            rec.ConsecutiveNoisyQuietMinutes = 0;
+            rec.ConsecutiveCalmQuietMinutes = 0;
+        }
+        else if (!isCorroboratedByOtherWork)
         {
             if (rawValue > effectiveThreshold && !(inWarmup && rawValue <= warmupCeiling))
             {
@@ -375,9 +390,13 @@ public sealed class HeuristicBaselineTracker
     /// </summary>
     public double ComputePrunedSurgeThreshold(string signalKey, double marginMult, double baseMultiplier)
     {
-        var baseThreshold = ComputeEffectiveThreshold(signalKey, marginMult) * baseMultiplier;
+        var effective = ComputeEffectiveThreshold(signalKey, marginMult);
+        var baseThreshold = effective * baseMultiplier;
         var rec = GetRecord(signalKey);
-        return Math.Max(baseThreshold, rec.PrunedNoiseReference * 2.5);
+        // The noise reference only learns from chatter-range readings (<= ChatterAmplitudeCeilingMultiplier x
+        // threshold), and the cap keeps a real job above the chatter range able to surge through a pruned signal.
+        var noiseAnchored = Math.Min(rec.PrunedNoiseReference * 2.5, effective * (ChatterAmplitudeCeilingMultiplier * 1.5));
+        return Math.Max(baseThreshold, noiseAnchored);
     }
 
     public void ObserveRoutineMinute(DateTimeOffset nowUtc, bool isUserActive, double elapsedMinutes)

@@ -103,7 +103,7 @@ Get the latest Windows 11 build from the [Releases](https://github.com/Daddysucc
 Also built for `win-arm64` (`WakeGuard-Installer.win-arm64.exe` and `WakeGuard.win-arm64.exe`).
 
 > [!NOTE]
-> WakeGuard embeds an Administrator manifest (`requireAdministrator`) because reading/writing `powercfg` overrides, power schemes, device wake flags, NIC wake properties, and elevated startup tasks requires Administrator privileges.
+> WakeGuard always runs with Administrator rights, because reading/writing `powercfg` overrides, power schemes, device wake flags, NIC wake properties, and elevated startup tasks requires them. The installer registers a `WakeGuard Launcher` Task Scheduler task (highest privileges, your account), so opening WakeGuard starts it elevated without a UAC prompt each time. Portable copies ask through UAC instead, since a no-prompt elevated task must point at an executable only administrators can replace.
 >
 > Releases are currently unsigned, so Windows SmartScreen may prompt on first launch: click **More info** → **Run anyway**.
 

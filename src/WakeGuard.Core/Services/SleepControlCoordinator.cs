@@ -1554,8 +1554,13 @@ public sealed class SleepControlCoordinator : IDisposable
             if ((isSystemMitigation && (modeNotHeuristic || isOverdue)) || isOverdue)
             {
                 var cmdRes = RevertSystemMitigationAsync(m).GetAwaiter().GetResult();
-                list.RemoveAt(i);
                 changed = true;
+                if (!ShouldDropAfterRevert(m, cmdRes))
+                {
+                    LogFailedRevert(m, cmdRes, "Startup reconciliation", nowUtc);
+                    continue;
+                }
+                list.RemoveAt(i);
                 AppendLog(
                     ChangeActionType.HeuristicMitigationExpired,
                     target: $"Startup reconciliation cleared {m.TargetName}",
@@ -1585,6 +1590,12 @@ public sealed class SleepControlCoordinator : IDisposable
             if (m.Kind is MitigationKind.TemporaryRequestOverride or MitigationKind.TemporaryWakeArmDisable)
             {
                 var cmdRes = RevertSystemMitigationAsync(m).GetAwaiter().GetResult();
+                if (!ShouldDropAfterRevert(m, cmdRes))
+                {
+                    // Kept (and saved) so startup reconciliation retries the revert
+                    LogFailedRevert(m, cmdRes, reason, nowUtc);
+                    continue;
+                }
                 list.RemoveAt(i);
                 AppendLog(
                     ChangeActionType.HeuristicMitigationExpired,
@@ -1659,6 +1670,16 @@ public sealed class SleepControlCoordinator : IDisposable
             case HeuristicMitigationEventKind.ProbeStarted when me.Mitigation is { } mp:
             {
                 var res = await RevertSystemMitigationAsync(mp).ConfigureAwait(false);
+                if (res is { Succeeded: false })
+                {
+                    // The override is still applied, so the caller can't show up in powercfg /requests and the probe
+                    // would wrongly "recover" and forget it. Stay active and retry the probe in an hour.
+                    mp.State = MitigationState.Active;
+                    mp.ProbeStartedUtc = null;
+                    mp.ProbeEndsUtc = null;
+                    mp.ExpiresUtc = nowUtc + TimeSpan.FromHours(1);
+                    mp.RevertFailureCount++;
+                }
                 AppendLog(
                     ChangeActionType.HeuristicProbeCompleted,
                     target: $"Probe started for {mp.TargetName}",
@@ -1725,6 +1746,37 @@ public sealed class SleepControlCoordinator : IDisposable
         }
     }
 
+    private const int MaxRevertAttempts = 5;
+
+    /// <summary>
+    /// Whether a system mitigation can be forgotten after a revert attempt: yes when it succeeded (or there was
+    /// nothing to revert); after a failure only once it has failed <see cref="MaxRevertAttempts"/> times (e.g. the
+    /// device is gone), so a transient failure never leaves a device disarmed or a caller overridden for good.
+    /// </summary>
+    private static bool ShouldDropAfterRevert(TemporaryMitigationRecord m, PowerCommandResult? res)
+    {
+        if (res is null || res.Succeeded)
+        {
+            return true;
+        }
+
+        m.RevertFailureCount++;
+        return m.RevertFailureCount >= MaxRevertAttempts;
+    }
+
+    private void LogFailedRevert(TemporaryMitigationRecord m, PowerCommandResult? res, string reason, DateTimeOffset nowUtc) =>
+        AppendLog(
+            ChangeActionType.HeuristicMitigationExpired,
+            target: $"{reason}: could not revert temporary system mitigation ({m.TargetName}); will retry",
+            prev: m.Kind.ToString(),
+            next: $"Revert failed ({m.RevertFailureCount}/{MaxRevertAttempts})",
+            cmd: res?.CommandText,
+            exitCode: res?.ExitCode,
+            succeeded: false,
+            err: res?.ErrorMessage,
+            initiator: ChangeInitiator.System,
+            nowUtc: nowUtc);
+
     private Task<PowerCommandResult?> ApplySystemMitigationAsync(TemporaryMitigationRecord m)
     {
         if (_mitigationController is null)
@@ -1738,13 +1790,32 @@ public sealed class SleepControlCoordinator : IDisposable
                 ? PowerRequestTypeFlags.System
                 : m.MitigatedRequestFlags;
             return _mitigationController.ApplyTemporaryRequestOverrideAsync(m.CallerType, m.RawTargetName, flags)
-                .ContinueWith<PowerCommandResult?>(t => t.Result, TaskScheduler.Default);
+                .ContinueWith<PowerCommandResult?>(t =>
+                {
+                    var res = t.Result;
+                    if (res.Succeeded)
+                    {
+                        m.PreviousOverrideFlags = res.PreviousOverrideFlags ?? PowerRequestTypeFlags.None;
+                        m.PreviousSystemState = m.PreviousOverrideFlags == PowerRequestTypeFlags.None
+                            ? "NoOverride"
+                            : $"Override:{m.PreviousOverrideFlags}";
+                    }
+                    return res;
+                }, TaskScheduler.Default);
         }
 
         if (m.Kind == MitigationKind.TemporaryWakeArmDisable)
         {
             return _mitigationController.ApplyTemporaryDisableDeviceWakeAsync(m.RawTargetName)
-                .ContinueWith<PowerCommandResult?>(t => t.Result, TaskScheduler.Default);
+                .ContinueWith<PowerCommandResult?>(t =>
+                {
+                    var res = t.Result;
+                    if (res.Succeeded && !string.IsNullOrWhiteSpace(res.AppliedTarget))
+                    {
+                        m.AppliedTargetName = res.AppliedTarget;
+                    }
+                    return res;
+                }, TaskScheduler.Default);
         }
 
         return Task.FromResult<PowerCommandResult?>(null);
@@ -1759,13 +1830,17 @@ public sealed class SleepControlCoordinator : IDisposable
 
         if (m.Kind == MitigationKind.TemporaryRequestOverride)
         {
-            return _mitigationController.RemoveTemporaryRequestOverrideAsync(m.CallerType, m.RawTargetName)
+            // Put back the override the caller had before (None removes it; records from older versions have none)
+            return _mitigationController.RemoveTemporaryRequestOverrideAsync(
+                    m.CallerType, m.RawTargetName, m.PreviousOverrideFlags ?? PowerRequestTypeFlags.None)
                 .ContinueWith<PowerCommandResult?>(t => t.Result, TaskScheduler.Default);
         }
 
         if (m.Kind == MitigationKind.TemporaryWakeArmDisable)
         {
-            return _mitigationController.RestoreDeviceWakeAsync(m.RawTargetName)
+            // Re-arm the exact device that was disarmed, which can be named differently from the wake source
+            var device = string.IsNullOrWhiteSpace(m.AppliedTargetName) ? m.RawTargetName : m.AppliedTargetName;
+            return _mitigationController.RestoreDeviceWakeAsync(device)
                 .ContinueWith<PowerCommandResult?>(t => t.Result, TaskScheduler.Default);
         }
 
