@@ -147,7 +147,7 @@ public partial class App : Application
                 () => Dispatcher.UIThread.Post(() =>
                 {
                     blockersVmRef?.ReloadFromStore();
-                    settingsVmRef?.ReloadChangeLogAndSettingsFromStore();
+                    settingsVmRef?.ReloadChangeLog();
                 }),
                 mitigationController: mitigationController,
                 lastWakeProvider: () => _monitoring.GetLatestWakeInfo(),

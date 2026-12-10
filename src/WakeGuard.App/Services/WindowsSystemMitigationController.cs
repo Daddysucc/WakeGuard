@@ -163,6 +163,76 @@ public sealed class WindowsSystemMitigationController : ISystemMitigationControl
             AppliedTarget: resolvedTarget);
     }
 
+    public Task<PowerCommandResult> ApplyTemporaryDisableTaskWakeAsync(string taskPath, CancellationToken ct = default) =>
+        SetTaskWakeToRunAsync(taskPath, wake: false, ct);
+
+    public Task<PowerCommandResult> RestoreTaskWakeAsync(string taskPath, CancellationToken ct = default) =>
+        SetTaskWakeToRunAsync(taskPath, wake: true, ct);
+
+    /// <summary>
+    /// Flips a scheduled task's "Wake the computer to run this task". Windows protects some of its own tasks (e.g.
+    /// UpdateOrchestrator); those fail with access denied and are left alone.
+    /// </summary>
+    private async Task<PowerCommandResult> SetTaskWakeToRunAsync(string taskPath, bool wake, CancellationToken ct)
+    {
+        if (WakeTimerSource.SplitTaskPath(taskPath) is not { } parts)
+        {
+            return new PowerCommandResult(false, string.Empty, null, "The scheduled task behind this wake timer is unknown.");
+        }
+
+        static string Quote(string value) => "'" + value.Replace("'", "''") + "'";
+        var desired = wake ? "$true" : "$false";
+        var script = string.Join("\n",
+            "$ErrorActionPreference = 'Stop'",
+            "$ProgressPreference = 'SilentlyContinue'",
+            $"$t = Get-ScheduledTask -TaskPath {Quote(parts.Folder)} -TaskName {Quote(parts.Name)} -ErrorAction SilentlyContinue",
+            "if ($null -eq $t) { 'MISSING'; exit 0 }",
+            $"if ([bool]$t.Settings.WakeToRun -eq {desired}) {{ 'UNCHANGED'; exit 0 }}",
+            $"$t.Settings.WakeToRun = {desired}",
+            "Set-ScheduledTask -InputObject $t | Out-Null",
+            "'CHANGED'");
+        var encoded = Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(script));
+        var cmd = new ProcessCommand("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded]);
+        var cmdText = $"Set-ScheduledTask '{taskPath}' WakeToRun={(wake ? "True" : "False")}";
+
+        ProcessResult res;
+        try
+        {
+            res = await _runner.RunAsync(cmd, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            return new PowerCommandResult(false, cmdText, null, ex.Message);
+        }
+
+        var output = res.StandardOutput.Trim();
+        if (!res.IsSuccess)
+        {
+            var err = string.IsNullOrWhiteSpace(res.StandardError) ? $"PowerShell exited with code {res.ExitCode}." : res.StandardError.Trim();
+            if (err.Contains("Access is denied", StringComparison.OrdinalIgnoreCase) || err.Contains("0x80070005", StringComparison.OrdinalIgnoreCase))
+            {
+                err = $"Windows protects the scheduled task '{taskPath}', so it can't be stopped from waking the PC.";
+            }
+            return new PowerCommandResult(false, cmdText, res.ExitCode, err);
+        }
+
+        if (output.EndsWith("MISSING", StringComparison.Ordinal))
+        {
+            // Gone: nothing to disarm, and nothing left to restore
+            return wake
+                ? new PowerCommandResult(true, cmdText, 0, null, AppliedTarget: taskPath)
+                : new PowerCommandResult(false, cmdText, 0, $"Scheduled task '{taskPath}' no longer exists.");
+        }
+
+        if (!wake && output.EndsWith("UNCHANGED", StringComparison.Ordinal))
+        {
+            // Not set to wake the PC, so it isn't what woke it (or Windows re-set it); don't claim a fix
+            return new PowerCommandResult(false, cmdText, 0, $"Scheduled task '{taskPath}' isn't set to wake the PC.");
+        }
+
+        return new PowerCommandResult(true, cmdText, 0, null, AppliedTarget: taskPath);
+    }
+
     public static bool IsKeyboard(string deviceName) =>
         deviceName.Contains("keyboard", StringComparison.OrdinalIgnoreCase);
 

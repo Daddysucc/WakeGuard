@@ -77,7 +77,6 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
     private LiveMonitorSnapshot? _latest;
     private IReadOnlyList<ParsedPowerOverride> _latestOverrides = [];
     private IReadOnlyList<TimelineBarSegment> _latestBarSegments = [];
-    private IReadOnlyList<GhostWakeIncident> _latestGhostWakes = [];
     private bool _isUiActive = true;
     private int _lastProjectedMinute = -1;
     private DateOnly _lastProjectedDate;
@@ -115,7 +114,7 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
         }
 
         UpdateClockText(force: true);
-        _ = RefreshCycleProjectionAsync();
+        _ = RefreshHistoryAsync();
     }
 
     public ObservableCollection<ActiveRequestRowViewModel> ActiveRequests { get; } = [];
@@ -138,14 +137,12 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
     [ObservableProperty] private string _lastUpdatedText = "—";
 
     [ObservableProperty] private string _clockText = DateTime.Now.ToString("HH:mm");
-    [ObservableProperty] private DayCycleProjectionResult? _cycleProjection;
     [ObservableProperty] private AwakeHistoryData? _historyData;
     [ObservableProperty] private int _historyRangeHours = 24;
     [ObservableProperty] private string _headlineText = "Starting";
     [ObservableProperty] private string _headlineModeText = string.Empty;
     [ObservableProperty] private string _headlineDetailText = "Reading Windows power requests...";
     [ObservableProperty] private string _planChipText = "—";
-    [ObservableProperty] private string _cycleSummaryText = "Today's sleep, quiet, and activity cycle";
 
     [ObservableProperty] private SleepControlMode _currentMode = SleepControlMode.MonitorOnly;
     [ObservableProperty] private int? _activeKeepAwakePresetMinutes;
@@ -168,7 +165,7 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(IsRange24Hours));
         OnPropertyChanged(nameof(IsRange6Hours));
         OnPropertyChanged(nameof(HistoryTitleText));
-        RebuildCycleProjectionFromCache();
+        RebuildHistory();
     }
 
     [RelayCommand]
@@ -231,7 +228,7 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
                 ApplySleepControlState(liveSleep);
             }
             UpdateClockText(force: true);
-            _ = RefreshCycleProjectionAsync();
+            _ = RefreshHistoryAsync();
         }
         else
         {
@@ -239,7 +236,7 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
         }
     }
 
-    public void RefreshCycleProjection() => _ = RefreshCycleProjectionAsync();
+    public void RefreshHistory() => _ = RefreshHistoryAsync();
 
     [RelayCommand]
     private void OpenTimeline() => _openTimelineAction();
@@ -403,13 +400,6 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
             ActiveKeepAwakePresetMinutes = null;
         }
         NotifyPresetProperties();
-
-        var ghostWakes = live.HeuristicEval?.RecentGhostWakes ?? [];
-        if (ghostWakes.Count != _latestGhostWakes.Count)
-        {
-            _latestGhostWakes = ghostWakes;
-            RebuildCycleProjectionFromCache();
-        }
     }
 
     /// <summary>
@@ -557,15 +547,15 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
         UpdateLiveCountdowns();
         if (UpdateClockText(force: false))
         {
-            // Redraw 24-hour curve once per minute rollover (or refresh at midnight)
+            // Redraw the history chart once per minute rollover (reload segments at midnight / every 5 min)
             var today = DateOnly.FromDateTime(DateTime.Now);
             if (today != _lastProjectedDate || DateTimeOffset.UtcNow - _lastSegmentsLoadUtc > TimeSpan.FromMinutes(5))
             {
-                _ = RefreshCycleProjectionAsync();
+                _ = RefreshHistoryAsync();
             }
             else
             {
-                RebuildCycleProjectionFromCache();
+                RebuildHistory();
             }
         }
     }
@@ -587,7 +577,7 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
     private static string FormatTimeout(bool never, uint seconds) =>
         never ? "never" : seconds < 3600 ? $"{seconds / 60} min" : $"{seconds / 3600.0:0.#} h";
 
-    private async Task RefreshCycleProjectionAsync()
+    private async Task RefreshHistoryAsync()
     {
         if (_isLoadingCycle)
         {
@@ -609,26 +599,16 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
             }
 
             _lastSegmentsLoadUtc = DateTimeOffset.UtcNow;
-            RebuildCycleProjectionFromCache();
+            RebuildHistory();
         }
         catch
         {
-            RebuildCycleProjectionFromCache();
+            RebuildHistory();
         }
         finally
         {
             _isLoadingCycle = false;
         }
-    }
-
-    private void RebuildCycleProjectionFromCache()
-    {
-        var nowLocal = DateTimeOffset.Now;
-        var today = DateOnly.FromDateTime(nowLocal.DateTime);
-        var proj = DayCycleProjector.Build(today, _latestBarSegments, _latestGhostWakes, nowLocal);
-        CycleProjection = proj;
-        CycleSummaryText = proj.SummaryText;
-        RebuildHistory();
     }
 
     private void RebuildHistory()
@@ -792,7 +772,7 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
             }
 
             await _monitoring.TriggerRefreshAsync(forceOverrideRefresh: true);
-            await RefreshCycleProjectionAsync();
+            await RefreshHistoryAsync();
         }
         catch (Exception ex)
         {

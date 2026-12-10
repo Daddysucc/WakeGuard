@@ -88,7 +88,11 @@ public static class SleepControlTechnicalDetailsFormatter
         var sb = new StringBuilder();
         sb.AppendLine($"Session Mode:       {settings.Mode}");
         sb.AppendLine($"Sensitivity Preset: {settings.Heuristic.Sensitivity}");
-        if (settings.Heuristic.CustomQuietMinutesAc > 0 || settings.Heuristic.CustomQuietMinutesBattery > 0)
+        if (settings.Heuristic.FollowWindowsTimers)
+        {
+            sb.AppendLine("Base Timers:        Following Windows power plan (custom quiet minutes ignored)");
+        }
+        else if (settings.Heuristic.CustomQuietMinutesAc > 0 || settings.Heuristic.CustomQuietMinutesBattery > 0)
         {
             sb.AppendLine($"Custom Quiet Mins:  AC={(settings.Heuristic.CustomQuietMinutesAc > 0 ? $"{settings.Heuristic.CustomQuietMinutesAc}m" : "Profile")} | Battery={(settings.Heuristic.CustomQuietMinutesBattery > 0 ? $"{settings.Heuristic.CustomQuietMinutesBattery}m" : "Profile")}");
         }

@@ -356,6 +356,72 @@ public sealed class HeuristicMitigationAndGhostWakeTests
     }
 
     [Fact]
+    public void RepeatWakeTimerGhostWakes_NamedTask_RequestsATaskWakeTimerDisable_TrackedPerTask()
+    {
+        var eval = new HeuristicAutoSleepEvaluator(new HeuristicBaselineTracker(null, T0));
+        var cfg = new HeuristicConfig { GhostWakeObservationMinutes = 4, RepeatGhostWakeThreshold = 2, EnableTemporarySystemMitigations = true };
+        eval.Reset(T0);
+
+        const string details = "Wake Source: Timer - Windows will execute 'NT TASK\\Vendor\\Updater\\Nightly Check' scheduled task that requested waking the computer.";
+        var timerWake = new LastWakeInfo(T0, "Scheduled wake timer", details, "Power-Troubleshooter (Event ID 1)");
+        var otherTask = new LastWakeInfo(T0, "Scheduled wake timer",
+            "Windows will execute 'NT TASK\\Backup\\Daily' scheduled task that requested waking the computer.", "EventLog");
+
+        eval.BeginPostWakeObservation(timerWake, T0, cfg);
+        eval.Evaluate(cfg, QuietSnapshot(), T0.AddMinutes(5));
+        eval.BeginPostWakeObservation(otherTask, T0.AddHours(1), cfg);
+        var afterOther = eval.Evaluate(cfg, QuietSnapshot(), T0.AddHours(1).AddMinutes(5));
+        Assert.Empty(afterOther.ActiveMitigations!); // two different tasks, one wake each
+
+        eval.BeginPostWakeObservation(timerWake, T0.AddHours(2), cfg);
+        var res = eval.Evaluate(cfg, QuietSnapshot(), T0.AddHours(2).AddMinutes(5));
+
+        var m = Assert.Single(res.ActiveMitigations!);
+        Assert.Equal(MitigationKind.TemporaryWakeTimerDisable, m.Kind);
+        Assert.Equal("\\Vendor\\Updater\\Nightly Check", WakeTimerSource.TryGetTaskPath(m.RawTargetName));
+        Assert.True(m.Kind.IsSystemChange());
+        Assert.Contains(res.MitigationEvents!, e => e.EventKind == HeuristicMitigationEventKind.TemporarySystemMitigationRequested);
+    }
+
+    [Fact]
+    public void RepeatWakeTimerGhostWakes_UnknownTask_StayASoftAlertWithAWakeTimersHint()
+    {
+        var eval = new HeuristicAutoSleepEvaluator(new HeuristicBaselineTracker(null, T0));
+        var cfg = new HeuristicConfig { GhostWakeObservationMinutes = 4, RepeatGhostWakeThreshold = 2, EnableTemporarySystemMitigations = true };
+        eval.Reset(T0);
+
+        var timerWake = new LastWakeInfo(T0, "Scheduled wake timer", "Wake Source: Timer", "EventLog");
+        eval.BeginPostWakeObservation(timerWake, T0, cfg);
+        eval.Evaluate(cfg, QuietSnapshot(), T0.AddMinutes(5));
+        eval.BeginPostWakeObservation(timerWake, T0.AddHours(1), cfg);
+        var res = eval.Evaluate(cfg, QuietSnapshot(), T0.AddHours(1).AddMinutes(5));
+
+        var m = Assert.Single(res.ActiveMitigations!);
+        Assert.Equal(MitigationKind.SoftGhostWakeAlert, m.Kind);
+        Assert.Contains("Allow wake timers", m.EvidenceSummary);
+    }
+
+    [Theory]
+    [InlineData("Wake Source: Timer - Windows will execute 'NT TASK\\Microsoft\\Windows\\UpdateOrchestrator\\Reboot_AC' scheduled task that requested waking the computer.", "\\Microsoft\\Windows\\UpdateOrchestrator\\Reboot_AC")]
+    [InlineData("Wake Timer | Windows will execute 'NT TASK\\Foo' scheduled task that requested waking the computer.", "\\Foo")]
+    [InlineData("Wake Source: Device -USB Root Hub (USB 3.0)", null)]
+    public void WakeTimerSource_ExtractsTheTaskPath(string text, string? expected)
+    {
+        Assert.Equal(expected, WakeTimerSource.TryExtractTaskPath(text));
+    }
+
+    [Fact]
+    public void LastWakeParser_KeepsTheOwnerSuppliedReason_SoTheTaskCanBeNamed()
+    {
+        const string output = "Wake History Count - 1\r\nWake History [0]\r\n  Wake Source Count - 1\r\n  Wake Source [0]\r\n    Type: Wake Timer\r\n    Owner: [PROCESS] \\Device\\HarddiskVolume3\\Windows\\System32\\svchost.exe\r\n    Owner Supplied Reason: Windows will execute 'NT TASK\\Vendor\\Sync' scheduled task that requested waking the computer.\r\n";
+        var info = LastWakeParser.ParsePowerCfgLastWake(output);
+
+        Assert.True(WakeTimerSource.IsWakeTimer(info.WakeSource));
+        Assert.Equal("Wake timer: \\Vendor\\Sync", WakeTimerSource.Describe(info.WakeSource, info.Details));
+        Assert.Equal(("\\Vendor\\", "Sync"), WakeTimerSource.SplitTaskPath("\\Vendor\\Sync"));
+    }
+
+    [Fact]
     public void TtlExpiration_EntersProbe_AndClearsOnRecovery_OrReMitigatesIfStillMisbehaving()
     {
         var eval = new HeuristicAutoSleepEvaluator(new HeuristicBaselineTracker(null, T0));

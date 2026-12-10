@@ -39,6 +39,9 @@ internal static class TemporaryMitigationCleanup
                     MitigationKind.TemporaryWakeArmDisable => controller
                         .RestoreDeviceWakeAsync(string.IsNullOrWhiteSpace(m.AppliedTargetName) ? m.RawTargetName : m.AppliedTargetName)
                         .GetAwaiter().GetResult(),
+                    MitigationKind.TemporaryWakeTimerDisable when WakeTimerSource.TryGetTaskPath(m.RawTargetName) is { } task => controller
+                        .RestoreTaskWakeAsync(task)
+                        .GetAwaiter().GetResult(),
                     _ => null
                 };
 

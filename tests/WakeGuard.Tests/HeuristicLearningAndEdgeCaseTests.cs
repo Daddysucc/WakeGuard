@@ -27,7 +27,9 @@ public sealed class HeuristicLearningAndEdgeCaseTests
         string notificationState = "AcceptsNotifications",
         bool onBattery = false,
         int batteryPercent = 80,
-        IReadOnlyDictionary<string, RequestOwnerActivity>? owners = null)
+        IReadOnlyDictionary<string, RequestOwnerActivity>? owners = null,
+        int? osSleepSec = null,
+        int? osDisplaySec = null)
     {
         var idle = inputIdle ?? TimeSpan.FromMinutes(30);
         var r = reqs ?? [];
@@ -67,7 +69,9 @@ public sealed class HeuristicLearningAndEdgeCaseTests
             ActiveMicCaptureApps: mic,
             ActiveWebcamApps: webcam,
             IsSessionLocked: locked,
-            RequestOwnerActivity: owners);
+            RequestOwnerActivity: owners,
+            ActivePowerPlanSleepTimeoutSeconds: osSleepSec,
+            ActivePowerPlanDisplayTimeoutSeconds: osDisplaySec);
     }
 
     private static HeuristicAutoSleepEvaluator NewEval(DateTimeOffset at)
@@ -348,5 +352,77 @@ public sealed class HeuristicLearningAndEdgeCaseTests
 
         var stale = eval.Evaluate(cfg, Snap(mic: ["voicemod"], inputIdle: TimeSpan.FromMinutes(61)), T0.AddMinutes(41));
         Assert.Null(stale.SuppressedByReason);
+    }
+
+    // ---------- Follow my Windows timers ----------
+
+    [Fact]
+    public void FollowWindowsTimers_UsesThePlanTimesAsTheBase_WithoutAConflictBanner()
+    {
+        var cfg = new HeuristicConfig { FollowWindowsTimers = true, CustomQuietMinutesAc = 60 };
+        var eval = NewEval(T0);
+
+        var r = eval.Evaluate(cfg, Snap(osSleepSec: 20 * 60, osDisplaySec: 7 * 60), T0.AddSeconds(30));
+
+        Assert.Equal(TimeSpan.FromMinutes(20), r.QuietTarget); // not the profile's 15m, not the custom 60m
+        Assert.Null(r.PowerPlanConflictNote);
+        Assert.Contains("Following Windows timers", r.RoutineWindowNote);
+        Assert.Contains("displays off after 7m", r.RoutineWindowNote);
+    }
+
+    [Fact]
+    public void FollowWindowsTimers_TurnsDisplaysOffAtTheWindowsScreenTime()
+    {
+        var cfg = new HeuristicConfig { FollowWindowsTimers = true };
+        var eval = NewEval(T0);
+        for (var sec = 30; sec <= 6 * 60 + 30; sec += 30)
+        {
+            var early = eval.Evaluate(cfg, Snap(osSleepSec: 20 * 60, osDisplaySec: 7 * 60), T0.AddSeconds(sec));
+            Assert.False(early.ShouldTurnOffDisplays);
+        }
+
+        HeuristicEvaluationResult? r = null;
+        for (var sec = 7 * 60; sec <= 8 * 60; sec += 30)
+        {
+            r = eval.Evaluate(cfg, Snap(osSleepSec: 20 * 60, osDisplaySec: 7 * 60), T0.AddSeconds(sec));
+        }
+
+        Assert.True(r!.ShouldTurnOffDisplays);
+        Assert.False(r.ShouldTriggerSleepWarning);
+    }
+
+    [Fact]
+    public void FollowWindowsTimers_WithSleepSetToNever_FallsBackToTheProfile()
+    {
+        var cfg = new HeuristicConfig { FollowWindowsTimers = true };
+        var eval = NewEval(T0);
+
+        var r = eval.Evaluate(cfg, Snap(osSleepSec: 0, osDisplaySec: 10 * 60), T0.AddSeconds(30));
+
+        Assert.Equal(TimeSpan.FromMinutes(15), r.QuietTarget);
+        Assert.Contains("Never", r.RoutineWindowNote);
+    }
+
+    [Fact]
+    public void FollowWindowsTimers_StillAdapts_LockingShortensTheWait()
+    {
+        var cfg = new HeuristicConfig { FollowWindowsTimers = true };
+        var eval = NewEval(T0);
+
+        var r = eval.Evaluate(cfg, Snap(locked: true, osSleepSec: 30 * 60, osDisplaySec: 10 * 60), T0.AddSeconds(30));
+
+        Assert.Equal(TimeSpan.FromMinutes(15), r.QuietTarget);
+    }
+
+    [Fact]
+    public void WindowsTimersAreIgnoredByDefault()
+    {
+        var eval = NewEval(T0);
+
+        var r = eval.Evaluate(new HeuristicConfig(), Snap(osSleepSec: 60 * 60, osDisplaySec: 30 * 60), T0.AddSeconds(30));
+
+        Assert.False(new HeuristicConfig().FollowWindowsTimers);
+        Assert.Equal(TimeSpan.FromMinutes(15), r.QuietTarget);
+        Assert.Null(r.RoutineWindowNote);
     }
 }

@@ -77,66 +77,6 @@ public sealed class Stage3AvaloniaCoreTests
     }
 
     [Fact]
-    public void DayCycleProjector_Builds145Samples_MasksFuture_AndMapsLocalGhostWakes()
-    {
-        var localOffset = TimeSpan.FromHours(-8);
-        var today = new DateOnly(2026, 12, 8);
-        var nowLocal = new DateTimeOffset(2026, 12, 8, 12, 0, 0, localOffset);
-
-        var segments = new List<TimelineBarSegment>
-        {
-            new(1.0, 5.0, IsMarker: false, TimelineCategory.SleepResume, "Asleep", "Slept 01:00-05:00"),
-            new(8.0, 9.0, IsMarker: false, TimelineCategory.SleepBlocked, "SleepBlocked", "Blocked 08:00-09:00"),
-            new(5.0, 5.0, IsMarker: true, TimelineCategory.SleepResume, "WakeMarker", "Woke at 05:00")
-        };
-
-        var ghostWakeLocal = new DateTimeOffset(2026, 12, 8, 3, 30, 0, localOffset);
-        var ghostWakes = new List<GhostWakeIncident>
-        {
-            new()
-            {
-                WakeTimeUtc = ghostWakeLocal.ToUniversalTime(),
-                RawWakeSource = "USB Root Hub",
-                CanonicalWakeSource = "USB Root Hub",
-                EvidenceSummary = "Spurious wake"
-            }
-        };
-
-        var result = DayCycleProjector.Build(today, segments, ghostWakes, nowLocal);
-
-        Assert.Equal(145, result.Samples.Count);
-        Assert.True(result.HasHistory);
-        Assert.InRange(result.NowFraction, 0.499, 0.501);
-        Assert.Contains(result.Samples, s => s.State == DayCycleState.Sleeping);
-        Assert.Contains(result.Samples, s => s.State == DayCycleState.Blocked);
-        Assert.True(result.Samples.Last().IsFuture);
-        Assert.Equal(DayCycleState.Future, result.Samples.Last().State);
-
-        var gw = Assert.Single(result.GhostWakes);
-        Assert.Equal("03:30", gw.TimeText);
-        Assert.InRange(gw.HourFraction, 3.49 / 24.0, 3.51 / 24.0);
-        Assert.NotEmpty(result.PhaseSegments);
-        Assert.NotEmpty(result.Transitions);
-    }
-
-    [Fact]
-    public void DayCycleProjector_FutureDateMarksAllSamplesFuture()
-    {
-        var nowLocal = new DateTimeOffset(2026, 12, 8, 10, 0, 0, TimeSpan.Zero);
-        var tomorrow = new DateOnly(2026, 12, 9);
-
-        var result = DayCycleProjector.Build(tomorrow, [], [], nowLocal);
-
-        Assert.Equal(145, result.Samples.Count);
-        Assert.All(result.Samples, s =>
-        {
-            Assert.True(s.IsFuture);
-            Assert.Equal(DayCycleState.Future, s.State);
-        });
-        Assert.False(result.HasHistory);
-    }
-
-    [Fact]
     public void SleepControlConfigStore_ThemePreference_RoundTripsAndDefaultsToSystem()
     {
         var dbPath = Path.Combine(Path.GetTempPath(), $"wakeguard_theme_test_{Guid.NewGuid():N}.db");
@@ -188,29 +128,6 @@ public sealed class Stage3AvaloniaCoreTests
         Assert.Null(UiRuntimePolicy.GetManualOverridePrecedenceNotice(SleepControlMode.Heuristic));
         Assert.Contains("Keep Awake", UiRuntimePolicy.GetManualOverridePrecedenceNotice(SleepControlMode.KeepAwake));
         Assert.Contains("Auto-Sleep Guard", UiRuntimePolicy.GetManualOverridePrecedenceNotice(SleepControlMode.AutoSleep));
-    }
-
-    [Fact]
-    public void DayCycleProjector_TranslatesGenericMarkerKindIntoPlainEnglishLabelAndTooltip()
-    {
-        var today = new DateOnly(2026, 12, 8);
-        var nowLocal = new DateTimeOffset(2026, 12, 8, 12, 0, 0, TimeSpan.Zero);
-
-        var markers = new List<TimelineBarSegment>
-        {
-            new(1.25, 1.25, IsMarker: true, TimelineCategory.BootShutdown, "Marker", "01:15 — Windows shut down cleanly"),
-            new(4.50, 4.50, IsMarker: true, TimelineCategory.PlanChanged, "Marker", "04:30 — Active plan changed to Balanced"),
-            new(8.00, 8.00, IsMarker: true, TimelineCategory.BootShutdown, "Marker", "08:00 — System boot completed")
-        };
-
-        var result = DayCycleProjector.Build(today, markers, [], nowLocal);
-
-        Assert.Equal(3, result.Transitions.Count);
-        Assert.Equal("Shutdown", result.Transitions[0].Label);
-        Assert.Contains("shut down", result.Transitions[0].TooltipText, StringComparison.OrdinalIgnoreCase);
-        Assert.Equal("Plan Change", result.Transitions[1].Label);
-        Assert.Equal("Boot", result.Transitions[2].Label);
-        Assert.DoesNotContain(result.Transitions, t => string.Equals(t.Label, "Marker", StringComparison.OrdinalIgnoreCase));
     }
 
     private static void TryDeleteFile(string path)

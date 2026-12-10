@@ -224,6 +224,9 @@ public static class PlainEnglishTooltips
     public const string HeuristicSensitivityTooltip =
         "Choose how patient Heuristic Auto-Sleep is before sleeping: Conservative waits longer (15m AC / 10m battery) with higher hold sensitivity; Balanced uses 10m; Responsive sleeps sooner (5m).";
 
+    public const string HeuristicFollowWindowsTimersTooltip =
+        "Use your Windows power plan's 'Put my device to sleep after' and 'Turn off my screen after' times (the battery values while on battery) as the starting wait, instead of the Sensitivity Profile or the custom minutes below. WakeGuard still adapts them: it waits longer in your busy hours and after you cancel, sleeps sooner when locked or after a ghost wake, and still keeps the PC awake for real work, calls and media. If Windows sleep is set to Never, the profile wait is used.";
+
     public const string HeuristicCustomQuietMinutesTooltip =
         "Optional override for AC quiet observation minutes before sleeping (1–240 min). Leave at 0 to use the selected Sensitivity Profile duration.";
 

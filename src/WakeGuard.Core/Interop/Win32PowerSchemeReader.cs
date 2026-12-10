@@ -11,8 +11,9 @@ public interface IPowerSchemeReader
 }
 
 /// <summary>
-/// Reads the currently active Windows power scheme and its live AC display/sleep timeouts
-/// directly from <c>PowrProf.dll</c> on every call.
+/// Reads the currently active Windows power scheme and the display/sleep timeouts Windows is applying right now
+/// (the "on battery" values while a laptop runs on battery, otherwise the "plugged in" values) directly from
+/// <c>PowrProf.dll</c> on every call.
 /// </summary>
 public sealed partial class Win32PowerSchemeReader : IPowerSchemeReader
 {
@@ -30,11 +31,14 @@ public sealed partial class Win32PowerSchemeReader : IPowerSchemeReader
         {
             var schemeGuid = Marshal.PtrToStructure<Guid>(schemePtr);
             var friendlyName = ReadFriendlyName(schemeGuid);
-            var displayTimeout = ReadAcValueIndex(
+            var onBattery = IsRunningOnBattery();
+            var displayTimeout = ReadValueIndex(
+                onBattery,
                 schemeGuid,
                 PowerBroadcastConstants.GuidVideoSubgroup,
                 PowerBroadcastConstants.GuidVideoIdle);
-            var sleepTimeout = ReadAcValueIndex(
+            var sleepTimeout = ReadValueIndex(
+                onBattery,
                 schemeGuid,
                 PowerBroadcastConstants.GuidSleepSubgroup,
                 PowerBroadcastConstants.GuidStandbyIdle);
@@ -108,16 +112,48 @@ public sealed partial class Win32PowerSchemeReader : IPowerSchemeReader
         }
     }
 
-    private static uint ReadAcValueIndex(Guid schemeGuid, Guid subgroupGuid, Guid settingGuid)
+    private static uint ReadValueIndex(bool onBattery, Guid schemeGuid, Guid subgroupGuid, Guid settingGuid)
     {
-        var err = PowerReadACValueIndex(IntPtr.Zero, in schemeGuid, in subgroupGuid, in settingGuid, out var value);
+        uint value;
+        var err = onBattery
+            ? PowerReadDCValueIndex(IntPtr.Zero, in schemeGuid, in subgroupGuid, in settingGuid, out value)
+            : PowerReadACValueIndex(IntPtr.Zero, in schemeGuid, in subgroupGuid, in settingGuid, out value);
         if (err != ErrorSuccess)
         {
-            throw new Win32Exception((int)err, $"PowerReadACValueIndex failed for setting {settingGuid} with code {err}.");
+            var api = onBattery ? "PowerReadDCValueIndex" : "PowerReadACValueIndex";
+            throw new Win32Exception((int)err, $"{api} failed for setting {settingGuid} with code {err}.");
         }
 
         return value;
     }
+
+    /// <summary>True only when Windows reports the AC line as offline (desktops and unknown states count as AC).</summary>
+    private static bool IsRunningOnBattery()
+    {
+        try
+        {
+            return GetSystemPowerStatus(out var status) && status.ACLineStatus == 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SystemPowerStatus
+    {
+        public byte ACLineStatus;
+        public byte BatteryFlag;
+        public byte BatteryLifePercent;
+        public byte SystemStatusFlag;
+        public int BatteryLifeTime;
+        public int BatteryFullLifeTime;
+    }
+
+    [LibraryImport("kernel32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool GetSystemPowerStatus(out SystemPowerStatus lpSystemPowerStatus);
 
     [LibraryImport("powrprof.dll")]
     private static partial uint PowerGetActiveScheme(IntPtr userRootPowerKey, out IntPtr activePolicyGuid);

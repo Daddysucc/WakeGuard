@@ -109,6 +109,7 @@ public sealed class ChangeLogRowViewModel
             ChangeActionType.HeuristicProbeCompleted => "Heuristic Probe Completed",
             ChangeActionType.HeuristicMitigationExpired => "Heuristic Mitigation Expired",
             ChangeActionType.HeuristicMitigationReverted => "Heuristic Mitigation Reverted",
+            ChangeActionType.SettingChanged => "Setting Changed",
             _ => action.ToString()
         };
 
@@ -428,17 +429,53 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(HasSelectedChangeLogEntry));
     }
 
+    /// <summary>Records an app-level setting edit (the sleep-control settings are logged by the coordinator).</summary>
+    private void LogAppSettingChange(string key, string label, string? previous, string? next)
+    {
+        if (string.Equals(previous, next, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        try
+        {
+            _store.AppendChangeLog(new ChangeLogEntry
+            {
+                TimestampUtc = DateTimeOffset.UtcNow,
+                ActionType = ChangeActionType.SettingChanged,
+                SettingKey = key,
+                TargetDescription = label,
+                PreviousValue = previous,
+                NewValue = next,
+                Succeeded = true,
+                Initiator = ChangeInitiator.User
+            });
+            ReloadChangeLog();
+        }
+        catch (Exception ex)
+        {
+            CrashLogger.LogException("SettingsChangeLog", ex);
+        }
+    }
+
+    private void SaveLoggedAppSetting(string key, string label, string value, DateTimeOffset nowUtc)
+    {
+        var previous = _store.GetAppSetting(key);
+        _store.SetAppSetting(key, value, nowUtc);
+        LogAppSettingChange(key, label, previous, value);
+    }
+
     partial void OnMinimizeToTrayChanged(bool value)
     {
         if (_isSuppressingSettingSaves) return;
-        _store.SetAppSetting("minimize_to_tray", value ? "true" : "false", DateTimeOffset.UtcNow);
+        SaveLoggedAppSetting("minimize_to_tray", "App › Minimize to tray", value ? "true" : "false", DateTimeOffset.UtcNow);
         _showFeedback($"Minimize to tray {(value ? "enabled" : "disabled")}.", false);
     }
 
     partial void OnToastNotificationsEnabledChanged(bool value)
     {
         if (_isSuppressingSettingSaves) return;
-        _store.SetAppSetting("toast_notifications_enabled", value ? "true" : "false", DateTimeOffset.UtcNow);
+        SaveLoggedAppSetting("toast_notifications_enabled", "App › Toast notifications", value ? "true" : "false", DateTimeOffset.UtcNow);
         _monitoring.ReloadRuntimeSettings();
         _showFeedback($"In-app alert toast popups {(value ? "enabled" : "disabled")}.", false);
     }
@@ -446,7 +483,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     partial void OnSkipBlockUnblockConfirmationChanged(bool value)
     {
         if (_isSuppressingSettingSaves) return;
-        _store.SetAppSetting(DialogService.SkipBlockUnblockConfirmKey, value ? "true" : "false", DateTimeOffset.UtcNow);
+        SaveLoggedAppSetting(DialogService.SkipBlockUnblockConfirmKey, "App › Skip block/unblock confirmation", value ? "true" : "false", DateTimeOffset.UtcNow);
         _showFeedback(
             value
                 ? "Confirmation prompt skipped for standard managed Block/Unblock actions."
@@ -457,7 +494,9 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     partial void OnSelectedThemeChanged(AppThemePreference value)
     {
         if (_isSuppressingSettingSaves) return;
+        var previousTheme = _configStore.LoadThemePreference();
         _configStore.SaveThemePreference(value, DateTimeOffset.UtcNow);
+        LogAppSettingChange(SleepControlConfigStore.ThemeSettingKey, "App › Theme", previousTheme.ToString(), value.ToString());
         _onThemeChanged(value);
         _showFeedback($"Theme switched to {value}.", false);
     }
@@ -525,6 +564,13 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
     public void ReloadChangeLogAndSettingsFromStore()
     {
+        ReloadChangeLog();
+        ReloadSettingsFromStore();
+    }
+
+    /// <summary>Refreshes only the log list, so a new entry never discards settings text you haven't applied yet.</summary>
+    public void ReloadChangeLog()
+    {
         var previousSelectedId = SelectedChangeLogEntry?.Id;
         var entries = _store.GetChangeLog(limit: 500);
         ChangeLogEntries.Clear();
@@ -541,7 +587,10 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         {
             SelectedChangeLogEntry = ChangeLogEntries.FirstOrDefault();
         }
+    }
 
+    private void ReloadSettingsFromStore()
+    {
         _isSuppressingSettingSaves = true;
         try
         {
@@ -607,9 +656,9 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         }
 
         var now = DateTimeOffset.UtcNow;
-        _store.SetAppSetting("poll_interval_seconds", pollSec.ToString(), now);
-        _store.SetAppSetting("grace_buffer_seconds", graceSec.ToString(), now);
-        _store.SetAppSetting("snapshot_retention_days", retentionDays.ToString(), now);
+        SaveLoggedAppSetting("poll_interval_seconds", "Monitoring › Poll interval seconds", pollSec.ToString(), now);
+        SaveLoggedAppSetting("grace_buffer_seconds", "Monitoring › Grace buffer seconds", graceSec.ToString(), now);
+        SaveLoggedAppSetting("snapshot_retention_days", "Monitoring › History retention days", retentionDays.ToString(), now);
         _monitoring.ReloadRuntimeSettings();
         _showFeedback($"Saved monitoring timing settings (poll {pollSec} s, grace {graceSec} s, retain {retentionDays} d).", false);
     }

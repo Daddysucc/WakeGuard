@@ -424,7 +424,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     private async Task RefreshNowAsync()
     {
         await _monitoring.TriggerRefreshAsync(forceOverrideRefresh: true);
-        Dashboard.RefreshCycleProjection();
+        Dashboard.RefreshHistory();
     }
 
     [RelayCommand]

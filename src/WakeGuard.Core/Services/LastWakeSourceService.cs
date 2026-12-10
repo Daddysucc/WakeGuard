@@ -34,6 +34,7 @@ public static class LastWakeParser
         string? description = null;
         string? type = null;
         string? wakeSourceCount = null;
+        string? reason = null;
 
         foreach (var line in lines)
         {
@@ -53,6 +54,12 @@ public static class LastWakeParser
             {
                 description = ExtractColonValue(line);
             }
+            else if (line.StartsWith("Owner Supplied Reason:", StringComparison.OrdinalIgnoreCase)
+                     || line.StartsWith("Reason:", StringComparison.OrdinalIgnoreCase))
+            {
+                // Wake timers: names the scheduled task that set the timer
+                reason = line[(line.IndexOf(':') + 1)..].Trim();
+            }
         }
 
         if (wakeSourceCount == "0" && friendlyName is null && type is null)
@@ -61,7 +68,7 @@ public static class LastWakeParser
         }
 
         var source = friendlyName ?? description ?? type ?? "Unknown";
-        var details = string.Join(" | ", new[] { type, description, friendlyName }.Where(s => !string.IsNullOrWhiteSpace(s)));
+        var details = string.Join(" | ", new[] { type, description, friendlyName, reason }.Where(s => !string.IsNullOrWhiteSpace(s)));
         return new LastWakeInfo(null, source, details.Length > 0 ? details : output.Trim(), "powercfg");
     }
 

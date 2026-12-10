@@ -107,4 +107,19 @@ public interface ISystemMitigationController
     Task<PowerCommandResult> RestoreDeviceWakeAsync(
         string deviceName,
         CancellationToken ct = default);
+
+    /// <summary>
+    /// Turns off "Wake the computer to run this task" for the scheduled task at <paramref name="taskPath"/> (its full
+    /// folder and name). Fails, leaving it alone, when the task is protected or isn't set to wake the PC.
+    /// </summary>
+    Task<PowerCommandResult> ApplyTemporaryDisableTaskWakeAsync(
+        string taskPath,
+        CancellationToken ct = default) =>
+        Task.FromResult(new PowerCommandResult(false, string.Empty, null, "Disabling task wake timers is not supported here."));
+
+    /// <summary>Turns "Wake the computer to run this task" back on. A task that no longer exists counts as restored.</summary>
+    Task<PowerCommandResult> RestoreTaskWakeAsync(
+        string taskPath,
+        CancellationToken ct = default) =>
+        Task.FromResult(new PowerCommandResult(false, string.Empty, null, "Restoring task wake timers is not supported here."));
 }

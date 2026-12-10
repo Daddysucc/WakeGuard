@@ -532,4 +532,33 @@ public sealed class KeepAwakeAndAutoSleepTests
         Assert.Contains(ChangeActionType.PowerActionCancelled, actions);
         Assert.Contains(ChangeActionType.PowerActionExecuted, actions);
     }
+
+    [Fact]
+    public async Task Coordinator_LogsSettledSettingChangesOnTick_ButNotModeChanges()
+    {
+        using var db = new TempDatabaseFixture();
+        var configStore = new SleepControlConfigStore(db.Store);
+        var plan = new ActivePowerPlanInfo(PowerBroadcastConstants.SchemeBalanced, "Balanced", 600, 1800);
+        using var coord = new SleepControlCoordinator(
+            configStore,
+            db.Store,
+            new FakeTelemetryProvider(),
+            new FakePowerController(),
+            () => [],
+            () => plan,
+            _ => Task.FromResult(CountdownOutcome.Cancelled),
+            initialNowUtc: T0);
+
+        coord.UpdateSettings(s => s.Heuristic.FollowWindowsTimers = true, nowOverrideUtc: T0);
+        coord.UpdateSettings(s => s.Mode = SleepControlMode.MonitorOnly, nowOverrideUtc: T0);
+        await coord.TickAsync(T0.AddSeconds(1));
+        Assert.DoesNotContain(db.Store.GetChangeLog(50), e => e.ActionType == ChangeActionType.SettingChanged);
+
+        await coord.TickAsync(T0.AddSeconds(6));
+        var entry = Assert.Single(db.Store.GetChangeLog(50), e => e.ActionType == ChangeActionType.SettingChanged);
+        Assert.Equal("Heuristic.FollowWindowsTimers", entry.SettingKey);
+        Assert.Equal("False", entry.PreviousValue, ignoreCase: true);
+        Assert.Equal("True", entry.NewValue, ignoreCase: true);
+        Assert.Equal(ChangeInitiator.User, entry.Initiator);
+    }
 }

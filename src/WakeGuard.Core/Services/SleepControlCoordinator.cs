@@ -51,6 +51,7 @@ public sealed class SleepControlCoordinator : IDisposable
     private readonly Func<ActivePowerPlanInfo?> _activePlanProvider;
     private readonly Func<PowerActionCountdownRequest, Task<CountdownOutcome>>? _countdownPrompter;
     private readonly Action? _onChangeLogMutated;
+    private readonly SettingsChangeTracker _settingsChanges = new();
 
     private readonly KeepAwakeRuleEvaluator _keepAwakeEvaluator = new();
     private readonly AutoSleepEvaluator _autoSleepEvaluator = new();
@@ -558,8 +559,10 @@ public sealed class SleepControlCoordinator : IDisposable
         DateTimeOffset? nowOverrideUtc = null)
     {
         var now = nowOverrideUtc ?? DateTimeOffset.UtcNow;
+        var before = SettingsChangeTracker.Flatten(Settings);
         mutator(Settings);
         _configStore.Save(Settings, now);
+        _settingsChanges.Record(before, SettingsChangeTracker.Flatten(Settings), now);
 
         if (!Settings.Heuristic.EnableTemporarySystemMitigations)
         {
@@ -648,9 +651,49 @@ public sealed class SleepControlCoordinator : IDisposable
         return result.Succeeded;
     }
 
+    /// <summary>Writes settings edits to the change log once they've settled (or now, with <paramref name="force"/>).</summary>
+    public void FlushSettingChanges(DateTimeOffset nowUtc, bool force = false)
+    {
+        var settled = _settingsChanges.TakeSettled(nowUtc, force);
+        if (settled.Count == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            foreach (var (path, oldValue, newValue) in settled)
+            {
+                _store.AppendChangeLog(new ChangeLogEntry
+                {
+                    TimestampUtc = nowUtc,
+                    ActionType = ChangeActionType.SettingChanged,
+                    SettingKey = path,
+                    TargetDescription = SettingsChangeTracker.FriendlyName(path),
+                    PreviousValue = oldValue,
+                    NewValue = newValue,
+                    Succeeded = true,
+                    Initiator = ChangeInitiator.User
+                });
+            }
+        }
+        catch
+        {
+            // Never let change logging disturb sleep control
+        }
+
+        _onChangeLogMutated?.Invoke();
+    }
+
     public async Task<SleepControlLiveState> TickAsync(DateTimeOffset nowUtc)
     {
-        if (_disposed || _isPromptOpen)
+        if (_disposed)
+        {
+            return LatestState!;
+        }
+
+        FlushSettingChanges(nowUtc);
+        if (_isPromptOpen)
         {
             return LatestState!;
         }
@@ -1568,6 +1611,7 @@ public sealed class SleepControlCoordinator : IDisposable
             return;
         }
 
+        try { FlushSettingChanges(DateTimeOffset.UtcNow, force: true); } catch { }
         _disposed = true;
         try { TeardownTemporarySystemMitigationsSync(DateTimeOffset.UtcNow, ChangeInitiator.System, "Application shutdown"); } catch { }
         try { _configStore.SaveHeuristicBaseline(_baselineTracker.State, DateTimeOffset.UtcNow); } catch { }
@@ -1584,7 +1628,7 @@ public sealed class SleepControlCoordinator : IDisposable
         for (var i = list.Count - 1; i >= 0; i--)
         {
             var m = list[i];
-            var isSystemMitigation = m.Kind is MitigationKind.TemporaryRequestOverride or MitigationKind.TemporaryWakeArmDisable;
+            var isSystemMitigation = m.Kind.IsSystemChange();
             var isOverdue = nowUtc >= m.ExpiresUtc;
             var modeNotHeuristic = Settings.Mode != SleepControlMode.Heuristic;
 
@@ -1624,7 +1668,7 @@ public sealed class SleepControlCoordinator : IDisposable
         for (var i = list.Count - 1; i >= 0; i--)
         {
             var m = list[i];
-            if (m.Kind is MitigationKind.TemporaryRequestOverride or MitigationKind.TemporaryWakeArmDisable)
+            if (m.Kind.IsSystemChange())
             {
                 var cmdRes = RevertSystemMitigationAsync(m).GetAwaiter().GetResult();
                 if (!ShouldDropAfterRevert(m, cmdRes))
@@ -1686,7 +1730,7 @@ public sealed class SleepControlCoordinator : IDisposable
                 var res = await ApplySystemMitigationAsync(m).ConfigureAwait(false);
                 if (res is { Succeeded: false })
                 {
-                    m.Kind = m.Kind == MitigationKind.TemporaryWakeArmDisable
+                    m.Kind = m.Kind.IsGhostWakeKind()
                         ? MitigationKind.SoftGhostWakeAlert
                         : MitigationKind.SoftStuckRequest;
                 }
@@ -1734,7 +1778,7 @@ public sealed class SleepControlCoordinator : IDisposable
             case HeuristicMitigationEventKind.ProbeReMitigated when me.Mitigation is { } mr:
             {
                 PowerCommandResult? res = null;
-                if (mr.Kind is MitigationKind.TemporaryRequestOverride or MitigationKind.TemporaryWakeArmDisable
+                if (mr.Kind.IsSystemChange()
                     && Settings.Heuristic.EnableTemporarySystemMitigations)
                 {
                     res = await ApplySystemMitigationAsync(mr).ConfigureAwait(false);
@@ -1855,6 +1899,12 @@ public sealed class SleepControlCoordinator : IDisposable
                 }, TaskScheduler.Default);
         }
 
+        if (m.Kind == MitigationKind.TemporaryWakeTimerDisable)
+        {
+            return _mitigationController.ApplyTemporaryDisableTaskWakeAsync(WakeTimerSource.TryGetTaskPath(m.RawTargetName) ?? string.Empty)
+                .ContinueWith<PowerCommandResult?>(t => t.Result, TaskScheduler.Default);
+        }
+
         return Task.FromResult<PowerCommandResult?>(null);
     }
 
@@ -1878,6 +1928,12 @@ public sealed class SleepControlCoordinator : IDisposable
             // Re-arm the exact device that was disarmed, which can be named differently from the wake source
             var device = string.IsNullOrWhiteSpace(m.AppliedTargetName) ? m.RawTargetName : m.AppliedTargetName;
             return _mitigationController.RestoreDeviceWakeAsync(device)
+                .ContinueWith<PowerCommandResult?>(t => t.Result, TaskScheduler.Default);
+        }
+
+        if (m.Kind == MitigationKind.TemporaryWakeTimerDisable && WakeTimerSource.TryGetTaskPath(m.RawTargetName) is { } task)
+        {
+            return _mitigationController.RestoreTaskWakeAsync(task)
                 .ContinueWith<PowerCommandResult?>(t => t.Result, TaskScheduler.Default);
         }
 

@@ -259,7 +259,8 @@ public enum ChangeActionType
     HeuristicMitigationApplied = 25,
     HeuristicProbeCompleted = 26,
     HeuristicMitigationExpired = 27,
-    HeuristicMitigationReverted = 28
+    HeuristicMitigationReverted = 28,
+    SettingChanged = 29
 }
 
 public enum ChangeInitiator

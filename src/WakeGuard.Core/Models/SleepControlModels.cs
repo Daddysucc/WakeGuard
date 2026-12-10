@@ -106,7 +106,23 @@ public enum MitigationKind
     SoftStuckRequest = 0,
     TemporaryRequestOverride = 1,
     SoftGhostWakeAlert = 2,
-    TemporaryWakeArmDisable = 3
+    TemporaryWakeArmDisable = 3,
+    // A scheduled task's "Wake the computer to run this task" turned off for the TTL
+    TemporaryWakeTimerDisable = 4
+}
+
+public static class MitigationKindExtensions
+{
+    /// <summary>True for mitigations that change Windows (and so are reverted on expiry, exit and uninstall).</summary>
+    public static bool IsSystemChange(this MitigationKind kind) =>
+        kind is MitigationKind.TemporaryRequestOverride
+            or MitigationKind.TemporaryWakeArmDisable
+            or MitigationKind.TemporaryWakeTimerDisable;
+
+    public static bool IsGhostWakeKind(this MitigationKind kind) =>
+        kind is MitigationKind.SoftGhostWakeAlert
+            or MitigationKind.TemporaryWakeArmDisable
+            or MitigationKind.TemporaryWakeTimerDisable;
 }
 
 public enum MitigationState
@@ -319,6 +335,9 @@ public sealed class HeuristicConfig
     public bool RespectActiveRdpSession { get; set; } = true;
     public int RdpIdleFallbackMinutes { get; set; } = 0;
 
+    // Use the active plan's own sleep / display-off timeouts (battery values on battery) as the base quiet and display
+    // targets; learning, locks, wakelock judgement and low battery still adjust them. A "Never" timer falls back.
+    public bool FollowWindowsTimers { get; set; } = false;
     public int CustomQuietMinutesAc { get; set; } = 0;
     public int CustomQuietMinutesBattery { get; set; } = 0;
     public int PostGhostWakeFastSleepMinutes { get; set; } = 2;

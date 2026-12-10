@@ -250,10 +250,17 @@
                             </StackPanel>
                         </Grid>
 
+                        <controls:SettingRowControl
+                            Title="Follow my Windows sleep and screen timers"
+                            Description="Start from your power plan's times instead of the profile; learning still adjusts them"
+                            IsChecked="{Binding FollowWindowsTimers}"
+                            ToggleToolTip="{x:Static svc:PlainEnglishTooltips.HeuristicFollowWindowsTimersTooltip}" />
+
                         <Grid
                             ColumnDefinitions="*,Auto"
                             ColumnSpacing="12"
                             Background="Transparent"
+                            IsEnabled="{Binding !FollowWindowsTimers}"
                             ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.HeuristicCustomQuietMinutesTooltip}">
                             <StackPanel Grid.Column="0" Spacing="1" VerticalAlignment="Center">
                                 <TextBlock
@@ -277,6 +284,7 @@
                             ColumnDefinitions="*,Auto"
                             ColumnSpacing="12"
                             Background="Transparent"
+                            IsEnabled="{Binding !FollowWindowsTimers}"
                             ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.HeuristicCustomQuietMinutesBatteryTooltip}">
                             <StackPanel Grid.Column="0" Spacing="1" VerticalAlignment="Center">
                                 <TextBlock

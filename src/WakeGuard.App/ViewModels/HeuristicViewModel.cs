@@ -135,6 +135,7 @@ public sealed class HeuristicMitigationRowViewModel : ObservableObject
         MitigationKind.TemporaryRequestOverride => "Temp Request Override",
         MitigationKind.SoftGhostWakeAlert => "Repeat Ghost-Wake Alert",
         MitigationKind.TemporaryWakeArmDisable => "Temp Wake-Arm Disable",
+        MitigationKind.TemporaryWakeTimerDisable => "Temp Wake-Timer Disable",
         _ => Record.Kind.ToString()
     };
     public string StateBadgeText => Record.State == MitigationState.Probing ? "Probing Now" : "Active (Reversible)";
@@ -226,6 +227,7 @@ public sealed partial class HeuristicViewModel : ObservableObject
     [ObservableProperty] private HeuristicSensitivity _sensitivity = HeuristicSensitivity.Conservative;
     [ObservableProperty] private PowerCompletionAction _sleepAction = PowerCompletionAction.Sleep;
     [ObservableProperty] private int _preSleepWarningSeconds = 30;
+    [ObservableProperty] private bool _followWindowsTimers;
     [ObservableProperty] private int _customQuietMinutesAc;
     [ObservableProperty] private int _customQuietMinutesBattery;
     [ObservableProperty] private int _lowBatteryForceSleepPercent = 12;
@@ -317,6 +319,7 @@ public sealed partial class HeuristicViewModel : ObservableObject
         Persist();
     }
     partial void OnPreSleepWarningSecondsChanged(int value) => Persist();
+    partial void OnFollowWindowsTimersChanged(bool value) => Persist();
     partial void OnCustomQuietMinutesAcChanged(int value) => Persist();
     partial void OnCustomQuietMinutesBatteryChanged(int value) => Persist();
     partial void OnLowBatteryForceSleepPercentChanged(int value) => Persist();
@@ -465,6 +468,7 @@ public sealed partial class HeuristicViewModel : ObservableObject
             Sensitivity = h.Sensitivity;
             SleepAction = h.SleepAction;
             PreSleepWarningSeconds = Math.Clamp(h.PreSleepWarningSeconds, 0, 120);
+            FollowWindowsTimers = h.FollowWindowsTimers;
             CustomQuietMinutesAc = Math.Clamp(h.CustomQuietMinutesAc, 0, 240);
             CustomQuietMinutesBattery = Math.Clamp(h.CustomQuietMinutesBattery, 0, 240);
             LowBatteryForceSleepPercent = h.LowBatteryForceSleepPercent <= 0 ? 0 : Math.Clamp(h.LowBatteryForceSleepPercent, 5, 40);
@@ -512,6 +516,7 @@ public sealed partial class HeuristicViewModel : ObservableObject
             h.Sensitivity = Sensitivity;
             h.SleepAction = SleepAction;
             h.PreSleepWarningSeconds = Math.Clamp(PreSleepWarningSeconds, 0, 120);
+            h.FollowWindowsTimers = FollowWindowsTimers;
             h.CustomQuietMinutesAc = Math.Clamp(CustomQuietMinutesAc, 0, 240);
             h.CustomQuietMinutesBattery = Math.Clamp(CustomQuietMinutesBattery, 0, 240);
             h.LowBatteryForceSleepPercent = LowBatteryForceSleepPercent <= 0 ? 0 : Math.Clamp(LowBatteryForceSleepPercent, 5, 40);

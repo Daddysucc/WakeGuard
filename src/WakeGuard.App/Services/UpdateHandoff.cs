@@ -50,9 +50,11 @@ internal static class UpdateHandoff
 
         try
         {
+            // Normally WakeGuard is elevated and the installer starts silently. If elevation was refused at startup,
+            // go through the shell so Windows shows its admin prompt instead of failing with "requires elevation".
             using var installer = Process.Start(new ProcessStartInfo(installerPath, GetInstallerArguments(currentProcessId))
             {
-                UseShellExecute = false,
+                UseShellExecute = !ElevationLauncher.IsElevated,
                 WorkingDirectory = Path.GetDirectoryName(installerPath) ?? string.Empty
             });
 

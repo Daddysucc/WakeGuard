@@ -193,7 +193,7 @@ public sealed class HeuristicAutoSleepEvaluator
         var obsMinutes = Math.Clamp(config?.GhostWakeObservationMinutes ?? 4, 1, 15);
         var rawSource = string.IsNullOrWhiteSpace(wakeInfo?.WakeSource)
             ? "Unknown wake source"
-            : wakeInfo.WakeSource.Trim();
+            : WakeTimerSource.Describe(wakeInfo.WakeSource.Trim(), wakeInfo.Details);
         var canonicalSource = NormalizeWakeSourceKey(rawSource);
 
         _postWakeObs = new PostWakeObservationWindow
@@ -245,7 +245,7 @@ public sealed class HeuristicAutoSleepEvaluator
         }
 
         var obsMinutes = Math.Clamp(config?.GhostWakeObservationMinutes ?? 4, 1, 15);
-        var rawSource = wakeInfo.WakeSource.Trim();
+        var rawSource = WakeTimerSource.Describe(wakeInfo.WakeSource.Trim(), wakeInfo.Details);
         _postWakeObs = new PostWakeObservationWindow
         {
             StartedUtc = _postWakeObs.StartedUtc,
@@ -380,10 +380,18 @@ public sealed class HeuristicAutoSleepEvaluator
 
         // Determine custom or profile quiet target, decaying session patience, adaptive 24h routine, post-job cooldown, ghost-wake fast sleep & low-battery safety
         var onBattery = telemetry.HasBattery && telemetry.IsOnBattery;
-        var hasCustomQuiet = onBattery ? config.CustomQuietMinutesBattery > 0 : config.CustomQuietMinutesAc > 0;
-        var baseQuietMinutes = onBattery
-            ? (hasCustomQuiet ? Math.Clamp(config.CustomQuietMinutesBattery, 1, 240) : profile.QuietMinutesBattery)
-            : (hasCustomQuiet ? Math.Clamp(config.CustomQuietMinutesAc, 1, 240) : profile.QuietMinutesAc);
+        // "Follow my Windows timers" replaces the profile/custom base with the plan's own timeouts (a "Never" timer
+        // falls back). Unlike a custom value it keeps routine learning on: Windows' number is a starting point, not a pin.
+        double? osSleepMinutes = telemetry.ActivePowerPlanSleepTimeoutSeconds is > 0 and var osSleepSecs ? osSleepSecs / 60.0 : null;
+        double? osDisplayMinutes = telemetry.ActivePowerPlanDisplayTimeoutSeconds is > 0 and var osDispSecs ? osDispSecs / 60.0 : null;
+        var followingWindowsSleep = config.FollowWindowsTimers && osSleepMinutes.HasValue;
+        var hasCustomQuiet = !followingWindowsSleep
+            && (onBattery ? config.CustomQuietMinutesBattery > 0 : config.CustomQuietMinutesAc > 0);
+        var baseQuietMinutes = followingWindowsSleep
+            ? Math.Clamp(osSleepMinutes!.Value, 1.0, 240.0)
+            : onBattery
+                ? (hasCustomQuiet ? Math.Clamp(config.CustomQuietMinutesBattery, 1, 240) : profile.QuietMinutesBattery)
+                : (hasCustomQuiet ? Math.Clamp(config.CustomQuietMinutesAc, 1, 240) : profile.QuietMinutesAc);
 
         var combinedInputIdle = GetCombinedInputIdle(telemetry);
         var lowBatteryOverride = telemetry.HasBattery
@@ -450,10 +458,23 @@ public sealed class HeuristicAutoSleepEvaluator
         {
             quietTargetMin = Math.Min(quietTargetMin, 2.0);
         }
+        if (config.FollowWindowsTimers)
+        {
+            var followNote = followingWindowsSleep
+                ? $"Following Windows timers ({(onBattery ? "on battery" : "plugged in")}): sleep after {baseQuietMinutes:0.#}m"
+                    + (osDisplayMinutes is { } dm ? $", displays off after {dm:0.#}m" : ", displays stay on until sleep")
+                : "Windows sleep is set to Never — using the Sensitivity Profile wait instead";
+            routineWindowNote = string.IsNullOrWhiteSpace(routineWindowNote) ? followNote : $"{followNote} · {routineWindowNote}";
+        }
 
         var quietTarget = TimeSpan.FromMinutes(Math.Max(1.0, quietTargetMin));
         // Display patience learned from premature display-offs this session; never pushes display-off past sleep
-        var displayOffMin = Math.Min(profile.DisplayOffMinutes, Math.Max(1.0, baseQuietMinutes * 0.6));
+        var displayOffMin = !config.FollowWindowsTimers
+            ? Math.Min(profile.DisplayOffMinutes, Math.Max(1.0, baseQuietMinutes * 0.6))
+            : osDisplayMinutes is { } osDisplay
+                ? Math.Clamp(osDisplay, 1.0, Math.Max(1.0, baseQuietMinutes))
+                // Windows display-off is "Never": the displays only go dark with the PC
+                : Math.Max(1.0, baseQuietMinutes);
         if (routineBand == LearnedRoutineBand.PeakActive && !lowBatteryOverride)
         {
             // A learned active hour (including one learned from premature display-offs) keeps the screen on longer too
@@ -743,7 +764,10 @@ public sealed class HeuristicAutoSleepEvaluator
             && osSleepSec < quietTarget.TotalSeconds + 30.0)
         {
             hasShorterOsSleepTimeout = true;
-            powerPlanConflictNote = $"Windows sleep timeout ({Math.Round(osSleepSec / 60.0, 1):0.#}m) is shorter than Heuristic's {quietTarget.TotalMinutes:F0}m quiet target — holding ES_SYSTEM_REQUIRED until sleep countdown.";
+            // When following Windows' timers the two match by design; WakeGuard still holds Windows' own timer so
+            // its wakelock judgement, patience and countdown decide the moment. That's not a conflict worth a banner.
+            if (!followingWindowsSleep)
+                powerPlanConflictNote = $"Windows sleep timeout ({Math.Round(osSleepSec / 60.0, 1):0.#}m) is shorter than Heuristic's {quietTarget.TotalMinutes:F0}m quiet target — holding ES_SYSTEM_REQUIRED until sleep countdown.";
         }
 
         // DISPLAY requests while you're away. An un-Allowed DISPLAY request isn't proof anyone is watching (audio,
@@ -1361,7 +1385,11 @@ public sealed class HeuristicAutoSleepEvaluator
         }
 
         var ttl = TimeSpan.FromHours(Math.Clamp(config.MitigationTtlHours, 1, 168));
-        var existing = FindMitigation(obs.CanonicalWakeSource, MitigationKind.SoftGhostWakeAlert, MitigationKind.TemporaryWakeArmDisable);
+        var existing = _mitigationState.ActiveMitigations.FirstOrDefault(m =>
+            string.Equals(m.CanonicalKey, obs.CanonicalWakeSource, StringComparison.OrdinalIgnoreCase)
+            && m.Kind.IsGhostWakeKind());
+        var isWakeTimer = WakeTimerSource.IsWakeTimer(obs.RawWakeSource);
+        var timerTask = WakeTimerSource.TryGetTaskPath(obs.RawWakeSource);
         if (existing is { State: MitigationState.Probing })
         {
             existing.State = MitigationState.Active;
@@ -1379,8 +1407,12 @@ public sealed class HeuristicAutoSleepEvaluator
 
         if (count >= Math.Clamp(config.RepeatGhostWakeThreshold, 2, 10))
         {
-            var isEthernetLocked = WolLockGuard.IsEthernetAdapter(obs.RawWakeSource) || WolLockGuard.IsEthernetAdapter(obs.CanonicalWakeSource);
-            var wantSystemWakeDisable = config.EnableTemporarySystemMitigations && !isEthernetLocked;
+            var isEthernetLocked = !isWakeTimer
+                && (WolLockGuard.IsEthernetAdapter(obs.RawWakeSource) || WolLockGuard.IsEthernetAdapter(obs.CanonicalWakeSource));
+            // A wake timer can only be stopped per task, so an unnamed one stays a soft alert (fast re-sleep still applies)
+            var wantSystemWakeDisable = config.EnableTemporarySystemMitigations && !isEthernetLocked
+                && (!isWakeTimer || timerTask is not null);
+            var systemKind = isWakeTimer ? MitigationKind.TemporaryWakeTimerDisable : MitigationKind.TemporaryWakeArmDisable;
 
             var record = existing ?? new TemporaryMitigationRecord
             {
@@ -1391,14 +1423,20 @@ public sealed class HeuristicAutoSleepEvaluator
                 CallerType = CallerType.Driver,
                 CreatedUtc = nowUtc
             };
-            record.Kind = wantSystemWakeDisable ? MitigationKind.TemporaryWakeArmDisable : MitigationKind.SoftGhostWakeAlert;
+            record.Kind = wantSystemWakeDisable ? systemKind : MitigationKind.SoftGhostWakeAlert;
             record.State = MitigationState.Active;
             // Ghost wakes beyond the threshold escalate how long the waker stays disarmed
             ttl = EscalatedTtl(config, count - Math.Clamp(config.RepeatGhostWakeThreshold, 2, 10) + 1);
             record.ExpiresUtc = nowUtc + ttl;
             record.RepeatCount = count;
-            record.PreviousSystemState = "WakeArmed";
+            record.PreviousSystemState = isWakeTimer ? "WakeToRun" : "WakeArmed";
             record.EvidenceSummary = $"{count} ghost wakes within {config.RepeatGhostWakeWindowDays}d (no post-wake input/media/work).";
+            if (isWakeTimer)
+            {
+                record.EvidenceSummary += timerTask is null
+                    ? " Windows didn't say which task set the timer; WakeGuard re-sleeps quickly after these wakes. To stop them entirely, turn off 'Allow wake timers' in Power Settings."
+                    : " If Windows protects this task, WakeGuard re-sleeps quickly after its wakes instead; turning off 'Allow wake timers' in Power Settings stops it entirely.";
+            }
 
             if (existing is null)
             {
@@ -1418,7 +1456,9 @@ public sealed class HeuristicAutoSleepEvaluator
                     ? HeuristicMitigationEventKind.TemporarySystemMitigationRequested
                     : HeuristicMitigationEventKind.MitigationApplied;
                 var msg = wantSystemWakeDisable
-                    ? $"Requested temporary wake-arm disable (TTL {ttl.TotalHours:F0}h) for repeat ghost-waker '{obs.RawWakeSource}'."
+                    ? isWakeTimer
+                        ? $"Requested temporary wake-timer disable (TTL {ttl.TotalHours:F0}h) for scheduled task '{timerTask}', a repeat ghost-waker."
+                        : $"Requested temporary wake-arm disable (TTL {ttl.TotalHours:F0}h) for repeat ghost-waker '{obs.RawWakeSource}'."
                     : $"Escalated '{obs.RawWakeSource}' to Repeat Ghost-Waker alert ({count} ghost wakes in {config.RepeatGhostWakeWindowDays}d).";
                 adaptationEvents.Add(msg);
                 mitigationEvents.Add(new HeuristicMitigationEvent(evKind, record, incident, msg, record.EvidenceSummary));
