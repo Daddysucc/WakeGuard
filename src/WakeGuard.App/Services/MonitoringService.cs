@@ -145,6 +145,14 @@ public sealed class MonitoringService : IDisposable
         _isSelfKeepAwakeActiveProvider = provider;
     }
 
+    /// <summary>Lets the active sleep mode veto toasts for wakelocks it considers legitimate (see Heuristic).</summary>
+    public void SetToastWorthinessFilter(Func<string, bool> isWorthAlerting)
+    {
+        _isWakelockWorthAlerting = isWorthAlerting;
+    }
+
+    private Func<string, bool>? _isWakelockWorthAlerting;
+
     public void InvalidateExternalRequestsCache()
     {
         _externalRequestsCacheDirty = true;
@@ -545,6 +553,11 @@ public sealed class MonitoringService : IDisposable
                 continue;
             }
 
+            if (_isWakelockWorthAlerting is { } worth && !worth(key))
+            {
+                continue;
+            }
+
             var sample = group.First();
             var blocksDisplay = eval.IsDisplayViolating && group.Any(g => g.Request.Category == PowerRequestCategory.Display);
             var blocksSleep = eval.IsSleepViolating && group.Any(g => (PowerRequestTypeHelper.ToFlag(g.Request.Category) & PowerRequestTypeHelper.SleepBlockingMask) != 0);
@@ -584,10 +597,15 @@ public sealed class MonitoringService : IDisposable
             return (TrayStatusColor.Red, $"{prefix} {first.Identity.CanonicalName} ({tokenText}){suffix}");
         }
 
-        if (eval.EvaluatedRequests.Count > 0)
+        var count = eval.EvaluatedRequests.Count(r => r.Classification == RequestClassification.Ignored);
+        if (count > 0)
         {
-            var count = eval.EvaluatedRequests.Count;
             return (TrayStatusColor.Amber, $"Ignored: {count} request{(count == 1 ? string.Empty : "s")}");
+        }
+
+        if (eval.EvaluatedRequests.Any(r => r.Classification == RequestClassification.WakeGuardHold))
+        {
+            return (TrayStatusColor.Green, "Kept awake by WakeGuard");
         }
 
         return (TrayStatusColor.Green, "Can sleep");

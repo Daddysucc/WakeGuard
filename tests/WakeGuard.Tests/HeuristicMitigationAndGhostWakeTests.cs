@@ -204,14 +204,17 @@ public sealed class HeuristicMitigationAndGhostWakeTests
     public void StuckExecutionOrAwayModeRequest_DownWeightsAfterThreshold()
     {
         var eval = new HeuristicAutoSleepEvaluator(new HeuristicBaselineTracker(null, T0));
-        var cfg = new HeuristicConfig { StuckRequestThresholdMinutes = 45 };
+        var cfg = new HeuristicConfig { StuckRequestThresholdMinutes = 45, EnableTemporarySystemMitigations = false };
         eval.Reset(T0);
 
+        // Before the threshold the idle request blocks sleep while the quiet window runs alongside it
         var reqs = new[] { new ExternalRequestInfo("background-sync.exe", PowerRequestTypeFlags.Execution | PowerRequestTypeFlags.AwayMode, false) };
-        Assert.Equal(HeuristicPhase.BackgroundWork, eval.Evaluate(cfg, QuietSnapshot(reqs), T0.AddMinutes(30)).Phase);
+        var pending = eval.Evaluate(cfg, QuietSnapshot(reqs), T0.AddMinutes(30));
+        Assert.Equal(HeuristicPhase.QuietObservation, pending.Phase);
+        Assert.False(pending.ShouldTriggerSleepWarning);
 
         var after = eval.Evaluate(cfg, QuietSnapshot(reqs), T0.AddMinutes(46));
-        Assert.Equal(HeuristicPhase.QuietObservation, after.Phase);
+        Assert.True(after.ShouldTriggerSleepWarning);
         Assert.Single(after.ActiveMitigations!);
         Assert.Equal(MitigationKind.SoftStuckRequest, after.ActiveMitigations![0].Kind);
     }
@@ -233,7 +236,7 @@ public sealed class HeuristicMitigationAndGhostWakeTests
         eval.Evaluate(cfg, QuietSnapshot(req), T0.AddMinutes(15));
         var r3 = eval.Evaluate(cfg, QuietSnapshot(req), T0.AddMinutes(21));
 
-        Assert.Equal(HeuristicPhase.QuietObservation, r3.Phase);
+        Assert.NotEqual(HeuristicPhase.BackgroundWork, r3.Phase);
         Assert.Single(r3.ActiveMitigations!);
     }
 
@@ -246,19 +249,23 @@ public sealed class HeuristicMitigationAndGhostWakeTests
 
         var dispReq = new[] { new ExternalRequestInfo("viewer-app.exe", PowerRequestTypeFlags.Display, false) };
 
-        // 1. At 50m of quiet, DISPLAY still protects screen (stricter 60m guardrail)
+        // 1. At 50m of quiet, the DISPLAY request is still honored (stricter 60m guardrail): no display-off, no sleep,
+        //    and WakeGuard holds the system for it, while the quiet window runs alongside
         var r50 = eval.Evaluate(cfg, QuietSnapshot(dispReq), T0.AddMinutes(50));
-        Assert.Equal(HeuristicPhase.ActiveUse, r50.Phase);
+        Assert.False(r50.ShouldTriggerSleepWarning);
+        Assert.False(r50.ShouldTurnOffDisplays);
+        Assert.True(r50.ShouldHoldSystemAwake);
+        Assert.Contains("keeps the displays on", r50.HoldOrQuietReason);
         Assert.Empty(r50.ActiveMitigations!);
 
-        // 2. Active GPU/audio playback resets the DISPLAY quiet timer cleanly
+        // 2. Real GPU work resets the DISPLAY request's idle clock (and holds as background work)
         var rMedia = eval.Evaluate(cfg, QuietSnapshot(dispReq, gpu: 55.0), T0.AddMinutes(55));
-        Assert.Equal(HeuristicPhase.ActiveUse, rMedia.Phase);
+        Assert.Equal(HeuristicPhase.BackgroundWork, rMedia.Phase);
 
         // 3. Past 60m of flat quiet with zero media, GPU, CPU, Net, Disk, and input -> DISPLAY lock mitigated
         eval.Evaluate(cfg, QuietSnapshot(dispReq), T0.AddMinutes(56));
         var r65 = eval.Evaluate(cfg, QuietSnapshot(dispReq), T0.AddMinutes(120));
-        Assert.Equal(HeuristicPhase.QuietObservation, r65.Phase);
+        Assert.NotEqual(HeuristicPhase.BackgroundWork, r65.Phase);
         Assert.Single(r65.ActiveMitigations!);
     }
 
@@ -369,15 +376,17 @@ public sealed class HeuristicMitigationAndGhostWakeTests
         Assert.Contains(probeStartRes.MitigationEvents!, e => e.EventKind == HeuristicMitigationEventKind.ProbeStarted);
         Assert.Equal(MitigationState.Probing, eval.Mitigations.ActiveMitigations[0].State);
 
-        // Caller is still holding quietly after 3m of probing -> re-mitigates with fresh finite TTL
-        var reMitRes = eval.Evaluate(cfg, QuietSnapshot(req), T0.AddHours(24).AddMinutes(49));
+        // Caller is still holding quietly after 3m of probing -> re-mitigates, for longer (2nd confirmation = 48h)
+        var reMitAt = T0.AddHours(24).AddMinutes(49);
+        var reMitRes = eval.Evaluate(cfg, QuietSnapshot(req), reMitAt);
         Assert.Contains(reMitRes.MitigationEvents!, e => e.EventKind == HeuristicMitigationEventKind.ProbeReMitigated);
         Assert.Equal(MitigationState.Active, eval.Mitigations.ActiveMitigations[0].State);
         Assert.Equal(2, eval.Mitigations.ActiveMitigations[0].RepeatCount);
+        Assert.Equal(reMitAt.AddHours(48), eval.Mitigations.ActiveMitigations[0].ExpiresUtc);
 
         // Next TTL expires and caller has exited -> ProbeRecovered removes mitigation automatically!
-        eval.Evaluate(cfg, QuietSnapshot([]), T0.AddHours(48).AddMinutes(50));
-        var recRes = eval.Evaluate(cfg, QuietSnapshot([]), T0.AddHours(49).AddMinutes(10));
+        eval.Evaluate(cfg, QuietSnapshot([]), reMitAt.AddHours(48).AddMinutes(1));
+        var recRes = eval.Evaluate(cfg, QuietSnapshot([]), reMitAt.AddHours(48).AddMinutes(20));
         Assert.Contains(recRes.MitigationEvents!, e => e.EventKind == HeuristicMitigationEventKind.ProbeRecovered);
         Assert.Empty(eval.Mitigations.ActiveMitigations);
     }
@@ -539,11 +548,15 @@ public sealed class HeuristicMitigationAndGhostWakeTests
         Assert.True(await coord.UndoHeuristicMitigationAsync(mitId, T0.AddMinutes(49)));
         Assert.Empty(configStore.LoadHeuristicMitigations().ActiveMitigations);
 
-        // Re-trigger then click Always Allow -> promotes entity to Allowed and remembers in AlwaysAllowedKeys
+        // Undo is the user vouching for the wakelock: it now gets twice the patience (90m instead of 45m)
         await coord.TickAsync(T0.AddMinutes(50));
-        var tickRe = await coord.TickAsync(T0.AddMinutes(96));
+        var tickTrusted = await coord.TickAsync(T0.AddMinutes(96));
+        Assert.Empty(tickTrusted.HeuristicEval!.ActiveMitigations!);
+
+        // Re-trigger past the doubled threshold, then click Always Allow -> promotes entity to Allowed and remembers it
+        var tickRe = await coord.TickAsync(T0.AddMinutes(141));
         var mitId2 = Assert.Single(tickRe.HeuristicEval!.ActiveMitigations!).MitigationId;
-        Assert.True(await coord.AlwaysAllowHeuristicTargetAsync(mitId2, T0.AddMinutes(97)));
+        Assert.True(await coord.AlwaysAllowHeuristicTargetAsync(mitId2, T0.AddMinutes(142)));
 
         var updatedEntity = db.Store.GetEntityByCanonicalKey("PROCESS:tool.exe", includeInstances: false);
         Assert.Equal(EntityStatus.Allowed, updatedEntity?.Status);

@@ -34,9 +34,12 @@ public static class PlainEnglishTooltips
     }
 
     public static string ExplainLiveClassification(RequestClassification classification) =>
-        classification == RequestClassification.Blocking
-            ? "Blocking: Currently preventing your display from turning off or your PC from sleeping."
-            : "Ignored: Blocked by a WakeGuard or Windows override so it will not stop sleep.";
+        classification switch
+        {
+            RequestClassification.Blocking => "Blocking: Currently preventing your display from turning off or your PC from sleeping.",
+            RequestClassification.WakeGuardHold => "WakeGuard hold: WakeGuard itself is keeping the PC awake on purpose (Keep Awake mode, or the heuristic sees work in progress or you using the PC). It is released automatically.",
+            _ => "Ignored: Blocked by a WakeGuard or Windows override so it will not stop sleep."
+        };
 
     public static string ExplainEntityStatus(EntityStatus status, bool isDrifted)
     {

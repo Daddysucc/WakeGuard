@@ -29,7 +29,19 @@ public sealed class DialogService
         _store = store;
     }
 
-    public Window? PrimaryWindow { get; set; }
+    private Window? _primaryWindow;
+
+    /// <summary>
+    /// The window dialogs are parented to: the Settings window while it is the visible, active one (most actions
+    /// start there), otherwise the dashboard window. Setting it sets the dashboard window.
+    /// </summary>
+    public Window? PrimaryWindow
+    {
+        get => SettingsWindow is { IsVisible: true, IsActive: true } settings ? settings : _primaryWindow ?? SettingsWindow;
+        set => _primaryWindow = value;
+    }
+
+    public Window? SettingsWindow { get; set; }
 
     public bool IsBlockUnblockConfirmationSkipped() =>
         string.Equals(_store.GetAppSetting(SkipBlockUnblockConfirmKey), "true", StringComparison.OrdinalIgnoreCase);

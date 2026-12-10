@@ -187,6 +187,21 @@ public sealed class HeuristicMitigationStoreState
     public List<GhostWakeIncident> GhostWakeIncidents { get; set; } = [];
     public List<TemporaryMitigationRecord> ActiveMitigations { get; set; } = [];
     public HashSet<string> AlwaysAllowedKeys { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// What Heuristic has learned about each wakelock over time (keyed by canonical caller key): how often it was
+    /// judged stuck and how often you undid that judgement. Used to judge repeat offenders faster and to give
+    /// wakelocks you vouched for more patience.
+    /// </summary>
+    public Dictionary<string, WakelockVerdictHistory> WakelockHistory { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+}
+
+public sealed class WakelockVerdictHistory
+{
+    public int StuckVerdicts { get; set; }
+    public DateTimeOffset? LastStuckUtc { get; set; }
+    public int UserReverts { get; set; }
+    public DateTimeOffset? LastUserRevertUtc { get; set; }
 }
 
 public sealed record HeuristicMitigationEvent(
@@ -283,13 +298,16 @@ public sealed class HeuristicConfig
     public bool AllowDisplayOffDuringBackgroundWork { get; set; } = true;
     public bool TurnOffDisplaysBeforeSleep { get; set; } = true;
     public int MouseJitterTolerancePx { get; set; } = 12;
-    public int StuckRequestThresholdMinutes { get; set; } = 45;
-    public int StuckDisplayRequestThresholdMinutes { get; set; } = 60;
+    // Judged alongside the quiet window, so an idle wakelock costs this long at most (half for repeat offenders)
+    public int StuckRequestThresholdMinutes { get; set; } = 30;
+    public int StuckDisplayRequestThresholdMinutes { get; set; } = 45;
     public bool DownWeightStuckNonAllowedRequests { get; set; } = true;
     public int GhostWakeObservationMinutes { get; set; } = 4;
     public int RepeatGhostWakeThreshold { get; set; } = 2;
     public int RepeatGhostWakeWindowDays { get; set; } = 7;
-    public bool EnableTemporarySystemMitigations { get; set; } = false;
+    // Reversible (TTL + re-observation probes), reverted on exit and uninstall; Ethernet WoL and keyboards are never
+    // disarmed. Without it a stuck caller is only ignored by WakeGuard, and a ghost-waking device keeps waking the PC.
+    public bool EnableTemporarySystemMitigations { get; set; } = true;
     public int MitigationTtlHours { get; set; } = 24;
     public int MitigationProbeWindowMinutes { get; set; } = 15;
     public bool EnableGpuSignal { get; set; } = true;
@@ -310,7 +328,8 @@ public sealed class HeuristicConfig
 
 public sealed class SleepControlSettings
 {
-    public SleepControlMode Mode { get; set; } = SleepControlMode.MonitorOnly;
+    // A fresh install starts managing sleep (Conservative, with a countdown you can cancel) and learning right away
+    public SleepControlMode Mode { get; set; } = SleepControlMode.Heuristic;
     public KeepAwakeConfig KeepAwake { get; set; } = new();
     public AutoSleepConfig AutoSleep { get; set; } = new();
     public HeuristicConfig Heuristic { get; set; } = new();

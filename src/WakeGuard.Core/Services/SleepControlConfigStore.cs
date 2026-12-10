@@ -146,6 +146,9 @@ public sealed class SleepControlConfigStore
             parsed.AlwaysAllowedKeys = parsed.AlwaysAllowedKeys is not null
                 ? new HashSet<string>(parsed.AlwaysAllowedKeys, StringComparer.OrdinalIgnoreCase)
                 : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            parsed.WakelockHistory = parsed.WakelockHistory is not null
+                ? new Dictionary<string, WakelockVerdictHistory>(parsed.WakelockHistory, StringComparer.OrdinalIgnoreCase)
+                : new Dictionary<string, WakelockVerdictHistory>(StringComparer.OrdinalIgnoreCase);
             return parsed;
         }
         catch

@@ -10,7 +10,7 @@
     x:DataType="vm:HeuristicViewModel"
     Classes="window-surface">
     <ScrollViewer VerticalScrollBarVisibility="Auto">
-        <StackPanel Margin="22,18,22,22" MaxWidth="1160" Spacing="14">
+        <StackPanel Margin="22,18,22,22" Spacing="14">
             <!-- Page Header -->
             <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
                 <StackPanel Grid.Column="0" Spacing="2">
@@ -93,12 +93,6 @@
                         </StackPanel>
                     </Grid>
 
-                    <Border Classes="divider" />
-
-                    <controls:ModeSwitcherControl
-                        HorizontalAlignment="Left"
-                        CurrentMode="{Binding CurrentMode}"
-                        SelectModeCommand="{Binding SelectModeCommand}" />
 
                     <!-- 3-Column Summary Strip -->
                     <Border Classes="inset" Padding="14,12">
@@ -500,36 +494,11 @@
 
                         <Border Classes="divider" />
 
-                        <StackPanel Spacing="8">
-                            <StackPanel Spacing="4">
-                                <TextBlock
-                                    Classes="control-label"
-                                    Text="Shared Game Allowlist (comma-separated .exe)"
-                                    TextWrapping="Wrap" />
-                                <TextBox
-                                    Text="{Binding GameAllowlistText}"
-                                    PlaceholderText="e.g. retroarch.exe"
-                                    ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.GameAllowlistTooltip}" />
-                            </StackPanel>
-
-                            <StackPanel Spacing="4">
-                                <TextBlock
-                                    Classes="control-label"
-                                    Text="Shared Game Ignore List (comma-separated .exe)"
-                                    TextWrapping="Wrap" />
-                                <TextBox
-                                    Text="{Binding GameIgnoreListText}"
-                                    PlaceholderText="e.g. blender.exe"
-                                    ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.GameIgnoreListTooltip}" />
-                            </StackPanel>
-
-                            <Button
-                                Content="Apply Game Filter Lists"
-                                Theme="{StaticResource SecondaryButton}"
-                                HorizontalAlignment="Right"
-                                Command="{Binding ApplyGameListsCommand}"
-                                ToolTip.Tip="Save the shared Game Allowlist and Ignore List across Heuristic Auto-Sleep and Auto-Sleep Guard." />
-                        </StackPanel>
+                        <TextBlock
+                            Text="Game allow and ignore lists are shared by every mode and live in Settings."
+                            FontSize="11.5"
+                            Foreground="{DynamicResource TextMutedBrush}"
+                            TextWrapping="Wrap" />
                     </StackPanel>
                 </Border>
             </Grid>

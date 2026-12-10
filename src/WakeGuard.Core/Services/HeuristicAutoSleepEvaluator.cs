@@ -40,6 +40,32 @@ public sealed class HeuristicAutoSleepEvaluator
     private const double BriefBlipGraceSeconds = 15.0;
 
     /// <summary>
+    /// A microphone or webcam that stays open with no audio, no input and no system work (a virtual camera, a
+    /// voice-effects app, an always-on capture) stops counting as a call after this long. Real calls carry audio or
+    /// network traffic, which keeps them held regardless.
+    /// </summary>
+    public static readonly TimeSpan SilentCaptureCutoff = TimeSpan.FromMinutes(15);
+
+    /// <summary>Input this soon after resume is the input that woke the PC (a bumped mouse), not proof of a user.</summary>
+    public static readonly TimeSpan WakeInputGrace = TimeSpan.FromSeconds(5);
+
+    /// <summary>Woken by the user this soon after Heuristic put the PC to sleep: that sleep was premature.</summary>
+    public static readonly TimeSpan PrematureSleepWindow = TimeSpan.FromMinutes(5);
+    private const double PrematureSleepPatienceMinutes = 5.0;
+    private const double MaxSessionPatienceMinutes = 15.0;
+
+    /// <summary>Input this soon after Heuristic turned the displays off: you were reading or watching, not away.</summary>
+    public static readonly TimeSpan PrematureDisplayOffWindow = TimeSpan.FromSeconds(45);
+    private const double PrematureDisplayOffPatienceMinutes = 2.0;
+    private const double MaxDisplayPatienceMinutes = 10.0;
+
+    /// <summary>A wakelock judged stuck within this window is judged again in half the time.</summary>
+    public static readonly TimeSpan RepeatOffenderWindow = TimeSpan.FromDays(14);
+
+    /// <summary>A wakelock whose mitigation the user undid within this window gets twice the patience.</summary>
+    public static readonly TimeSpan UserTrustWindow = TimeSpan.FromDays(30);
+
+    /// <summary>
     /// A request's owning process counts as working (so its wakelock isn't stuck) at or above this share of the
     /// whole machine's CPU (1% = a sixth of one core on a 16-thread CPU) or this much disk/other I/O.
     /// </summary>
@@ -100,9 +126,19 @@ public sealed class HeuristicAutoSleepEvaluator
     private bool _osMaintenanceDampenedLogged;
     private LearnedRoutineBand? _lastLoggedRoutineBand;
     private TimeSpan _nonGameFullscreenQuietElapsed = TimeSpan.Zero;
-    private TimeSpan _silentMicQuietElapsed = TimeSpan.Zero;
+    private TimeSpan _silentCaptureQuietElapsed = TimeSpan.Zero;
     private PostWakeObservationWindow? _postWakeObs;
     private string? _lastPostWakeOutcomeNote;
+
+    // Survives Reset (which runs right before the power action and again on resume) so a quick return can be judged
+    private DateTimeOffset? _lastSleepExecutedUtc;
+    private DateTimeOffset? _prematureSleepCheckUntilUtc;
+    private DateTimeOffset _prematureSleepAtUtc;
+    private DateTimeOffset _prematureSleepResumedUtc;
+
+    // Display-off regret: input right after Heuristic turned the displays off means you were still there
+    private DateTimeOffset? _displayTurnedOffAtUtc;
+    private double _displayExtraPatienceMinutes;
 
     public HeuristicAutoSleepEvaluator(
         HeuristicBaselineTracker tracker,
@@ -136,7 +172,10 @@ public sealed class HeuristicAutoSleepEvaluator
         _osMaintenanceDampenedLogged = false;
         _lastLoggedRoutineBand = null;
         _nonGameFullscreenQuietElapsed = TimeSpan.Zero;
-        _silentMicQuietElapsed = TimeSpan.Zero;
+        _silentCaptureQuietElapsed = TimeSpan.Zero;
+        _prematureSleepCheckUntilUtc = null;
+        _displayTurnedOffAtUtc = null;
+        _displayExtraPatienceMinutes = 0;
         _perCallerQuietElapsed.Clear();
         _perCallerCumulativeQuietElapsed.Clear();
         _perCallerIdleRenewals.Clear();
@@ -165,6 +204,37 @@ public sealed class HeuristicAutoSleepEvaluator
             RawWakeSource = rawSource
         };
         _lastPostWakeOutcomeNote = $"Observing post-wake activity for {obsMinutes}m ({rawSource})";
+
+        // Heuristic put the PC to sleep only moments ago: if you're back at it right away, that sleep was premature
+        if (_lastSleepExecutedUtc is { } sleptAt
+            && resumedUtc >= sleptAt
+            && resumedUtc - sleptAt <= PrematureSleepWindow)
+        {
+            _prematureSleepAtUtc = sleptAt;
+            _prematureSleepResumedUtc = resumedUtc;
+            _prematureSleepCheckUntilUtc = resumedUtc + TimeSpan.FromMinutes(2);
+        }
+        _lastSleepExecutedUtc = null;
+    }
+
+    /// <summary>Called right before Heuristic executes its sleep/hibernate action.</summary>
+    public void NoteSleepExecuted(DateTimeOffset nowUtc)
+    {
+        _lastSleepExecutedUtc = nowUtc;
+    }
+
+    /// <summary>
+    /// The pre-sleep wakelock re-check found a request the regular poll hadn't seen yet: hold the countdown briefly
+    /// so the next ticks can judge it, without throwing away the quiet time already observed.
+    /// </summary>
+    public void DeferSleepForRecheck(TimeSpan delay, DateTimeOffset nowUtc)
+    {
+        var until = nowUtc + delay;
+        if (!_delayUntilUtc.HasValue || _delayUntilUtc.Value < until)
+        {
+            _delayUntilUtc = until;
+        }
+        _phase = _displayTurnedOffSinceActivity ? HeuristicPhase.DisplayDimmed : HeuristicPhase.QuietObservation;
     }
 
     public void UpdatePostWakeSource(LastWakeInfo? wakeInfo, HeuristicConfig? config = null)
@@ -213,6 +283,13 @@ public sealed class HeuristicAutoSleepEvaluator
         var rec = _mitigationState.ActiveMitigations[idx];
         rec.State = MitigationState.RevertedByUser;
         _mitigationState.ActiveMitigations.RemoveAt(idx);
+        if (rec.Kind is MitigationKind.SoftStuckRequest or MitigationKind.TemporaryRequestOverride
+            && !string.IsNullOrWhiteSpace(rec.CanonicalKey))
+        {
+            var history = GetWakelockHistory(rec.CanonicalKey);
+            history.UserReverts++;
+            history.LastUserRevertUtc = _lastTickUtc ?? DateTimeOffset.UtcNow;
+        }
         ClearCallerTracking(rec.CanonicalKey);
         return rec;
     }
@@ -258,14 +335,15 @@ public sealed class HeuristicAutoSleepEvaluator
     {
         _phase = HeuristicPhase.QuietObservation;
         _delayUntilUtc = nowUtc + delay;
-        _sessionExtraPatienceMinutes = Math.Min(15.0, _sessionExtraPatienceMinutes + 3.0);
+        _sessionExtraPatienceMinutes = Math.Min(MaxSessionPatienceMinutes, _sessionExtraPatienceMinutes + 3.0);
         _quietElapsed = TimeSpan.Zero;
         _backgroundWorkElapsed = TimeSpan.Zero;
         _displayTurnedOffSinceActivity = false;
+        _displayTurnedOffAtUtc = null;
         _ghostWakeFastSleepActive = false;
         _postJobCooldownActive = false;
         _nonGameFullscreenQuietElapsed = TimeSpan.Zero;
-        _silentMicQuietElapsed = TimeSpan.Zero;
+        _silentCaptureQuietElapsed = TimeSpan.Zero;
         _tracker.RecordRoutineCancelOrDelay(nowUtc);
     }
 
@@ -277,10 +355,13 @@ public sealed class HeuristicAutoSleepEvaluator
         _backgroundWorkElapsed = TimeSpan.Zero;
     }
 
-    public void MarkDisplayTurnedOff()
+    public void MarkDisplayTurnedOff(DateTimeOffset? nowUtc = null)
     {
         _displayTurnedOffSinceActivity = true;
+        _displayTurnedOffAtUtc = nowUtc ?? _lastTickUtc ?? DateTimeOffset.UtcNow;
     }
+
+    public double DisplayExtraPatienceMinutes => _displayExtraPatienceMinutes;
 
     public HeuristicEvaluationResult Evaluate(
         HeuristicConfig config,
@@ -313,10 +394,12 @@ public sealed class HeuristicAutoSleepEvaluator
             && combinedInputIdle >= TimeSpan.FromMinutes(2);
 
         string? routineWindowNote = null;
+        var routineBand = LearnedRoutineBand.Learning;
         var routineQuietMinutes = baseQuietMinutes;
         if (config.EnableAdaptiveRoutineLearning && !hasCustomQuiet && !lowBatteryOverride && !_ghostWakeFastSleepActive)
         {
             var routine = _tracker.EvaluateRoutineForHour(nowUtc.ToLocalTime().Hour);
+            routineBand = routine.Band;
             if (routine.Band == LearnedRoutineBand.PeakActive)
             {
                 routineQuietMinutes = baseQuietMinutes + Math.Min(5.0, baseQuietMinutes * 0.25);
@@ -352,12 +435,15 @@ public sealed class HeuristicAutoSleepEvaluator
         }
         if (telemetry.IsSessionLocked && !lowBatteryOverride && !_ghostWakeFastSleepActive)
         {
-            if (3.0 < quietTargetMin)
+            // Locking is a deliberate "I'm stepping away": shorten the wait, scaled to the chosen sensitivity so a
+            // Conservative user who locks for a coffee isn't slept as fast as a Responsive one.
+            var lockedCap = Math.Max(3.0, baseQuietMinutes * 0.5);
+            if (lockedCap < quietTargetMin)
             {
-                quietTargetMin = 3.0;
+                quietTargetMin = lockedCap;
                 routineWindowNote = string.IsNullOrWhiteSpace(routineWindowNote)
-                    ? "Workstation locked — accelerated quiet target (3m)"
-                    : $"Workstation locked (3m cap) · {routineWindowNote}";
+                    ? $"Workstation locked — quiet target shortened to {lockedCap:0.#}m"
+                    : $"Workstation locked ({lockedCap:0.#}m cap) · {routineWindowNote}";
             }
         }
         if (lowBatteryOverride)
@@ -366,7 +452,17 @@ public sealed class HeuristicAutoSleepEvaluator
         }
 
         var quietTarget = TimeSpan.FromMinutes(Math.Max(1.0, quietTargetMin));
+        // Display patience learned from premature display-offs this session; never pushes display-off past sleep
         var displayOffMin = Math.Min(profile.DisplayOffMinutes, Math.Max(1.0, baseQuietMinutes * 0.6));
+        if (routineBand == LearnedRoutineBand.PeakActive && !lowBatteryOverride)
+        {
+            // A learned active hour (including one learned from premature display-offs) keeps the screen on longer too
+            displayOffMin *= 1.25;
+        }
+        if (_displayExtraPatienceMinutes > 0 && !lowBatteryOverride)
+        {
+            displayOffMin = Math.Min(displayOffMin + _displayExtraPatienceMinutes, Math.Max(1.0, quietTarget.TotalMinutes - 1.0));
+        }
         var displayTarget = TimeSpan.FromMinutes(displayOffMin);
 
         // Structured external requests
@@ -445,11 +541,14 @@ public sealed class HeuristicAutoSleepEvaluator
             || networkScore.IsRelativeSurge
             || diskScore.IsRelativeSurge;
 
+        // A game left running behind the lock screen can't be being played: treat it as unattended straight away
+        // (its render loop is ignored; a patch download still holds through Disk/Network).
         var fallbackMinutes = Math.Clamp(config.UnattendedGameFallbackMinutes, 0, 480);
+        var gameLeftBehindLock = game is not null && telemetry.IsSessionLocked;
         var gamePastFallbackTimeout = game is not null
             && !rdpWithinHold
-            && fallbackMinutes > 0
-            && combinedInputIdle >= TimeSpan.FromMinutes(fallbackMinutes)
+            && (gameLeftBehindLock
+                || (fallbackMinutes > 0 && combinedInputIdle >= TimeSpan.FromMinutes(fallbackMinutes)))
             && !hasNonGameAudio
             && allowedRequests.Count == 0;
         var isUnattendedGameFallback = gamePastFallbackTimeout && !diskOrNetActive;
@@ -459,13 +558,14 @@ public sealed class HeuristicAutoSleepEvaluator
         {
             var layerLabel = FormatGameDetail(game);
             var procLabel = string.IsNullOrWhiteSpace(game.ProcessName) ? "detected game" : game.ProcessName;
+            var idleLabel = gameLeftBehindLock
+                ? "Game left running behind the lock screen"
+                : $"Game idle with no input for {(int)combinedInputIdle.TotalMinutes}m";
             gameStatusNote = isUnattendedGameFallback
-                ? $"Game idle with no input for {(int)combinedInputIdle.TotalMinutes}m — unattended menu fallback active ({procLabel})"
+                ? $"{idleLabel} — unattended menu fallback active ({procLabel})"
                 : gamePastFallbackTimeout
-                    ? $"Game idle with no input for {(int)combinedInputIdle.TotalMinutes}m — holding awake for Disk/Network activity ({procLabel})"
-                    : game.IsInAltTabGrace
-                        ? $"Active gameplay — holding sleep ({procLabel}, {layerLabel})"
-                        : $"Active gameplay — holding sleep ({procLabel}, {layerLabel})";
+                    ? $"{idleLabel} — holding awake for Disk/Network activity ({procLabel})"
+                    : $"Active gameplay — holding sleep ({procLabel}, {layerLabel})";
         }
 
         // In unattended game menu fallback, suppress the game's render-loop GPU score (and moderate render CPU loop)
@@ -581,11 +681,27 @@ public sealed class HeuristicAutoSleepEvaluator
         // Check Tier-1 presence/media/game/RDP/Allowed vetoes first (bypassed under critical low-battery safety when user is idle >= 2m).
         // Passing gamePastFallbackTimeout lets an idle patching game drop its display/game Tier-1 lock
         // while diskOrNetActive guarantees BackgroundWork holds the PC awake (and lets displays dim).
-        var nonDisplayVeto = lowBatteryOverride
-            ? null
-            : DetectNonDisplayTier1Veto(
-                telemetry, allowedRequests, rdpWithinHold, rdpClientSuffix,
-                game, gamePastFallbackTimeout, config.StuckDisplayRequestThresholdMinutes, anyNonExtWork, elapsedSec, nowUtc);
+        var nonDisplayVeto = DetectNonDisplayTier1Veto(
+            telemetry, allowedRequests, rdpWithinHold, rdpClientSuffix,
+            game, gamePastFallbackTimeout, config.StuckDisplayRequestThresholdMinutes, anyNonExtWork, elapsedSec, nowUtc);
+
+        // Low-battery safety sleeps an unattended PC early, but never through something clearly in use (sound, a
+        // call, a game, a remote session): those are left to Windows' own critical-battery action.
+        if (lowBatteryOverride && nonDisplayVeto is not null)
+        {
+            if (IsLowBatteryBypassableVeto(nonDisplayVeto))
+            {
+                nonDisplayVeto = null;
+            }
+            else
+            {
+                lowBatteryOverride = false;
+            }
+        }
+
+        // Learn from your reaction: input moments after Heuristic slept the PC or turned the displays off means it
+        // misjudged you as away. Both add patience now and teach the routine that this hour is an active one.
+        var learnedPatienceThisTick = LearnFromPrematureActions(nonDisplayVeto, combinedInputIdle, nowUtc, adaptationEvents);
 
         // Advance active/probing mitigation TTL lifecycles (after the veto, so a probe never re-mitigates a request
         // that is only being held while the user is at the PC)
@@ -594,7 +710,7 @@ public sealed class HeuristicAutoSleepEvaluator
             nowUtc, adaptationEvents, mitigationEvents);
 
         // Evaluate ghost wake observation window BEFORE computing OS sleep timeout conflict so fast re-sleep caps quietTarget cleanly
-        EvaluatePostWakeObservation(config, nonDisplayVeto is not null, anyNonExtWork, nowUtc, adaptationEvents, mitigationEvents);
+        EvaluatePostWakeObservation(config, nonDisplayVeto, combinedInputIdle, anyNonExtWork, nowUtc, adaptationEvents, mitigationEvents);
         if (_ghostWakeFastSleepActive && config.PostGhostWakeFastSleepMinutes > 0)
         {
             var fastCap = TimeSpan.FromMinutes(Math.Clamp(config.PostGhostWakeFastSleepMinutes, 1, 15));
@@ -630,24 +746,26 @@ public sealed class HeuristicAutoSleepEvaluator
             powerPlanConflictNote = $"Windows sleep timeout ({Math.Round(osSleepSec / 60.0, 1):0.#}m) is shorter than Heuristic's {quietTarget.TotalMinutes:F0}m quiet target — holding ES_SYSTEM_REQUIRED until sleep countdown.";
         }
 
-        // Check DISPLAY requests with stricter guardrail:
-        // Active media/work protects DISPLAY immediately; only if ALL signals remain flat quiet for StuckDisplayRequestThresholdMinutes does DISPLAY get soft-mitigated.
+        // DISPLAY requests while you're away. An un-Allowed DISPLAY request isn't proof anyone is watching (audio,
+        // fullscreen video, GPU decode and input already cover real watching), so it's judged like any other
+        // wakelock: it blocks display-off and sleep until it's judged stuck or released, while the quiet window keeps
+        // running alongside it. A stuck one then costs its judgement time, not judgement time plus a quiet window.
         string? stuckDisplayNote = null;
-        string? displayVeto = null;
+        var pendingDisplayCallers = new List<ExternalRequestInfo>();
+        var pendingDisplayRemaining = TimeSpan.Zero;
         if (nonDisplayVeto is null && nonAllowedDisplayRequests.Count > 0 && !lowBatteryOverride)
         {
             if (anyPrimaryWork)
             {
+                // Real work holds the PC through BackgroundWork below; the request isn't idle, so restart its clock
                 foreach (var dr in nonAllowedDisplayRequests)
                 {
                     _perCallerDisplayQuietElapsed[GetCallerKey(dr)] = TimeSpan.Zero;
                 }
-                displayVeto = $"active display wake request with workload ({string.Join(", ", nonAllowedDisplayRequests.Select(r => r.CallerName).Take(2))})";
             }
             else
             {
-                var dispCutoff = TimeSpan.FromMinutes(Math.Clamp(config.StuckDisplayRequestThresholdMinutes, 15, 240));
-                var holdingCallers = new List<ExternalRequestInfo>();
+                var baseDispCutoff = TimeSpan.FromMinutes(Math.Clamp(config.StuckDisplayRequestThresholdMinutes, 15, 240));
 
                 foreach (var dr in nonAllowedDisplayRequests)
                 {
@@ -657,6 +775,7 @@ public sealed class HeuristicAutoSleepEvaluator
                         continue;
                     }
 
+                    var dispCutoff = AdjustCutoffForHistory(key, baseDispCutoff, nowUtc);
                     var quiet = _perCallerDisplayQuietElapsed.TryGetValue(key, out var existing)
                         ? existing + TimeSpan.FromSeconds(elapsedSec)
                         : TimeSpan.FromSeconds(elapsedSec);
@@ -668,19 +787,23 @@ public sealed class HeuristicAutoSleepEvaluator
                         stuckDisplayNote = $"Down-weighted stuck DISPLAY lock ({dr.CallerName}) after {quiet.TotalMinutes:F0}m of zero input, audio, fullscreen, or GPU/CPU/IO activity.";
                         if (created is null)
                         {
-                            // Already probing: allow probe check cleanly while counting
-                            holdingCallers.Add(dr);
+                            // Being re-observed by a probe: keep honoring it until the probe decides
+                            pendingDisplayCallers.Add(dr);
+                            var probe = FindMitigation(key, MitigationKind.SoftStuckRequest, MitigationKind.TemporaryRequestOverride);
+                            if (probe?.ProbeEndsUtc is { } probeEnd && probeEnd > nowUtc && probeEnd - nowUtc > pendingDisplayRemaining)
+                            {
+                                pendingDisplayRemaining = probeEnd - nowUtc;
+                            }
                         }
                     }
                     else
                     {
-                        holdingCallers.Add(dr);
+                        pendingDisplayCallers.Add(dr);
+                        if (dispCutoff - quiet > pendingDisplayRemaining)
+                        {
+                            pendingDisplayRemaining = dispCutoff - quiet;
+                        }
                     }
-                }
-
-                if (holdingCallers.Count > 0)
-                {
-                    displayVeto = $"active display wake request ({string.Join(", ", holdingCallers.Select(r => r.CallerName).Take(2))})";
                 }
             }
         }
@@ -690,41 +813,35 @@ public sealed class HeuristicAutoSleepEvaluator
         }
 
         var isLearningQuietNow = nonDisplayVeto is null && combinedInputIdle >= TimeSpan.FromMinutes(5);
-        var tier1VetoReason = nonDisplayVeto ?? displayVeto;
+        var tier1VetoReason = nonDisplayVeto;
         if (tier1VetoReason is not null)
         {
-            // If user is genuinely away (no Tier-1 input/media/game/RDP veto) and only an un-Allowed DISPLAY lock
-            // is holding while waiting for StuckDisplayRequestThreshold, continue warming quiet baselines & pruning noisy sensors.
-            if (isLearningQuietNow && displayVeto is not null)
-            {
-                FeedQuietBaselineAndPruning(
-                    config, telemetry, profile, isUnattendedGameFallback, isMultiPrimaryWork,
-                    cpuSmoothed, gpuSmoothed, netSmoothed, diskSmoothed,
-                    elapsedMin, nowUtc, adaptationEvents);
-            }
-
             _phase = HeuristicPhase.ActiveUse;
             _quietElapsed = TimeSpan.Zero;
             _transientBlipElapsed = TimeSpan.Zero;
             _backgroundWorkElapsed = TimeSpan.Zero;
             _displayTurnedOffSinceActivity = false;
+            _displayTurnedOffAtUtc = null;
 
-            if (nonDisplayVeto is not null)
+            _unattendedWorkDuration = TimeSpan.Zero;
+            _postJobCooldownActive = false;
+            _postJobCooldownLogged = false;
+            _ghostWakeFastSleepActive = false;
+            _perCallerQuietElapsed.Clear();
+            _perCallerCumulativeQuietElapsed.Clear();
+            _perCallerIdleRenewals.Clear();
+            _perCallerOwnerBusyElapsed.Clear();
+            _previousNonAllowedSystemKeys.Clear();
+
+            // Learned session patience wears off with use: ~3m per hour for sleep, ~2m per hour for display-off
+            // (not on the tick that granted it: the time since the last tick was spent away, not in use)
+            if (_sessionExtraPatienceMinutes > 0 && !learnedPatienceThisTick)
             {
-                _unattendedWorkDuration = TimeSpan.Zero;
-                _postJobCooldownActive = false;
-                _postJobCooldownLogged = false;
-                _ghostWakeFastSleepActive = false;
-                _perCallerQuietElapsed.Clear();
-                _perCallerCumulativeQuietElapsed.Clear();
-                _perCallerIdleRenewals.Clear();
-                _perCallerOwnerBusyElapsed.Clear();
-                _previousNonAllowedSystemKeys.Clear();
-
-                if (_sessionExtraPatienceMinutes > 0)
-                {
-                    _sessionExtraPatienceMinutes = Math.Max(0.0, _sessionExtraPatienceMinutes - elapsedMin * (3.0 / 60.0));
-                }
+                _sessionExtraPatienceMinutes = Math.Max(0.0, _sessionExtraPatienceMinutes - elapsedMin * (3.0 / 60.0));
+            }
+            if (_displayExtraPatienceMinutes > 0 && !learnedPatienceThisTick)
+            {
+                _displayExtraPatienceMinutes = Math.Max(0.0, _displayExtraPatienceMinutes - elapsedMin * (2.0 / 60.0));
             }
 
             var isKeyboardMouseVeto = string.Equals(tier1VetoReason, "recent keyboard or mouse input", StringComparison.Ordinal);
@@ -782,6 +899,11 @@ public sealed class HeuristicAutoSleepEvaluator
         var anySilentAudioHolding = false;
         string? stuckNote = stuckDisplayNote;
         var anyNonMitigatedSysReq = false;
+        // busy: the request's owner (or, unmeasurable, the machine) is working -> hold awake as background work.
+        // pending: the request is idle but not yet judged stuck -> block sleep, but let the quiet window run.
+        var busyRequestHold = false;
+        var pendingSysCallers = new List<string>();
+        var pendingSysRemaining = TimeSpan.Zero;
         var busyOwnerCallers = new List<string>();
         double maxQuietMinutes = 0;
 
@@ -817,6 +939,7 @@ public sealed class HeuristicAutoSleepEvaluator
                     {
                         _perCallerQuietElapsed[key] = TimeSpan.Zero;
                         anyNonMitigatedSysReq = true;
+                        busyRequestHold = true;
                         busyOwnerCallers.Add(sr.CallerName);
                         continue;
                     }
@@ -828,6 +951,7 @@ public sealed class HeuristicAutoSleepEvaluator
                 {
                     _perCallerQuietElapsed[key] = TimeSpan.Zero;
                     anyNonMitigatedSysReq = true;
+                    busyRequestHold = true;
                     continue;
                 }
 
@@ -854,6 +978,11 @@ public sealed class HeuristicAutoSleepEvaluator
                 {
                     // During probe: let it be observed cleanly; if it stays holding quietly >= 2m, Probe check re-mitigates on next pass
                     anyNonMitigatedSysReq = true;
+                    pendingSysCallers.Add(sr.CallerName);
+                    if (existingMitigation.ProbeEndsUtc is { } probeEnd && probeEnd > nowUtc && probeEnd - nowUtc > pendingSysRemaining)
+                    {
+                        pendingSysRemaining = probeEnd - nowUtc;
+                    }
                 }
                 else if (existingMitigation is { State: MitigationState.Active })
                 {
@@ -862,9 +991,10 @@ public sealed class HeuristicAutoSleepEvaluator
                 else
                 {
                     var isConfirmedSilentAudio = sr.IsSilentAudioDriverRequest && telemetry.ActiveAudioPlaybackApps.Count == 0;
-                    var perCallerCutoff = isConfirmedSilentAudio
-                        ? TimeSpan.FromMinutes(Math.Min(Math.Clamp(config.StuckRequestThresholdMinutes, 5, 240), 10))
-                        : sysCutoff;
+                    var historyCutoff = AdjustCutoffForHistory(key, sysCutoff, nowUtc);
+                    var perCallerCutoff = isConfirmedSilentAudio && historyCutoff > TimeSpan.FromMinutes(10)
+                        ? TimeSpan.FromMinutes(10)
+                        : historyCutoff;
 
                     var isStuckDuration = config.DownWeightStuckNonAllowedRequests && quiet >= perCallerCutoff;
                     var isRepeatedIdleRenewal = config.DownWeightStuckNonAllowedRequests
@@ -883,6 +1013,16 @@ public sealed class HeuristicAutoSleepEvaluator
                     else
                     {
                         anyNonMitigatedSysReq = true;
+                        pendingSysCallers.Add(sr.CallerName);
+                        if (!config.DownWeightStuckNonAllowedRequests)
+                        {
+                            // Never judged stuck: it holds for as long as it's held
+                            pendingSysRemaining = TimeSpan.MaxValue;
+                        }
+                        else if (perCallerCutoff - quiet > pendingSysRemaining)
+                        {
+                            pendingSysRemaining = perCallerCutoff - quiet;
+                        }
                         activeCutoffMinutes = Math.Min(activeCutoffMinutes, perCallerCutoff.TotalMinutes);
                         if (isConfirmedSilentAudio)
                         {
@@ -902,7 +1042,7 @@ public sealed class HeuristicAutoSleepEvaluator
                     ? $"Actively holding sleep: {string.Join(", ", busyOwnerCallers.Take(2))} is still working (its own CPU or disk activity)."
                     : anyNonExtWork
                     ? $"Actively holding sleep: external request ({callersPreview}) with active system workload."
-                    : $"Actively holding sleep for external request ({callersPreview}): quiet for {maxQuietMinutes:F1}m / {activeCutoffMinutes:F0}m {cutoffLabel}.";
+                    : $"Waiting on wakelock ({callersPreview}): idle for {maxQuietMinutes:F1}m / {activeCutoffMinutes:F0}m {cutoffLabel}; sleep waits until it's released or judged stuck.";
             }
             else
             {
@@ -925,8 +1065,14 @@ public sealed class HeuristicAutoSleepEvaluator
 
         // (quiet baseline feeding handled directly via FeedQuietBaselineAndPruning above)
 
-        // Hysteresis state update (low-battery override bypasses soft BackgroundWork holds)
-        var extHoldActive = anyNonMitigatedSysReq && !lowBatteryOverride;
+        // Hysteresis state update (low-battery override bypasses soft BackgroundWork holds). Only a request whose
+        // owner is working counts as background work; an idle one waiting to be judged blocks sleep from the quiet path.
+        var extHoldActive = busyRequestHold && !lowBatteryOverride;
+        var pendingWakelock = BuildPendingWakelock(
+            lowBatteryOverride ? [] : pendingSysCallers,
+            pendingSysRemaining,
+            lowBatteryOverride ? [] : pendingDisplayCallers.Select(r => r.CallerName).ToList(),
+            pendingDisplayRemaining);
         var shouldEnterOrKeepWork = !lowBatteryOverride && (_phase == HeuristicPhase.BackgroundWork
             ? ((maxPrimaryContrib > 0.0 && compositeScore > profile.ReleaseThreshold) || extHoldActive)
             : (compositeScore >= profile.HoldThreshold || extHoldActive));
@@ -946,7 +1092,8 @@ public sealed class HeuristicAutoSleepEvaluator
                         isWarmingUp, baselineMaturityPercent, hasShorterOsSleepTimeout,
                         telemetry.TopCpuProcessName, lowBatteryOverride,
                         routineWindowNote, _postJobCooldownActive, isOsMaintenanceDampened,
-                        telemetry.IsSessionLocked, telemetry.DisplayPowerState, isLearningQuietNow);
+                        telemetry.IsSessionLocked, telemetry.DisplayPowerState, isLearningQuietNow,
+                        pendingWakelock);
                 }
             }
 
@@ -1065,7 +1212,8 @@ public sealed class HeuristicAutoSleepEvaluator
             isWarmingUp, baselineMaturityPercent, hasShorterOsSleepTimeout,
             telemetry.TopCpuProcessName, lowBatteryOverride,
             routineWindowNote, _postJobCooldownActive, isOsMaintenanceDampened,
-            telemetry.IsSessionLocked, telemetry.DisplayPowerState, isLearningQuietNow);
+            telemetry.IsSessionLocked, telemetry.DisplayPowerState, isLearningQuietNow,
+            pendingWakelock);
     }
 
     private void AdvanceMitigationTtlAndProbes(
@@ -1120,6 +1268,7 @@ public sealed class HeuristicAutoSleepEvaluator
                         m.RepeatCount += 1;
                         m.ProbeStartedUtc = null;
                         m.ProbeEndsUtc = null;
+                        ttl = EscalatedTtl(config, m.RepeatCount);
                         m.ExpiresUtc = nowUtc + ttl;
                         m.EvidenceSummary = $"Still holding quietly during re-observation probe; renewed {ttl.TotalHours:F0}h mitigation (#{m.RepeatCount}).";
                         var msg = $"Probe confirmed {m.TargetName} still misbehaving; re-applied {ttl.TotalHours:F0}h finite mitigation.";
@@ -1146,7 +1295,8 @@ public sealed class HeuristicAutoSleepEvaluator
 
     private void EvaluatePostWakeObservation(
         HeuristicConfig config,
-        bool hasNonDisplayTier1Veto,
+        string? nonDisplayVeto,
+        TimeSpan combinedInputIdle,
         bool anyNonExtWork,
         DateTimeOffset nowUtc,
         List<string> adaptationEvents,
@@ -1157,7 +1307,12 @@ public sealed class HeuristicAutoSleepEvaluator
             return;
         }
 
-        if (hasNonDisplayTier1Veto || anyNonExtWork)
+        // The input that woke the PC (a bumped mouse, a cat on the keyboard) isn't proof anyone is there: only input
+        // after the wake, or any other sign of use or work, makes the wake legitimate.
+        var engaged = nonDisplayVeto is not null
+                      && (!IsInputVeto(nonDisplayVeto)
+                          || nowUtc - combinedInputIdle >= _postWakeObs.StartedUtc + WakeInputGrace);
+        if (engaged || anyNonExtWork)
         {
             _lastPostWakeOutcomeNote = $"Last wake ({_postWakeObs.RawWakeSource}) classified legitimate (real user or background activity detected).";
             _postWakeObs = null;
@@ -1213,6 +1368,7 @@ public sealed class HeuristicAutoSleepEvaluator
             existing.RepeatCount += 1;
             existing.ProbeStartedUtc = null;
             existing.ProbeEndsUtc = null;
+            ttl = EscalatedTtl(config, existing.RepeatCount);
             existing.ExpiresUtc = nowUtc + ttl;
             existing.EvidenceSummary = $"Ghost wake recurred during probe ({count}x in {config.RepeatGhostWakeWindowDays}d).";
             var msg = $"Probe confirmed repeat ghost-waker '{obs.RawWakeSource}'; renewed {ttl.TotalHours:F0}h mitigation.";
@@ -1237,6 +1393,8 @@ public sealed class HeuristicAutoSleepEvaluator
             };
             record.Kind = wantSystemWakeDisable ? MitigationKind.TemporaryWakeArmDisable : MitigationKind.SoftGhostWakeAlert;
             record.State = MitigationState.Active;
+            // Ghost wakes beyond the threshold escalate how long the waker stays disarmed
+            ttl = EscalatedTtl(config, count - Math.Clamp(config.RepeatGhostWakeThreshold, 2, 10) + 1);
             record.ExpiresUtc = nowUtc + ttl;
             record.RepeatCount = count;
             record.PreviousSystemState = "WakeArmed";
@@ -1285,7 +1443,7 @@ public sealed class HeuristicAutoSleepEvaluator
             return null;
         }
 
-        var ttl = TimeSpan.FromHours(Math.Clamp(config.MitigationTtlHours, 1, 168));
+        var ttl = EscalatedTtl(config, 1);
         var desiredKind = config.EnableTemporarySystemMitigations
             ? MitigationKind.TemporaryRequestOverride
             : MitigationKind.SoftStuckRequest;
@@ -1310,6 +1468,10 @@ public sealed class HeuristicAutoSleepEvaluator
                 EvidenceSummary = $"{flags} request held across {reasonLabel}."
             };
             _mitigationState.ActiveMitigations.Add(rec);
+
+            var history = GetWakelockHistory(key);
+            history.StuckVerdicts++;
+            history.LastStuckUtc = nowUtc;
 
             var msg = desiredKind == MitigationKind.TemporaryRequestOverride
                 ? $"Applied {ttl.TotalHours:F0}h temporary request mitigation for stuck caller ({req.CallerName}) after {reasonLabel}."
@@ -1357,7 +1519,8 @@ public sealed class HeuristicAutoSleepEvaluator
         bool isOsMaintenanceDampened,
         bool isSessionLocked,
         DisplayState displayPowerState,
-        bool isLearningQuietBaselineNow)
+        bool isLearningQuietBaselineNow,
+        PendingWakelock? pendingWakelock = null)
     {
         var effectiveQuiet = _quietElapsed;
         if (_delayUntilUtc.HasValue && nowUtc < _delayUntilUtc.Value)
@@ -1368,7 +1531,14 @@ public sealed class HeuristicAutoSleepEvaluator
                 effectiveQuiet = capped < TimeSpan.Zero ? TimeSpan.Zero : capped;
         }
 
-        var sleepRem = quietTarget > effectiveQuiet ? quietTarget - effectiveQuiet : TimeSpan.Zero;
+        var quietRem = quietTarget > effectiveQuiet ? quietTarget - effectiveQuiet : TimeSpan.Zero;
+
+        // A wakelock still being judged holds sleep back (and a DISPLAY one holds the displays on), but the quiet
+        // window has kept running, so sleep follows as soon as it's released or judged stuck.
+        var sleepBlockedByWakelock = pendingWakelock is not null;
+        var sleepRem = sleepBlockedByWakelock && pendingWakelock!.Remaining > quietRem
+            ? pendingWakelock.Remaining
+            : quietRem;
         TimeSpan? displayRem = config.TurnOffDisplaysBeforeSleep
             ? (displayTarget > effectiveQuiet ? displayTarget - effectiveQuiet : TimeSpan.Zero)
             : null;
@@ -1376,10 +1546,12 @@ public sealed class HeuristicAutoSleepEvaluator
         var shouldTurnOffDisplays = displayPowerState != DisplayState.Off
             && config.TurnOffDisplaysBeforeSleep
             && !_displayTurnedOffSinceActivity
+            && !(pendingWakelock?.HoldsDisplay ?? false)
             && effectiveQuiet >= displayTarget
-            && sleepRem > TimeSpan.Zero;
+            && (quietRem > TimeSpan.Zero || sleepBlockedByWakelock);
 
-        var shouldTriggerSleep = effectiveQuiet >= quietTarget
+        var shouldTriggerSleep = !sleepBlockedByWakelock
+            && effectiveQuiet >= quietTarget
             && (!_delayUntilUtc.HasValue || nowUtc >= _delayUntilUtc.Value);
 
         if (shouldTriggerSleep)
@@ -1399,7 +1571,9 @@ public sealed class HeuristicAutoSleepEvaluator
 
         var ghostSuffix = _ghostWakeFastSleepActive ? " [fast re-sleep after ghost wake]" : string.Empty;
 
-        var summary = overrideReason is not null
+        var summary = pendingWakelock is not null && overrideReason is null
+            ? $"{pendingWakelock.Note} Quiet for {KeepAwakeRuleEvaluator.FormatTimeSpanCompact(effectiveQuiet)} / {KeepAwakeRuleEvaluator.FormatTimeSpanCompact(quietTarget)}."
+            : overrideReason is not null
             ? $"{overrideReason} ({KeepAwakeRuleEvaluator.FormatTimeSpanCompact(sleepRem)} until {config.SleepAction})."
             : isUnattendedGameFallback
                 ? $"Unattended game menu fallback — {KeepAwakeRuleEvaluator.FormatTimeSpanCompact(effectiveQuiet)} / {KeepAwakeRuleEvaluator.FormatTimeSpanCompact(quietTarget)} until {config.SleepAction}."
@@ -1409,7 +1583,9 @@ public sealed class HeuristicAutoSleepEvaluator
                         ? $"Warming up baseline ({baselineMaturityPercent}%) — quiet for {KeepAwakeRuleEvaluator.FormatTimeSpanCompact(effectiveQuiet)} / {KeepAwakeRuleEvaluator.FormatTimeSpanCompact(quietTarget)}{prunedSuffix}."
                         : $"Quiet window: {KeepAwakeRuleEvaluator.FormatTimeSpanCompact(effectiveQuiet)} / {KeepAwakeRuleEvaluator.FormatTimeSpanCompact(quietTarget)} until {config.SleepAction}{prunedSuffix}{ghostSuffix}.";
 
-        var quietContextLabel = _ghostWakeFastSleepActive
+        var quietContextLabel = pendingWakelock is not null
+            ? "Waiting on Wakelock"
+            : _ghostWakeFastSleepActive
             ? "Ghost Wake Recovery"
             : isSessionLocked
                 ? "Away (Locked)"
@@ -1427,7 +1603,8 @@ public sealed class HeuristicAutoSleepEvaluator
 
         return new HeuristicEvaluationResult(
             Phase: _phase,
-            ShouldHoldSystemAwake: holdForShorterOsTimeout && !shouldTriggerSleep,
+            // A DISPLAY-only request doesn't reliably stop Windows' own idle sleep: hold for it while it's judged
+            ShouldHoldSystemAwake: (holdForShorterOsTimeout || (pendingWakelock?.HoldsDisplay ?? false)) && !shouldTriggerSleep,
             ShouldTurnOffDisplays: shouldTurnOffDisplays,
             ShouldTriggerSleepWarning: shouldTriggerSleep,
             CompositeWorkScore: compositeScore,
@@ -1440,7 +1617,7 @@ public sealed class HeuristicAutoSleepEvaluator
             IsWarmingUp: isWarmingUp,
             BaselineMaturityPercent: baselineMaturityPercent,
             PlainEnglishSummary: summary,
-            HoldOrQuietReason: overrideReason ?? (isUnattendedGameFallback ? gameStatusNote! : _ghostWakeFastSleepActive ? "Fast re-sleep after confirmed ghost wake" : "All monitored signals are near this PC's quiet baseline"),
+            HoldOrQuietReason: overrideReason ?? pendingWakelock?.Note ?? (isUnattendedGameFallback ? gameStatusNote! : _ghostWakeFastSleepActive ? "Fast re-sleep after confirmed ghost wake" : "All monitored signals are near this PC's quiet baseline"),
             StuckExternalRequestNote: stuckNote,
             AllowedExternalRequestNote: allowedNote,
             Signals: signalScores,
@@ -1511,28 +1688,28 @@ public sealed class HeuristicAutoSleepEvaluator
         if (inputIdle < TimeSpan.FromSeconds(15))
         {
             _nonGameFullscreenQuietElapsed = TimeSpan.Zero;
-            _silentMicQuietElapsed = TimeSpan.Zero;
+            _silentCaptureQuietElapsed = TimeSpan.Zero;
             return "recent keyboard or mouse input";
         }
 
         if (t.HasConnectedController && t.ControllerIdle < TimeSpan.FromSeconds(20))
         {
             _nonGameFullscreenQuietElapsed = TimeSpan.Zero;
-            _silentMicQuietElapsed = TimeSpan.Zero;
+            _silentCaptureQuietElapsed = TimeSpan.Zero;
             return "active game controller input";
         }
 
         if (rdpWithinHold)
         {
             _nonGameFullscreenQuietElapsed = TimeSpan.Zero;
-            _silentMicQuietElapsed = TimeSpan.Zero;
+            _silentCaptureQuietElapsed = TimeSpan.Zero;
             return $"active Remote Desktop (RDP) session{rdpClientSuffix}";
         }
 
         if (game is not null && !isUnattendedGameFallback)
         {
             _nonGameFullscreenQuietElapsed = TimeSpan.Zero;
-            _silentMicQuietElapsed = TimeSpan.Zero;
+            _silentCaptureQuietElapsed = TimeSpan.Zero;
             var layerText = FormatGameDetail(game);
             return game.IsInAltTabGrace && !layerText.Contains("Alt-Tab grace", StringComparison.OrdinalIgnoreCase)
                 ? $"active game in Alt-Tab grace ({game.ProcessName})"
@@ -1545,7 +1722,7 @@ public sealed class HeuristicAutoSleepEvaluator
         if (audibleApps.Count > 0)
         {
             _nonGameFullscreenQuietElapsed = TimeSpan.Zero;
-            _silentMicQuietElapsed = TimeSpan.Zero;
+            _silentCaptureQuietElapsed = TimeSpan.Zero;
             _lastAudioStoppedUtc = nowUtc;
             _lastAudioLabel = string.Join(", ", audibleApps.Take(2));
             _lastAudioWasGameOnly = game is not null && audibleApps.All(a => MatchesGameProcess(a, game.ProcessName));
@@ -1557,37 +1734,46 @@ public sealed class HeuristicAutoSleepEvaluator
             && (!isUnattendedGameFallback || !_lastAudioWasGameOnly))
         {
             _nonGameFullscreenQuietElapsed = TimeSpan.Zero;
-            _silentMicQuietElapsed = TimeSpan.Zero;
+            _silentCaptureQuietElapsed = TimeSpan.Zero;
             return $"post-audio grace window ({_lastAudioLabel})";
         }
 
-        if (t.ActiveMicCaptureApps is { Count: > 0 } micApps)
+        // Microphone / webcam: a real call carries audio (handled above) or network traffic (system work), so it holds
+        // for as long as it lasts. A capture device left open with neither (a virtual camera, a voice-effects app, an
+        // always-listening mic) stops counting after SilentCaptureCutoff instead of holding the PC awake forever.
+        var micApps = t.ActiveMicCaptureApps ?? [];
+        var camApps = t.ActiveWebcamApps ?? [];
+        if (micApps.Count > 0 || camApps.Count > 0)
         {
-            var micReason = $"active microphone / voice call ({string.Join(", ", micApps.Take(2))})";
+            var captureReason = camApps.Count > 0
+                ? $"active webcam / video call ({string.Join(", ", camApps.Take(2))})"
+                : $"active microphone / voice call ({string.Join(", ", micApps.Take(2))})";
             if (anyNonExtWork)
             {
-                _silentMicQuietElapsed = TimeSpan.Zero;
+                _silentCaptureQuietElapsed = TimeSpan.Zero;
                 _nonGameFullscreenQuietElapsed = TimeSpan.Zero;
-                return micReason;
+                return captureReason;
             }
 
-            _silentMicQuietElapsed += TimeSpan.FromSeconds(elapsedSec);
-            var micCutoff = TimeSpan.FromMinutes(Math.Clamp(stuckDisplayThresholdMinutes, 15, 240));
-            if (_silentMicQuietElapsed < micCutoff)
+            _silentCaptureQuietElapsed += TimeSpan.FromSeconds(elapsedSec);
+            if (_silentCaptureQuietElapsed < SilentCaptureCutoff)
             {
                 _nonGameFullscreenQuietElapsed = TimeSpan.Zero;
-                return micReason;
+                return captureReason;
             }
         }
         else
         {
-            _silentMicQuietElapsed = TimeSpan.Zero;
+            _silentCaptureQuietElapsed = TimeSpan.Zero;
         }
 
-        if (t.ActiveWebcamApps is { Count: > 0 } webcams)
+        // Presentation mode (a slideshow, or Windows' presentation settings) is an explicit "keep my screen up"
+        if (!t.IsSessionLocked
+            && t.DisplayPowerState != DisplayState.Off
+            && string.Equals(t.UserNotificationStateText, "PresentationMode", StringComparison.Ordinal))
         {
             _nonGameFullscreenQuietElapsed = TimeSpan.Zero;
-            return $"active webcam / video call ({string.Join(", ", webcams.Take(2))})";
+            return $"fullscreen app or video ({t.FullscreenAppName ?? "presentation mode"}, presenting)";
         }
 
         var allowVisualVetoes = !t.IsSessionLocked && t.DisplayPowerState != DisplayState.Off;
@@ -1767,6 +1953,134 @@ public sealed class HeuristicAutoSleepEvaluator
             rec.WorkSampleMinutes,
             workAvgText,
             thresholdText);
+    }
+
+    /// <summary>A wakelock that's idle but not yet judged stuck: it blocks sleep while the quiet window runs on.</summary>
+    private sealed record PendingWakelock(string Note, TimeSpan Remaining, bool HoldsDisplay);
+
+    private static PendingWakelock? BuildPendingWakelock(
+        IReadOnlyList<string> sysCallers,
+        TimeSpan sysRemaining,
+        IReadOnlyList<string> displayCallers,
+        TimeSpan displayRemaining)
+    {
+        if (sysCallers.Count == 0 && displayCallers.Count == 0)
+        {
+            return null;
+        }
+
+        var names = sysCallers.Concat(displayCallers).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        var remaining = sysRemaining > displayRemaining ? sysRemaining : displayRemaining;
+        var preview = string.Join(", ", names.Take(2)) + (names.Count > 2 ? $" +{names.Count - 2}" : string.Empty);
+        var whenText = remaining == TimeSpan.MaxValue
+            ? "until it's released (stuck-wakelock judgement is off)"
+            : $"until it's released or judged stuck (≤{KeepAwakeRuleEvaluator.FormatTimeSpanCompact(remaining)})";
+        var displayText = displayCallers.Count > 0 ? " and keeps the displays on" : string.Empty;
+        return new PendingWakelock(
+            $"Waiting on wakelock ({preview}): sleep waits{displayText} {whenText}.",
+            remaining == TimeSpan.MaxValue ? TimeSpan.Zero : remaining,
+            displayCallers.Count > 0);
+    }
+
+    /// <summary>
+    /// Scales a wakelock's stuck threshold by what Heuristic has learned about it: one you undid a mitigation for
+    /// (you vouched for it) gets twice the patience; a repeat offender judged stuck recently is judged in half the time.
+    /// </summary>
+    private TimeSpan AdjustCutoffForHistory(string key, TimeSpan baseCutoff, DateTimeOffset nowUtc)
+    {
+        if (!_mitigationState.WakelockHistory.TryGetValue(key, out var h))
+        {
+            return baseCutoff;
+        }
+
+        if (h.LastUserRevertUtc is { } revertedAt && nowUtc - revertedAt <= UserTrustWindow)
+        {
+            return TimeSpan.FromMinutes(Math.Min(baseCutoff.TotalMinutes * 2.0, 240.0));
+        }
+
+        if (h.LastStuckUtc is { } stuckAt && nowUtc - stuckAt <= RepeatOffenderWindow && h.StuckVerdicts > 0)
+        {
+            return TimeSpan.FromMinutes(Math.Max(10.0, baseCutoff.TotalMinutes * 0.5));
+        }
+
+        return baseCutoff;
+    }
+
+    private WakelockVerdictHistory GetWakelockHistory(string key)
+    {
+        if (!_mitigationState.WakelockHistory.TryGetValue(key, out var h))
+        {
+            h = new WakelockVerdictHistory();
+            _mitigationState.WakelockHistory[key] = h;
+        }
+        return h;
+    }
+
+    /// <summary>
+    /// Mitigations last longer each time the same offender is confirmed again (24h → 48h → 96h → 7d with the
+    /// default TTL), so a chronic offender isn't re-observed every day.
+    /// </summary>
+    private static TimeSpan EscalatedTtl(HeuristicConfig config, int repeatCount)
+    {
+        var baseHours = Math.Clamp(config.MitigationTtlHours, 1, 168);
+        var factor = Math.Pow(2, Math.Clamp(repeatCount - 1, 0, 3));
+        return TimeSpan.FromHours(Math.Min(168.0, baseHours * factor));
+    }
+
+    private static bool IsInputVeto(string veto) =>
+        veto.StartsWith("recent keyboard or mouse input", StringComparison.Ordinal)
+        || veto.StartsWith("active game controller input", StringComparison.Ordinal);
+
+    /// <summary>Under low-battery safety, purely visual or "Allowed" holds give way; sound, calls, games and remote sessions don't.</summary>
+    private static bool IsLowBatteryBypassableVeto(string veto) =>
+        veto.StartsWith("fullscreen app or video", StringComparison.Ordinal)
+        || veto.StartsWith("video playback", StringComparison.Ordinal)
+        || veto.StartsWith("explicitly Allowed", StringComparison.Ordinal);
+
+    /// <returns>True when patience was granted on this tick.</returns>
+    private bool LearnFromPrematureActions(
+        string? nonDisplayVeto,
+        TimeSpan combinedInputIdle,
+        DateTimeOffset nowUtc,
+        List<string> adaptationEvents)
+    {
+        var granted = false;
+        var lastInputUtc = nowUtc - combinedInputIdle;
+        var hasInput = nonDisplayVeto is not null && IsInputVeto(nonDisplayVeto);
+
+        if (_prematureSleepCheckUntilUtc is { } checkUntil)
+        {
+            if (nowUtc > checkUntil)
+            {
+                _prematureSleepCheckUntilUtc = null;
+            }
+            else if (hasInput && lastInputUtc >= _prematureSleepResumedUtc + WakeInputGrace)
+            {
+                _prematureSleepCheckUntilUtc = null;
+                var asleepFor = _prematureSleepResumedUtc - _prematureSleepAtUtc;
+                _sessionExtraPatienceMinutes = Math.Min(MaxSessionPatienceMinutes, _sessionExtraPatienceMinutes + PrematureSleepPatienceMinutes);
+                _tracker.RecordRoutineCancelOrDelay(_prematureSleepAtUtc);
+                granted = true;
+                adaptationEvents.Add(
+                    $"You were back {KeepAwakeRuleEvaluator.FormatTimeSpanCompact(asleepFor)} after Heuristic put the PC to sleep — treating that sleep as premature: +{PrematureSleepPatienceMinutes:F0}m patience this session, and learning {_prematureSleepAtUtc.ToLocalTime():HH}:00 as an active hour.");
+            }
+        }
+
+        if (_displayTurnedOffSinceActivity && _displayTurnedOffAtUtc is { } offAt && hasInput)
+        {
+            var reactedAfter = lastInputUtc - offAt;
+            _displayTurnedOffAtUtc = null;
+            if (reactedAfter >= TimeSpan.Zero && reactedAfter <= PrematureDisplayOffWindow)
+            {
+                _displayExtraPatienceMinutes = Math.Min(MaxDisplayPatienceMinutes, _displayExtraPatienceMinutes + PrematureDisplayOffPatienceMinutes);
+                _tracker.RecordRoutineDisplayRegret(offAt);
+                granted = true;
+                adaptationEvents.Add(
+                    $"You moved the mouse or typed {reactedAfter.TotalSeconds:F0}s after Heuristic turned the displays off — treating it as premature: displays now wait {_displayExtraPatienceMinutes:0.#}m longer this session.");
+            }
+        }
+
+        return granted;
     }
 
     private static TimeSpan GetCombinedInputIdle(SystemTelemetrySnapshot t)

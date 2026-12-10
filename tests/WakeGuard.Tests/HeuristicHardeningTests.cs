@@ -336,10 +336,11 @@ public sealed class HeuristicHardeningTests
         // User returns briefly
         eval.Evaluate(cfg, MakeTelemetry(kbIdle: TimeSpan.FromSeconds(1), externalReqs: req), T0.AddMinutes(19));
 
-        // Session 3: 8m idle hold -> MUST still hold normally (not treated as 3x cumulative across user sessions)
+        // Session 3: 8m idle hold -> MUST still be honored normally (not treated as 3x cumulative across user sessions)
         var s3 = eval.Evaluate(cfg, MakeTelemetry(externalReqs: req), T0.AddMinutes(28));
         Assert.Empty(s3.ActiveMitigations!);
-        Assert.True(s3.ShouldHoldSystemAwake);
+        Assert.False(s3.ShouldTriggerSleepWarning);
+        Assert.Contains("Waiting on wakelock", s3.HoldOrQuietReason);
     }
 
     [Fact]

@@ -9,16 +9,17 @@ using WakeGuard.Core.Storage;
 
 namespace WakeGuard.App.ViewModels;
 
+/// <summary>Pages of the Settings window (the main window is the dashboard alone, as in Afterglow).</summary>
 public enum AppTab
 {
-    Dashboard = 0,
-    Heuristic = 1,
-    KeepAwake = 2,
-    AutoSleep = 3,
-    Blockers = 4,
+    Heuristic = 0,
+    KeepAwake = 1,
+    AutoSleep = 2,
+    Blockers = 3,
+    PowerSettings = 4,
     Timeline = 5,
-    PowerSettings = 6,
-    SettingsLog = 7
+    ChangeLog = 6,
+    General = 7
 }
 
 public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
@@ -85,7 +86,14 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     public PowerSettingsViewModel PowerSettings { get; }
     public SettingsViewModel SettingsLog { get; }
 
-    [ObservableProperty] private AppTab _selectedTab = AppTab.Dashboard;
+    [ObservableProperty] private AppTab _selectedTab = AppTab.Heuristic;
+    private bool _hasChosenSettingsPage;
+    private bool _isSettingsWindowVisible;
+
+    /// <summary>Raised when something asks for the Settings window; the app shows (or re-activates) it.</summary>
+    public event EventHandler? SettingsWindowRequested;
+
+    private bool IsAnyUiActive => _uiPolicy.ShouldRunUiUpdates || _isSettingsWindowVisible;
     [ObservableProperty] private string? _feedbackMessage;
     [ObservableProperty] private bool _isFeedbackError;
     [ObservableProperty] private bool _isPaused;
@@ -160,12 +168,6 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         ? "Expand navigation sidebar"
         : "Collapse navigation sidebar";
 
-    public bool IsDashboardSelected
-    {
-        get => SelectedTab == AppTab.Dashboard;
-        set { if (value) SelectedTab = AppTab.Dashboard; }
-    }
-
     public bool IsHeuristicSelected
     {
         get => SelectedTab == AppTab.Heuristic;
@@ -190,22 +192,28 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         set { if (value) SelectedTab = AppTab.Blockers; }
     }
 
-    public bool IsTimelineSelected
-    {
-        get => SelectedTab == AppTab.Timeline;
-        set { if (value) SelectedTab = AppTab.Timeline; }
-    }
-
     public bool IsPowerSettingsSelected
     {
         get => SelectedTab == AppTab.PowerSettings;
         set { if (value) SelectedTab = AppTab.PowerSettings; }
     }
 
-    public bool IsSettingsLogSelected
+    public bool IsTimelineSelected
     {
-        get => SelectedTab == AppTab.SettingsLog;
-        set { if (value) SelectedTab = AppTab.SettingsLog; }
+        get => SelectedTab == AppTab.Timeline;
+        set { if (value) SelectedTab = AppTab.Timeline; }
+    }
+
+    public bool IsChangeLogSelected
+    {
+        get => SelectedTab == AppTab.ChangeLog;
+        set { if (value) SelectedTab = AppTab.ChangeLog; }
+    }
+
+    public bool IsGeneralSelected
+    {
+        get => SelectedTab == AppTab.General;
+        set { if (value) SelectedTab = AppTab.General; }
     }
 
     partial void OnFeedbackMessageChanged(string? value) => OnPropertyChanged(nameof(HasFeedback));
@@ -218,38 +226,87 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
 
     partial void OnSelectedTabChanged(AppTab value)
     {
-        OnPropertyChanged(nameof(IsDashboardSelected));
         OnPropertyChanged(nameof(IsHeuristicSelected));
         OnPropertyChanged(nameof(IsKeepAwakeSelected));
         OnPropertyChanged(nameof(IsAutoSleepSelected));
         OnPropertyChanged(nameof(IsBlockersSelected));
-        OnPropertyChanged(nameof(IsTimelineSelected));
         OnPropertyChanged(nameof(IsPowerSettingsSelected));
-        OnPropertyChanged(nameof(IsSettingsLogSelected));
+        OnPropertyChanged(nameof(IsTimelineSelected));
+        OnPropertyChanged(nameof(IsChangeLogSelected));
+        OnPropertyChanged(nameof(IsGeneralSelected));
+        OnPropertyChanged(nameof(SelectedPageTitle));
+        UpdatePreviewPolling();
+        LoadSelectedPage();
+    }
 
-        _sleepControl.PollMediaPreview = _uiPolicy.ShouldRunUiUpdates && value == AppTab.AutoSleep;
-        _sleepControl.PollHeuristicPreview = _uiPolicy.ShouldRunUiUpdates && value == AppTab.Heuristic;
+    public string SelectedPageTitle => SelectedTab switch
+    {
+        AppTab.Heuristic => "Heuristic Auto-Sleep",
+        AppTab.KeepAwake => "Keep Awake",
+        AppTab.AutoSleep => "Auto-Sleep Guard",
+        AppTab.Blockers => "Blockers & Overrides",
+        AppTab.PowerSettings => "Power & Wake Devices",
+        AppTab.Timeline => "Timeline",
+        AppTab.ChangeLog => "Change Log",
+        _ => "General"
+    };
 
-        if (value == AppTab.AutoSleep)
+    private void LoadSelectedPage()
+    {
+        if (!_isSettingsWindowVisible)
         {
-            _ = AutoSleep.EnsureLoadedAsync();
+            return;
         }
-        else if (value == AppTab.Blockers)
+
+        switch (SelectedTab)
         {
-            Blockers.ReloadFromStore();
+            case AppTab.AutoSleep:
+                _ = AutoSleep.EnsureLoadedAsync();
+                break;
+            case AppTab.Blockers:
+                Blockers.ReloadFromStore();
+                break;
+            case AppTab.Timeline:
+                _ = Timeline.EnsureLoadedAsync();
+                break;
+            case AppTab.PowerSettings:
+                _ = PowerSettings.EnsureLoadedAsync();
+                break;
+            case AppTab.ChangeLog:
+            case AppTab.General:
+                _ = SettingsLog.EnsureLoadedAsync();
+                break;
         }
-        else if (value == AppTab.Timeline)
+    }
+
+    private void UpdatePreviewPolling()
+    {
+        var settingsActive = _isSettingsWindowVisible;
+        _sleepControl.PollMediaPreview = settingsActive && SelectedTab == AppTab.AutoSleep;
+        _sleepControl.PollHeuristicPreview = settingsActive && SelectedTab == AppTab.Heuristic;
+    }
+
+    private void ApplyChildUiActive()
+    {
+        var active = IsAnyUiActive;
+        Dashboard.SetUiActive(active);
+        Heuristic.SetUiActive(active);
+        AutoSleep.SetUiActive(active);
+        KeepAwake.SetUiActive(active);
+        UpdatePreviewPolling();
+    }
+
+    /// <summary>Called by the Settings window as it is shown, hidden or minimized.</summary>
+    public void SetSettingsWindowVisibility(bool isVisible)
+    {
+        if (_isSettingsWindowVisible == isVisible)
         {
-            _ = Timeline.EnsureLoadedAsync();
+            return;
         }
-        else if (value == AppTab.PowerSettings)
-        {
-            _ = PowerSettings.EnsureLoadedAsync();
-        }
-        else if (value == AppTab.SettingsLog)
-        {
-            _ = SettingsLog.EnsureLoadedAsync();
-        }
+
+        _isSettingsWindowVisible = isVisible;
+        ApplyChildUiActive();
+        LoadSelectedPage();
     }
 
     public void SetUiWindowVisibility(bool isVisible, bool isMinimized)
@@ -259,24 +316,43 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
             return;
         }
 
-        var active = _uiPolicy.ShouldRunUiUpdates;
-        Dashboard.SetUiActive(active);
-        Heuristic.SetUiActive(active);
-        AutoSleep.SetUiActive(active);
-        KeepAwake.SetUiActive(active);
-
-        _sleepControl.PollMediaPreview = active && SelectedTab == AppTab.AutoSleep;
-        _sleepControl.PollHeuristicPreview = active && SelectedTab == AppTab.Heuristic;
+        ApplyChildUiActive();
     }
 
     [RelayCommand]
-    private void SelectTab(AppTab tab) => SelectedTab = tab;
+    private void SelectTab(AppTab tab)
+    {
+        _hasChosenSettingsPage = true;
+        SelectedTab = tab;
+    }
+
+    /// <summary>The gear: opens Settings on the page last used, or on the current mode's page the first time.</summary>
+    [RelayCommand]
+    private void OpenSettings()
+    {
+        if (!_hasChosenSettingsPage)
+        {
+            SelectedTab = CurrentSleepMode switch
+            {
+                SleepControlMode.KeepAwake => AppTab.KeepAwake,
+                SleepControlMode.AutoSleep => AppTab.AutoSleep,
+                SleepControlMode.Heuristic => AppTab.Heuristic,
+                _ => AppTab.General
+            };
+        }
+
+        SettingsWindowRequested?.Invoke(this, EventArgs.Empty);
+    }
 
     [RelayCommand]
-    private void OpenSettings() => SelectedTab = SelectedTab == AppTab.SettingsLog ? AppTab.Dashboard : AppTab.SettingsLog;
+    private void OpenSettingsPage(AppTab tab)
+    {
+        SelectTab(tab);
+        SettingsWindowRequested?.Invoke(this, EventArgs.Empty);
+    }
 
     [RelayCommand]
-    private void OpenTimeline() => SelectedTab = AppTab.Timeline;
+    private void OpenTimeline() => OpenSettingsPage(AppTab.Timeline);
 
     [RelayCommand]
     private void ToggleSidebar() => IsSidebarCollapsed = !IsSidebarCollapsed;
@@ -290,7 +366,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         Blockers.ReloadFromStore();
         Blockers.SelectedRow = Blockers.FilteredEntities.FirstOrDefault(r => r.Id == entityId)
                                ?? Blockers.SelectedRow;
-        SelectedTab = AppTab.Blockers;
+        OpenSettingsPage(AppTab.Blockers);
     }
 
     public void ShowFeedback(string? message, bool isError)
@@ -312,8 +388,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private void OpenUpdateSettings()
     {
-        SettingsLog.IsSettingsSelected = true;
-        SelectedTab = AppTab.SettingsLog;
+        OpenSettingsPage(AppTab.General);
     }
 
     [RelayCommand]
@@ -378,7 +453,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
                 IsFeedbackError = true;
             }
 
-            if (_uiPolicy.ShouldRunUiUpdates)
+            if (IsAnyUiActive)
             {
                 Dashboard.ApplySnapshot(snapshot);
                 Blockers.UpdateActiveDrifts(snapshot.Evaluation.DriverHardwareDrifts);

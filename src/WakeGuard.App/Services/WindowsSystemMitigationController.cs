@@ -144,6 +144,14 @@ public sealed class WindowsSystemMitigationController : ISystemMitigationControl
             return new PowerCommandResult(false, string.Empty, null, WolLockGuard.DefaultLockReason);
         }
 
+        if (IsKeyboard(trimmed) || IsKeyboard(resolvedTarget))
+        {
+            // Keyboards stay wake-armed so you can always wake the PC deliberately; a stray-waking mouse is the
+            // usual culprit and stays eligible.
+            return new PowerCommandResult(false, string.Empty, null,
+                $"'{resolvedTarget}' is a keyboard; keyboards always stay able to wake the PC (soft alert only).");
+        }
+
         var cmd = CommandBuilder.BuildSetDeviceWake(resolvedTarget, enable: false);
         var cmdText = CommandBuilder.FormatForLog(cmd);
         var res = await _runner.RunAsync(cmd, ct).ConfigureAwait(false);
@@ -154,6 +162,9 @@ public sealed class WindowsSystemMitigationController : ISystemMitigationControl
             res.IsSuccess ? null : res.StandardError.Trim(),
             AppliedTarget: resolvedTarget);
     }
+
+    public static bool IsKeyboard(string deviceName) =>
+        deviceName.Contains("keyboard", StringComparison.OrdinalIgnoreCase);
 
     private async Task<string?> ResolveWakeArmedDeviceNameAsync(string candidateName, CancellationToken ct)
     {

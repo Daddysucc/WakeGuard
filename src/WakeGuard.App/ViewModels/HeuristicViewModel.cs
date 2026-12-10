@@ -8,9 +8,20 @@ using WakeGuard.Core.Services;
 
 namespace WakeGuard.App.ViewModels;
 
-public sealed class HeuristicSignalRowViewModel
+public sealed class HeuristicSignalRowViewModel : ObservableObject
 {
-    public required HeuristicSignalScore Score { get; init; }
+    private HeuristicSignalScore _score = null!;
+
+    /// <summary>Replaced on every refresh; raises a change for every derived property so the row updates in place.</summary>
+    public required HeuristicSignalScore Score
+    {
+        get => _score;
+        set
+        {
+            _score = value;
+            OnPropertyChanged(string.Empty);
+        }
+    }
     public string DisplayName => Score.DisplayName;
     public string CurrentReadingText => Score.CurrentReadingText;
     public string BaselineText => Score.BaselineText;
@@ -103,9 +114,19 @@ public sealed class HeuristicSignalRowViewModel
     }
 }
 
-public sealed class HeuristicMitigationRowViewModel
+public sealed class HeuristicMitigationRowViewModel : ObservableObject
 {
-    public required TemporaryMitigationRecord Record { get; init; }
+    private TemporaryMitigationRecord _record = null!;
+
+    public required TemporaryMitigationRecord Record
+    {
+        get => _record;
+        set
+        {
+            _record = value;
+            OnPropertyChanged(string.Empty);
+        }
+    }
     public string MitigationId => Record.MitigationId;
     public string TargetName => Record.TargetName;
     public string KindBadgeText => Record.Kind switch
@@ -213,12 +234,12 @@ public sealed partial class HeuristicViewModel : ObservableObject
     [ObservableProperty] private int _mouseJitterTolerancePx = 12;
 
     [ObservableProperty] private bool _downWeightStuckNonAllowedRequests = true;
-    [ObservableProperty] private int _stuckRequestThresholdMinutes = 45;
-    [ObservableProperty] private int _stuckDisplayRequestThresholdMinutes = 60;
+    [ObservableProperty] private int _stuckRequestThresholdMinutes = 30;
+    [ObservableProperty] private int _stuckDisplayRequestThresholdMinutes = 45;
     [ObservableProperty] private int _ghostWakeObservationMinutes = 4;
     [ObservableProperty] private int _repeatGhostWakeThreshold = 2;
     [ObservableProperty] private int _postGhostWakeFastSleepMinutes = 2;
-    [ObservableProperty] private bool _enableTemporarySystemMitigations;
+    [ObservableProperty] private bool _enableTemporarySystemMitigations = true;
     [ObservableProperty] private int _mitigationTtlHours = 24;
     [ObservableProperty] private bool _enableGpuSignal = true;
     [ObservableProperty] private bool _enableDiskIoSignal = true;
@@ -560,9 +581,6 @@ public sealed partial class HeuristicViewModel : ObservableObject
             _lastSavedFilterSignature = currentFilterSig;
         }
 
-        SignalRows.Clear();
-        ActiveMitigations.Clear();
-        RecentGhostWakes.Clear();
         if (live.HeuristicEval is { } eval)
         {
             PhaseBadgeText = FormatPhase(eval.Phase);
@@ -624,32 +642,31 @@ public sealed partial class HeuristicViewModel : ObservableObject
             HasRoutineStatusBanner = routineParts.Count > 0;
             RoutineStatusBannerText = string.Join(" · ", routineParts);
 
-            foreach (var sig in eval.Signals)
-            {
-                SignalRows.Add(new HeuristicSignalRowViewModel { Score = sig });
-            }
-
-            if (eval.ActiveMitigations is { Count: > 0 } mits)
-            {
-                foreach (var m in mits)
-                {
-                    ActiveMitigations.Add(new HeuristicMitigationRowViewModel { Record = m });
-                }
-            }
-
-            if (eval.RecentGhostWakes is { Count: > 0 } gws)
-            {
-                foreach (var g in gws)
-                {
-                    RecentGhostWakes.Add(g);
-                }
-            }
+            // Update rows in place (not Clear + Add) so tooltips stay open across refreshes
+            CollectionSync.Sync(
+                SignalRows, eval.Signals,
+                s => s.SignalKey, r => r.Score.SignalKey,
+                s => new HeuristicSignalRowViewModel { Score = s },
+                (r, s) => r.Score = s);
+            CollectionSync.Sync(
+                ActiveMitigations, eval.ActiveMitigations ?? [],
+                m => m.MitigationId, r => r.MitigationId,
+                m => new HeuristicMitigationRowViewModel { Record = m },
+                (r, m) => r.Record = m);
+            CollectionSync.Sync(
+                RecentGhostWakes, eval.RecentGhostWakes ?? [],
+                g => GhostWakeKey(g), GhostWakeKey,
+                g => g,
+                (_, _) => { });
 
             HasActiveMitigations = ActiveMitigations.Count > 0;
             HasRecentGhostWakes = RecentGhostWakes.Count > 0;
         }
         else
         {
+            SignalRows.Clear();
+            ActiveMitigations.Clear();
+            RecentGhostWakes.Clear();
             PhaseBadgeText = live.Mode == SleepControlMode.MonitorOnly ? "Monitor Only" : $"In {live.Mode}";
             ModeBannerTitle = live.Mode == SleepControlMode.MonitorOnly
                 ? "Heuristic Auto-Sleep Disarmed (Monitor Only)"
@@ -712,4 +729,7 @@ public sealed partial class HeuristicViewModel : ObservableObject
             HeuristicPhase.PreSleepCountdown => "Pre-Sleep Countdown",
             _ => "Disarmed"
         };
+
+    private static string GhostWakeKey(GhostWakeIncident g) =>
+        $"{g.WakeTimeUtc.UtcTicks}|{g.CanonicalWakeSource}";
 }

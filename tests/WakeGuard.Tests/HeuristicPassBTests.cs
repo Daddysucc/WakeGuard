@@ -318,15 +318,19 @@ public sealed class HeuristicPassBTests
             CpuPercent = 2.0
         };
 
-        // Part A: Locked + quiet -> accelerates quietTarget to <= 3m even if fullscreen/video flags remain set
+        // Part A: Locked + quiet -> shortens the quiet target to half the sensitivity's (Conservative 15m -> 7.5m)
+        // even if fullscreen/video flags remain set
         var resQuiet1 = eval.Evaluate(cfg, baseSnap.Sample(12, false, false, true, true, true, [], null), T0.AddSeconds(30));
         Assert.Equal(HeuristicPhase.QuietObservation, resQuiet1.Phase);
-        Assert.True(resQuiet1.QuietTarget <= TimeSpan.FromMinutes(3));
+        Assert.Equal(TimeSpan.FromMinutes(7.5), resQuiet1.QuietTarget);
         Assert.Equal("Away (Locked)", resQuiet1.ActivityContextLabel);
 
         var resQuiet2 = eval.Evaluate(cfg, baseSnap.Sample(12, false, false, true, true, true, [], null), T0.AddMinutes(4));
-        Assert.True(resQuiet2.ShouldTriggerSleepWarning);
-        Assert.Equal(HeuristicPhase.PreSleepCountdown, resQuiet2.Phase);
+        Assert.False(resQuiet2.ShouldTriggerSleepWarning);
+
+        var resQuiet3 = eval.Evaluate(cfg, baseSnap.Sample(12, false, false, true, true, true, [], null), T0.AddMinutes(8));
+        Assert.True(resQuiet3.ShouldTriggerSleepWarning);
+        Assert.Equal(HeuristicPhase.PreSleepCountdown, resQuiet3.Phase);
 
         // Part B: Locked + active CPU/network work -> still holds BackgroundWork
         eval.Reset(T0.AddMinutes(10));
@@ -486,11 +490,14 @@ public sealed class HeuristicPassBTests
             MouseIdle = TimeSpan.FromMinutes(15)
         };
 
+        // Before 10m the silent audio stream is honored (sleep waits on it); after 10m it's judged stuck
         var atFiveMin = eval.Evaluate(cfg, provider.Sample(12, false, false, true, true, true, [silentAudioReq], null), T0.AddMinutes(5));
-        Assert.Equal(HeuristicPhase.BackgroundWork, atFiveMin.Phase);
+        Assert.Contains("Waiting on wakelock", atFiveMin.HoldOrQuietReason);
+        Assert.Empty(atFiveMin.ActiveMitigations!);
 
         var atElevenMin = eval.Evaluate(cfg, provider.Sample(12, false, false, true, true, true, [silentAudioReq], null), T0.AddMinutes(11));
-        Assert.Equal(HeuristicPhase.QuietObservation, atElevenMin.Phase);
+        Assert.Single(atElevenMin.ActiveMitigations!);
+        Assert.DoesNotContain("Waiting on wakelock", atElevenMin.HoldOrQuietReason);
     }
 
     [Fact]
@@ -714,7 +721,7 @@ public sealed class HeuristicPassBTests
 
         var res = eval.Evaluate(cfg, provider.Sample(12, false, false, true, true, true, [], null), T0.AddMinutes(1));
         Assert.Contains("Workstation locked", res.RoutineWindowNote ?? string.Empty, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("3m", res.RoutineWindowNote ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("7.5m", res.RoutineWindowNote ?? string.Empty, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -988,13 +995,13 @@ public sealed class HeuristicPassBTests
         Assert.Equal(HeuristicPhase.ActiveUse, call1.Phase);
         Assert.Equal(HeuristicPhase.ActiveUse, call2.Phase);
 
-        // 2. Call ends (zero network, zero CPU/GPU/Disk, zero speaker audio, zero input), virtual mic left open -> holds within 30m cutoff
+        // 2. Call ends (zero network, zero CPU/GPU/Disk, zero speaker audio, zero input), virtual mic left open -> holds within the 15m silent-capture cutoff
         provider.TotalNetworkKBps = 10.0;
-        var stillHeld = eval.Evaluate(cfg, provider.Sample(12, false, false, true, true, true, [], null), T0.AddMinutes(55));
+        var stillHeld = eval.Evaluate(cfg, provider.Sample(12, false, false, true, true, true, [], null), T0.AddMinutes(45));
         Assert.Equal(HeuristicPhase.ActiveUse, stillHeld.Phase);
 
-        // 3. Past 30m of completely flat quiet -> stops pinning idle PC awake
-        var released = eval.Evaluate(cfg, provider.Sample(12, false, false, true, true, true, [], null), T0.AddMinutes(70));
+        // 3. Past 15m of completely flat quiet -> stops pinning idle PC awake
+        var released = eval.Evaluate(cfg, provider.Sample(12, false, false, true, true, true, [], null), T0.AddMinutes(55));
         Assert.Equal(HeuristicPhase.QuietObservation, released.Phase);
         Assert.False(released.ShouldHoldSystemAwake);
     }

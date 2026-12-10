@@ -154,13 +154,14 @@ public sealed partial class KeepAwakeViewModel : ObservableObject
     public bool IsKeepAwakeSelected => CurrentMode == SleepControlMode.KeepAwake;
     public bool IsAutoSleepSelected => CurrentMode == SleepControlMode.AutoSleep;
     public bool IsHeuristicSelected => CurrentMode == SleepControlMode.Heuristic;
-    public bool AreManualRulesEnabled => CurrentMode != SleepControlMode.Heuristic;
+    // Settings can be prepared while another mode runs; they only take effect once this mode is selected.
+    public bool AreManualRulesEnabled => true;
     public string DetailToggleLabel => IsDetailPanelVisible ? "Hide Details" : "Technical Details";
 
     public bool IsOtherModeActive => CurrentMode is SleepControlMode.Heuristic or SleepControlMode.AutoSleep;
     public string OtherModeBannerText => CurrentMode switch
     {
-        SleepControlMode.Heuristic => "Heuristic Auto-Sleep is active. Manual Keep Awake rules below are paused to prevent overlap.",
+        SleepControlMode.Heuristic => "Heuristic Auto-Sleep is running. You can set up Keep Awake here; it takes over when you switch to it.",
         SleepControlMode.AutoSleep => "Auto-Sleep Guard is active. Switching to Keep Awake will automatically disarm it.",
         _ => string.Empty
     };
@@ -540,7 +541,7 @@ public sealed partial class KeepAwakeViewModel : ObservableObject
         }
         else if (live.Mode == SleepControlMode.Heuristic)
         {
-            ModeBannerTitle = "Heuristic Auto-Sleep Active (Manual Rules Paused)";
+            ModeBannerTitle = "Heuristic Auto-Sleep is running";
             ModeBannerSubtitle = live.HeuristicEval?.PlainEnglishSummary ?? "Adaptive Heuristic Auto-Sleep is running.";
             HoldingBannerText = "Heuristic Auto-Sleep is currently active on the Heuristic tab — manual Keep Awake rules below are disabled to prevent overlap.";
             ShowHoldingWarningBanner = false;

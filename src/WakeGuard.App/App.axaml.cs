@@ -27,6 +27,7 @@ public partial class App : Application
     private UpdateService? _updateService;
     private MainWindowViewModel? _mainViewModel;
     private MainWindow? _mainWindow;
+    private SettingsWindow? _settingsWindow;
     private OverrideManagementService? _overrideService;
     private DialogService? _dialogService;
     private bool _disposed;
@@ -160,6 +161,7 @@ public partial class App : Application
                 });
 
             _monitoring.SetSelfKeepAwakeProvider(() => _sleepControl.IsHoldingWakeLock);
+            _monitoring.SetToastWorthinessFilter(key => _sleepControl?.IsWakelockWorthAlerting(key) ?? true);
             _powerListener.SystemSuspending += (_, _) => _sleepControl?.NotifySystemSuspending();
             _powerListener.SystemResumed += async (_, _) =>
             {
@@ -275,6 +277,19 @@ public partial class App : Application
             _mainWindow = new MainWindow(_mainViewModel, store, _dialogService);
             _dialogService.PrimaryWindow = _mainWindow;
             desktop.MainWindow = _mainWindow;
+
+            var settingsStore = store;
+            _mainViewModel.SettingsWindowRequested += (_, _) => Dispatcher.UIThread.Post(() =>
+            {
+                if (_exiting || _mainViewModel is null) return;
+                if (_settingsWindow is null)
+                {
+                    _settingsWindow = new SettingsWindow(_mainViewModel, settingsStore);
+                    if (_dialogService is not null) _dialogService.SettingsWindow = _settingsWindow;
+                }
+
+                _settingsWindow.ShowAndActivate();
+            });
 
             _trayIcon = new TrayIconService(this);
             _trayIcon.OpenRequested += (_, _) => Dispatcher.UIThread.Post(() => _mainWindow?.RestoreAndActivate());
@@ -515,12 +530,21 @@ public partial class App : Application
         try
         {
             _mainWindow?.AllowExplicitExit();
+            _settingsWindow?.AllowClose();
         }
         catch
         {
         }
 
         DisposeServices();
+
+        try
+        {
+            _settingsWindow?.Close();
+        }
+        catch
+        {
+        }
 
         try
         {

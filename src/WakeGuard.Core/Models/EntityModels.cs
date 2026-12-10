@@ -36,6 +36,19 @@ public sealed class RequestEntityInstance
     public int SeenCount { get; set; }
 }
 
+/// <summary>
+/// The heuristic's judgement during one minute: the highest score seen in it, the thresholds it was held
+/// against, and a short label for what drove it (shown when hovering the dashboard chart).
+/// </summary>
+public sealed record HeuristicHistoryPoint(
+    DateTimeOffset MinuteUtc,
+    double Score,
+    double HoldThreshold,
+    double ReleaseThreshold,
+    HeuristicPhase Phase,
+    bool IsHolding,
+    string? Label);
+
 public sealed class PollSnapshot
 {
     public long Id { get; set; }

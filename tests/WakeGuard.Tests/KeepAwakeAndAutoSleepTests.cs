@@ -417,7 +417,14 @@ public sealed class KeepAwakeAndAutoSleepTests
         var store = new SleepControlConfigStore(db.Store);
 
         var defaults = store.Load();
-        Assert.Equal(SleepControlMode.MonitorOnly, defaults.Mode);
+        // A fresh install manages sleep with Heuristic (Conservative) from the start
+        Assert.Equal(SleepControlMode.Heuristic, defaults.Mode);
+        Assert.Equal(HeuristicSensitivity.Conservative, defaults.Heuristic.Sensitivity);
+        Assert.Equal(30, defaults.Heuristic.StuckRequestThresholdMinutes);
+        Assert.Equal(45, defaults.Heuristic.StuckDisplayRequestThresholdMinutes);
+        Assert.True(defaults.Heuristic.EnableTemporarySystemMitigations);
+        Assert.True(defaults.Heuristic.EnableGpuSignal);
+        Assert.True(defaults.Heuristic.EnableDiskIoSignal);
         Assert.Equal(StartupKeepAwakeMode.AlwaysMonitorOnly, defaults.KeepAwake.StartupMode);
         Assert.False(defaults.AutoSleep.AutoPowerPlanSwitchEnabled);
         Assert.True(defaults.AutoSleep.PauseDuringAudioPlayback);
@@ -451,9 +458,13 @@ public sealed class KeepAwakeAndAutoSleepTests
         Assert.False(excluded.IsDisplayViolating);
         Assert.False(excluded.IsSleepViolating);
         Assert.Empty(db.Store.GetEntitiesOrdered());
+        // The UI (title bar, dashboard banner, request rows) keys off Classification, so WakeGuard's own
+        // deliberate hold must not surface as "Blocking" with an Ignore button on itself.
+        Assert.All(excluded.EvaluatedRequests, r => Assert.Equal(RequestClassification.WakeGuardHold, r.Classification));
 
         var normal = evaluator.EvaluateTick(plan, idle, DisplayState.On, selfReq, [], T0.AddSeconds(30), isSelfKeepAwakeActive: false);
         Assert.True(normal.IsDisplayViolating);
+        Assert.All(normal.EvaluatedRequests, r => Assert.Equal(RequestClassification.Blocking, r.Classification));
         Assert.Single(db.Store.GetEntitiesOrdered());
     }
 

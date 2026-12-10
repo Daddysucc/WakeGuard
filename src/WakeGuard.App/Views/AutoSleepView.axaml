@@ -9,7 +9,7 @@
     x:DataType="vm:AutoSleepViewModel"
     Classes="window-surface">
     <ScrollViewer VerticalScrollBarVisibility="Auto">
-        <StackPanel Margin="22,18,22,22" MaxWidth="1160" Spacing="14">
+        <StackPanel Margin="22,18,22,22" Spacing="14">
             <!-- Header -->
             <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
                 <StackPanel Grid.Column="0" Spacing="2">
@@ -96,12 +96,6 @@
                         </Border>
                     </WrapPanel>
 
-                    <Border Classes="divider" />
-
-                    <controls:ModeSwitcherControl
-                        HorizontalAlignment="Left"
-                        CurrentMode="{Binding CurrentMode}"
-                        SelectModeCommand="{Binding SelectModeCommand}" />
 
                     <Border Classes="hint-box" IsVisible="{Binding IsOtherModeActive}">
                         <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">

@@ -9,6 +9,9 @@ namespace WakeGuard.Core.Services;
 /// </summary>
 public sealed class AutoSleepEvaluator
 {
+    /// <summary>Mic/webcam stop pausing sleep once there's been no input for this long.</summary>
+    public static readonly TimeSpan StaleCaptureInputIdle = TimeSpan.FromMinutes(60);
+
     private DateTimeOffset _armedUtc;
     private DateTimeOffset? _delaySleepUntilUtc;
     private DateTimeOffset? _lastMediaActivityUtc;
@@ -102,8 +105,12 @@ public sealed class AutoSleepEvaluator
             ? telemetry.ActiveAudioPlaybackApps.Where(a => !HeuristicAutoSleepEvaluator.MatchesGameProcess(a, game?.ProcessName)).ToList()
             : telemetry.ActiveAudioPlaybackApps;
         var hasAudibleAudio = config.PauseDuringAudioPlayback && audibleApps.Count > 0;
-        var hasMicCapture = config.PauseDuringAudioPlayback && telemetry.ActiveMicCaptureApps is { Count: > 0 };
+        // A mic or camera left open (virtual camera, voice-effects app) with no input for an hour isn't a call anyone
+        // is in: stop letting it hold sleep off forever. (Real calls have audio, which pauses sleep on its own.)
+        var captureIsFresh = combinedInputIdle < StaleCaptureInputIdle;
+        var hasMicCapture = config.PauseDuringAudioPlayback && captureIsFresh && telemetry.ActiveMicCaptureApps is { Count: > 0 };
         var hasWebcamActive = (config.PauseDuringAudioPlayback || config.PauseDuringFullscreenApp)
+                              && captureIsFresh
                               && telemetry.ActiveWebcamApps is { Count: > 0 };
 
         var fullscreenIsOnlyGame = isUnattendedGameFallback

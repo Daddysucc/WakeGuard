@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.Globalization;
 using System.IO;
 using Avalonia.Media.Imaging;
 using CommunityToolkit.Mvvm.ComponentModel;
@@ -11,9 +12,9 @@ using WakeGuard.Core.Storage;
 
 namespace WakeGuard.App.ViewModels;
 
-public sealed class BlockerEntityRowViewModel
+public sealed class BlockerEntityRowViewModel : ObservableObject
 {
-    public required RequestEntity Entity { get; init; }
+    public required RequestEntity Entity { get; set; }
     public long Id => Entity.Id;
     public CallerType CallerType => Entity.CallerType;
     public string CallerTypeText => Entity.CallerType.ToPowerCfgToken();
@@ -40,10 +41,10 @@ public sealed class BlockerEntityRowViewModel
         ? "Remove the Windows override for this item (keeps historical logs)."
         : "Apply a Windows override so this item cannot keep your display or PC awake.";
     public bool IsBlocked => Entity.Status == EntityStatus.Blocked;
-    public bool HasDriverHardwareIdDrift { get; init; }
-    public string? NewDriverHardwareRawName { get; init; }
-    public bool HasDisplayViolation { get; init; }
-    public bool HasSleepViolation { get; init; }
+    public bool HasDriverHardwareIdDrift { get; set; }
+    public string? NewDriverHardwareRawName { get; set; }
+    public bool HasDisplayViolation { get; set; }
+    public bool HasSleepViolation { get; set; }
     public DateTimeOffset LastOccurrenceUtc => Entity.LastViolationUtc ?? Entity.DateAddedUtc;
     public string LastOccurrenceText => LastOccurrenceUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm");
     public int TotalViolations => Entity.TotalViolationCount;
@@ -71,6 +72,17 @@ public sealed class BlockerEntityRowViewModel
     public string NameToolTip => HasResolvedPath ? $"{CanonicalName}\n{ResolvedPath}" : CanonicalName;
     public bool IsProcess => Entity.CallerType == CallerType.Process;
     public Bitmap? ExeIcon => IsProcess ? ShellIconHelper.GetSmallExeIcon(Entity.ResolvedPath) : null;
+
+    /// <summary>Takes fresh data from a reload while keeping this row (and its controls and tooltips) alive.</summary>
+    public void UpdateFrom(BlockerEntityRowViewModel fresh)
+    {
+        Entity = fresh.Entity;
+        HasDriverHardwareIdDrift = fresh.HasDriverHardwareIdDrift;
+        NewDriverHardwareRawName = fresh.NewDriverHardwareRawName;
+        HasDisplayViolation = fresh.HasDisplayViolation;
+        HasSleepViolation = fresh.HasSleepViolation;
+        OnPropertyChanged(string.Empty);
+    }
 }
 
 public sealed class EntityViolationHistoryItem
@@ -106,6 +118,8 @@ public sealed partial class BlockersViewModel : ObservableObject
 
     private List<BlockerEntityRowViewModel> _allRows = [];
     private IReadOnlyDictionary<long, DriverHardwareIdDrift> _activeDrifts = new Dictionary<long, DriverHardwareIdDrift>();
+    private static readonly TimeSpan PollReloadInterval = TimeSpan.FromSeconds(15);
+    private DateTimeOffset _lastPollReloadUtc = DateTimeOffset.MinValue;
 
     public BlockersViewModel(
         WakeGuardStore store,
@@ -174,11 +188,27 @@ public sealed partial class BlockersViewModel : ObservableObject
 
     public void UpdateActiveDrifts(IReadOnlyList<DriverHardwareIdDrift> drifts)
     {
-        _activeDrifts = drifts.ToDictionary(d => d.EntityId);
-        ReloadFromStore();
+        var next = drifts.ToDictionary(d => d.EntityId);
+        var driftsChanged = next.Count != _activeDrifts.Count || next.Keys.Any(id => !_activeDrifts.ContainsKey(id));
+        _activeDrifts = next;
+
+        // Called on every poll. Reloading reads every entity and up to 1000 violations on the UI thread,
+        // so between drift changes only pick up new data every so often.
+        var now = DateTimeOffset.UtcNow;
+        if (!driftsChanged && now - _lastPollReloadUtc < PollReloadInterval)
+        {
+            return;
+        }
+
+        _lastPollReloadUtc = now;
+        ReloadFromStore(refreshSelectedDetails: false);
     }
 
-    public void ReloadFromStore()
+    /// <param name="refreshSelectedDetails">
+    /// Reload the detail panel of the selected row even though the selection did not change. Background
+    /// refreshes pass false so the panel (and any tooltip in it) is not rebuilt every poll.
+    /// </param>
+    public void ReloadFromStore(bool refreshSelectedDetails = true)
     {
         var previousSelectedId = SelectedRow?.Id;
         var entities = _store.GetEntitiesOrdered(includeInstances: true);
@@ -216,6 +246,7 @@ public sealed partial class BlockersViewModel : ObservableObject
 
         ApplyFilters();
 
+        var selectionBefore = SelectedRow;
         if (previousSelectedId is { } prevId)
         {
             SelectedRow = FilteredEntities.FirstOrDefault(r => r.Id == prevId)
@@ -224,6 +255,13 @@ public sealed partial class BlockersViewModel : ObservableObject
         else if (SelectedRow is null && FilteredEntities.Count > 0)
         {
             SelectedRow = FilteredEntities[0];
+        }
+
+        // Rows are updated in place, so the selection often keeps the same instance and the change
+        // handler does not fire; reload the panel ourselves after an explicit refresh.
+        if (refreshSelectedDetails && SelectedRow is not null && ReferenceEquals(SelectedRow, selectionBefore))
+        {
+            LoadDetailPanel(SelectedRow);
         }
     }
 
@@ -237,7 +275,7 @@ public sealed partial class BlockersViewModel : ObservableObject
             _ => (DateTimeOffset?)null
         };
 
-        FilteredEntities.Clear();
+        var filtered = new List<BlockerEntityRowViewModel>(_allRows.Count);
         foreach (var row in _allRows)
         {
             if (!string.IsNullOrWhiteSpace(SearchText))
@@ -275,8 +313,22 @@ public sealed partial class BlockersViewModel : ObservableObject
                 continue;
             }
 
-            FilteredEntities.Add(row);
+            filtered.Add(row);
         }
+
+        CollectionSync.Sync(
+            FilteredEntities,
+            filtered,
+            r => r.Id.ToString(CultureInfo.InvariantCulture),
+            r => r.Id.ToString(CultureInfo.InvariantCulture),
+            r => r,
+            (existing, fresh) =>
+            {
+                if (!ReferenceEquals(existing, fresh))
+                {
+                    existing.UpdateFrom(fresh);
+                }
+            });
     }
 
     private void LoadDetailPanel(BlockerEntityRowViewModel? row)

@@ -724,6 +724,74 @@ public sealed class WakeGuardStore
         return cmd.ExecuteNonQuery();
     }
 
+    /// <summary>
+    /// Records one heuristic sample into its minute, keeping the minute's highest score (and that sample's
+    /// label and phase) so short bursts of work still show on a per-minute chart.
+    /// </summary>
+    public void RecordHeuristicSample(HeuristicHistoryPoint sample)
+    {
+        var minute = sample.MinuteUtc.ToUnixTimeSeconds() / 60;
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            INSERT INTO heuristic_history (minute_utc, score, hold_threshold, release_threshold, phase, is_holding, label)
+            VALUES (@m, @score, @hold, @release, @phase, @holding, @label)
+            ON CONFLICT(minute_utc) DO UPDATE SET
+                hold_threshold = excluded.hold_threshold,
+                release_threshold = excluded.release_threshold,
+                is_holding = MAX(is_holding, excluded.is_holding),
+                phase = CASE WHEN excluded.score >= score THEN excluded.phase ELSE phase END,
+                label = CASE WHEN excluded.score >= score THEN excluded.label ELSE label END,
+                score = MAX(score, excluded.score);
+            """;
+        cmd.Parameters.AddWithValue("@m", minute);
+        cmd.Parameters.AddWithValue("@score", sample.Score);
+        cmd.Parameters.AddWithValue("@hold", sample.HoldThreshold);
+        cmd.Parameters.AddWithValue("@release", sample.ReleaseThreshold);
+        cmd.Parameters.AddWithValue("@phase", (int)sample.Phase);
+        cmd.Parameters.AddWithValue("@holding", sample.IsHolding ? 1 : 0);
+        cmd.Parameters.AddWithValue("@label", (object?)sample.Label ?? DBNull.Value);
+        cmd.ExecuteNonQuery();
+    }
+
+    public IReadOnlyList<HeuristicHistoryPoint> GetHeuristicHistory(DateTimeOffset fromUtc, DateTimeOffset toUtc)
+    {
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT minute_utc, score, hold_threshold, release_threshold, phase, is_holding, label
+            FROM heuristic_history
+            WHERE minute_utc >= @from AND minute_utc <= @to
+            ORDER BY minute_utc;
+            """;
+        cmd.Parameters.AddWithValue("@from", fromUtc.ToUnixTimeSeconds() / 60);
+        cmd.Parameters.AddWithValue("@to", toUtc.ToUnixTimeSeconds() / 60);
+        using var reader = cmd.ExecuteReader();
+        var list = new List<HeuristicHistoryPoint>();
+        while (reader.Read())
+        {
+            list.Add(new HeuristicHistoryPoint(
+                DateTimeOffset.FromUnixTimeSeconds(reader.GetInt64(0) * 60),
+                reader.GetDouble(1),
+                reader.GetDouble(2),
+                reader.GetDouble(3),
+                (HeuristicPhase)reader.GetInt32(4),
+                reader.GetInt32(5) != 0,
+                reader.IsDBNull(6) ? null : reader.GetString(6)));
+        }
+
+        return list;
+    }
+
+    public int PruneHeuristicHistoryOlderThan(DateTimeOffset cutoffUtc)
+    {
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "DELETE FROM heuristic_history WHERE minute_utc < @cutoff;";
+        cmd.Parameters.AddWithValue("@cutoff", cutoffUtc.ToUnixTimeSeconds() / 60);
+        return cmd.ExecuteNonQuery();
+    }
+
     public ManagedSetting UpsertManagedSetting(ManagedSetting setting)
     {
         using var conn = _db.OpenConnection();

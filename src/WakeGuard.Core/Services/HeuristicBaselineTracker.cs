@@ -502,6 +502,21 @@ public sealed class HeuristicBaselineTracker
         _state.LastSavedUtc = nowUtc;
     }
 
+    /// <summary>
+    /// A premature display-off is a weaker sign than a cancelled sleep (you were reading or watching, maybe briefly),
+    /// so it weighs less: two in the same hour (within the ~2-week memory) make that hour a learned active one.
+    /// </summary>
+    public void RecordRoutineDisplayRegret(DateTimeOffset nowUtc)
+    {
+        _state.Routine ??= new HourlyUsageProfile();
+        var routine = _state.Routine;
+        routine.EnsureNormalized();
+
+        var localHour = Math.Clamp(nowUtc.ToLocalTime().Hour, 0, 23);
+        routine.HourlyCancelWeight[localHour] = Math.Min(10.0, routine.HourlyCancelWeight[localHour] + 0.75);
+        _state.LastSavedUtc = nowUtc;
+    }
+
     public RoutineHourAssessment EvaluateRoutineForHour(int localHour)
     {
         _state.Routine ??= new HourlyUsageProfile();

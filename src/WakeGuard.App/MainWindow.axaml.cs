@@ -11,11 +11,8 @@ namespace WakeGuard.App;
 
 public partial class MainWindow : Window
 {
-    private const string WindowWidthKey = "window_width";
-    private const string WindowHeightKey = "window_height";
     private const string WindowLeftKey = "window_left";
     private const string WindowTopKey = "window_top";
-    private const string WindowMaximizedKey = "window_maximized";
 
     private readonly MainWindowViewModel _viewModel;
     private readonly WakeGuardStore _store;
@@ -45,17 +42,11 @@ public partial class MainWindow : Window
         Opened += (_, _) =>
         {
             WindowCorners.Round(TryGetPlatformHandle()?.Handle ?? 0);
-            UpdateMaximizeChrome();
             _viewModel.SetUiWindowVisibility(IsVisible, WindowState == WindowState.Minimized);
         };
 
         PropertyChanged += (_, e) =>
         {
-            if (e.Property == WindowStateProperty || e.Property == OffScreenMarginProperty)
-            {
-                UpdateMaximizeChrome();
-            }
-
             if (e.Property == WindowStateProperty || e.Property == IsVisibleProperty)
             {
                 _viewModel.SetUiWindowVisibility(IsVisible, WindowState == WindowState.Minimized);
@@ -90,11 +81,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (e.ClickCount == 2)
-        {
-            ToggleMaximizeRestore();
-        }
-        else
+        if (e.ClickCount == 1)
         {
             BeginMoveDrag(e);
         }
@@ -102,23 +89,7 @@ public partial class MainWindow : Window
 
     private void OnMinimizeClick(object? sender, RoutedEventArgs e) => WindowState = WindowState.Minimized;
 
-    private void OnMaximizeRestoreClick(object? sender, RoutedEventArgs e) => ToggleMaximizeRestore();
-
     private void OnCloseButtonClick(object? sender, RoutedEventArgs e) => Close();
-
-    private void ToggleMaximizeRestore()
-    {
-        WindowState = WindowState == WindowState.Maximized
-            ? WindowState.Normal
-            : WindowState.Maximized;
-    }
-
-    private void UpdateMaximizeChrome()
-    {
-        var isMax = WindowState == WindowState.Maximized;
-        RootChrome.Padding = isMax ? OffScreenMargin : new Thickness(0);
-        MaximizeButton.Content = isMax ? "\u2750" : "\u25A1";
-    }
 
     public static bool ShouldHideToTrayOnClose(
         bool allowExplicitExit,
@@ -156,39 +127,24 @@ public partial class MainWindow : Window
         }
     }
 
+    // The dashboard window has a fixed width and sizes to its content (as Afterglow's does); only its
+    // position is remembered.
     private void RestoreWindowBounds()
     {
-        if (double.TryParse(_store.GetAppSetting(WindowWidthKey), out var w) && w >= MinWidth && w <= 4096)
-        {
-            Width = w;
-        }
-        if (double.TryParse(_store.GetAppSetting(WindowHeightKey), out var h) && h >= MinHeight && h <= 2400)
-        {
-            Height = h;
-        }
-
         if (int.TryParse(_store.GetAppSetting(WindowLeftKey), out var left)
-            && int.TryParse(_store.GetAppSetting(WindowTopKey), out var top))
+            && int.TryParse(_store.GetAppSetting(WindowTopKey), out var top)
+            && Screens.All.Any(s =>
+                left >= s.WorkingArea.X - 100 && left < s.WorkingArea.Right - 80
+                && top >= s.WorkingArea.Y - 40 && top < s.WorkingArea.Bottom - 80))
         {
-            var screens = Screens.All;
-            if (screens.Any(s =>
-                    left >= s.WorkingArea.X - 100 && left < s.WorkingArea.Right - 80
-                    && top >= s.WorkingArea.Y - 40 && top < s.WorkingArea.Bottom - 80))
-            {
-                WindowStartupLocation = WindowStartupLocation.Manual;
-                Position = new PixelPoint(left, top);
-            }
-        }
-
-        if (string.Equals(_store.GetAppSetting(WindowMaximizedKey), "true", StringComparison.OrdinalIgnoreCase))
-        {
-            WindowState = WindowState.Maximized;
+            WindowStartupLocation = WindowStartupLocation.Manual;
+            Position = new PixelPoint(left, top);
         }
     }
 
     private void SaveWindowBounds()
     {
-        if (_store is null)
+        if (_store is null || WindowState != WindowState.Normal)
         {
             return;
         }
@@ -196,16 +152,8 @@ public partial class MainWindow : Window
         try
         {
             var now = DateTimeOffset.UtcNow;
-            var isMax = WindowState == WindowState.Maximized;
-            _store.SetAppSetting(WindowMaximizedKey, isMax ? "true" : "false", now);
-
-            if (!isMax && WindowState == WindowState.Normal)
-            {
-                _store.SetAppSetting(WindowWidthKey, Math.Round(Width).ToString("F0"), now);
-                _store.SetAppSetting(WindowHeightKey, Math.Round(Height).ToString("F0"), now);
-                _store.SetAppSetting(WindowLeftKey, Position.X.ToString(), now);
-                _store.SetAppSetting(WindowTopKey, Position.Y.ToString(), now);
-            }
+            _store.SetAppSetting(WindowLeftKey, Position.X.ToString(), now);
+            _store.SetAppSetting(WindowTopKey, Position.Y.ToString(), now);
         }
         catch
         {

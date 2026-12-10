@@ -110,6 +110,12 @@ public static partial class Program
     {
         CrashLogger.RegisterGlobalHandlers();
 
+        // The uninstaller asks for any temporary system changes to be put back, without starting the app
+        if (TemporaryMitigationCleanup.IsRequested(args))
+        {
+            return TemporaryMitigationCleanup.Run();
+        }
+
         // Unelevated starts hand off to the elevated copy (via the launcher task, so without a UAC prompt) and exit
         if (ElevationLauncher.HandleStartup(args, ExecutableFilePath, IsInstalled) is { } handoffExitCode)
         {

@@ -162,7 +162,7 @@ public sealed class SchemaV2MigrationTests : IDisposable
         {
             using var vCmd = conn.CreateCommand();
             vCmd.CommandText = "PRAGMA user_version;";
-            Assert.Equal(2L, Convert.ToInt64(vCmd.ExecuteScalar()));
+            Assert.Equal((long)WakeGuardDatabase.CurrentSchemaVersion, Convert.ToInt64(vCmd.ExecuteScalar()));
         }
 
         var existingViolations = store.GetViolationsForEntity(1);

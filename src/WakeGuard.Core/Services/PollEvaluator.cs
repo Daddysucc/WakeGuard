@@ -81,6 +81,14 @@ public sealed class PollEvaluator
         bool isSelfKeepAwakeActive = false)
     {
         var evaluated = _crossReferencer.Evaluate(activeRequests, liveOverrides);
+        if (isSelfKeepAwakeActive)
+        {
+            evaluated = evaluated
+                .Select(r => r.Classification == RequestClassification.Blocking && IsWakeGuardSelfIdentity(r.Identity)
+                    ? r with { Classification = RequestClassification.WakeGuardHold }
+                    : r)
+                .ToList();
+        }
         var audioAttributions = _audioAttribution?.AttributeAudioDrivers(evaluated)
                                 ?? new Dictionary<string, AudioDriverAttribution>(StringComparer.OrdinalIgnoreCase);
 
@@ -108,14 +116,12 @@ public sealed class PollEvaluator
 
         var displayCulprits = evaluated
             .Where(r => r.Classification == RequestClassification.Blocking
-                        && r.Request.Category == PowerRequestCategory.Display
-                        && (!isSelfKeepAwakeActive || !IsWakeGuardSelfIdentity(r.Identity)))
+                        && r.Request.Category == PowerRequestCategory.Display)
             .ToList();
 
         var sleepCulprits = evaluated
             .Where(r => r.Classification == RequestClassification.Blocking
-                        && (PowerRequestTypeHelper.ToFlag(r.Request.Category) & PowerRequestTypeHelper.SleepBlockingMask) != 0
-                        && (!isSelfKeepAwakeActive || !IsWakeGuardSelfIdentity(r.Identity)))
+                        && (PowerRequestTypeHelper.ToFlag(r.Request.Category) & PowerRequestTypeHelper.SleepBlockingMask) != 0)
             .ToList();
 
         if (isSelfKeepAwakeActive)

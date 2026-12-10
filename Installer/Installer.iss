@@ -80,6 +80,9 @@ Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchProgram,{#AppName}}"; F
 Filename: "{app}\{#AppExeName}"; Flags: nowait; Check: IsUpdating
 
 [UninstallRun]
+; Puts back any temporary system changes Heuristic made (request overrides, disarmed wake devices), even if the
+; app was killed instead of closed. Runs before the files are removed.
+Filename: "{app}\{#AppExeName}"; Parameters: "--revert-temporary-mitigations"; Flags: runhidden waituntilterminated; RunOnceId: "RevertTemporaryMitigations"
 ; Removes the "Start with Windows" logon task that WakeGuard registers in Task Scheduler
 Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN ""WakeGuard"" /F"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveStartupTask"
 ; Removes the "WakeGuard Launcher" task that starts WakeGuard elevated without a UAC prompt

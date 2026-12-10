@@ -7,7 +7,7 @@ namespace WakeGuard.Core.Storage;
 /// </summary>
 public sealed class WakeGuardDatabase
 {
-    public const int CurrentSchemaVersion = 2;
+    public const int CurrentSchemaVersion = 3;
 
     private readonly string _connectionString;
 
@@ -58,6 +58,11 @@ public sealed class WakeGuardDatabase
         if (version < 2)
         {
             ApplyV2Migration(conn);
+        }
+
+        if (version < 3)
+        {
+            ApplyV3Migration(conn);
         }
     }
 
@@ -240,6 +245,29 @@ public sealed class WakeGuardDatabase
         verCmd.Transaction = tx;
         verCmd.CommandText = "PRAGMA user_version = 2;";
         verCmd.ExecuteNonQuery();
+        tx.Commit();
+    }
+
+    /// <summary>v3: one row per minute of the heuristic's score and thresholds, for the dashboard chart.</summary>
+    private static void ApplyV3Migration(SqliteConnection conn)
+    {
+        using var tx = conn.BeginTransaction();
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            CREATE TABLE IF NOT EXISTS heuristic_history (
+                minute_utc INTEGER PRIMARY KEY,
+                score REAL NOT NULL,
+                hold_threshold REAL NOT NULL,
+                release_threshold REAL NOT NULL,
+                phase INTEGER NOT NULL,
+                is_holding INTEGER NOT NULL,
+                label TEXT
+            );
+
+            PRAGMA user_version = 3;
+            """;
+        cmd.ExecuteNonQuery();
         tx.Commit();
     }
 

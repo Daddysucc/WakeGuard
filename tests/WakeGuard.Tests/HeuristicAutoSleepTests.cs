@@ -325,7 +325,8 @@ public sealed class HeuristicAutoSleepTests
         {
             Sensitivity = HeuristicSensitivity.Responsive, // 5m quiet target once unblocked
             StuckRequestThresholdMinutes = 45,
-            DownWeightStuckNonAllowedRequests = true
+            DownWeightStuckNonAllowedRequests = true,
+            EnableTemporarySystemMitigations = false // soft mitigation path (its own event text)
         };
         eval.Reset(T0);
 
@@ -335,27 +336,46 @@ public sealed class HeuristicAutoSleepTests
         Assert.Equal(HeuristicPhase.ActiveUse, rAllowed.Phase);
         Assert.Contains("Explicitly Allowed", rAllowed.AllowedExternalRequestNote);
 
-        // 2. Non-Allowed SYSTEM request actively holds BEFORE 45 minutes of zero activity
+        // 2. An idle non-Allowed SYSTEM request blocks sleep BEFORE 45 minutes of zero activity, while the quiet
+        //    window runs alongside it (the request itself keeps Windows awake; WakeGuard needn't add a hold)
         eval.Reset(T0);
         var stuckReqs = new[] { new ExternalRequestInfo("leaky-agent.exe", PowerRequestTypeFlags.System, IsExplicitlyAllowed: false) };
         var rHold10 = eval.Evaluate(cfg, MakeTelemetry(externalReqs: stuckReqs), T0.AddMinutes(10));
-        Assert.True(rHold10.ShouldHoldSystemAwake);
-        Assert.Equal(HeuristicPhase.BackgroundWork, rHold10.Phase);
-        Assert.Contains("Actively holding sleep", rHold10.StuckExternalRequestNote);
+        Assert.False(rHold10.ShouldTriggerSleepWarning);
+        Assert.Equal(HeuristicPhase.QuietObservation, rHold10.Phase);
+        Assert.Contains("Waiting on wakelock", rHold10.StuckExternalRequestNote);
+        Assert.Contains("leaky-agent.exe", rHold10.HoldOrQuietReason);
+        Assert.Equal("Waiting on Wakelock", rHold10.ActivityContextLabel);
 
         var rHold40 = eval.Evaluate(cfg, MakeTelemetry(externalReqs: stuckReqs), T0.AddMinutes(40));
-        Assert.True(rHold40.ShouldHoldSystemAwake);
+        Assert.False(rHold40.ShouldTriggerSleepWarning);
+        Assert.True(rHold40.QuietElapsed >= TimeSpan.FromMinutes(5));
+        Assert.InRange(rHold40.SleepRemaining!.Value, TimeSpan.FromMinutes(4), TimeSpan.FromMinutes(6));
 
-        // 3. Past 45 minutes with zero CPU/GPU/Disk/Net/Audio -> down-weighted cleanly with explicit explanation & event
+        // 3. Past 45 minutes with zero CPU/GPU/Disk/Net/Audio -> down-weighted with explanation & event, and because
+        //    the quiet window already ran, sleep follows straight away instead of after another full quiet window
         var rStuck46 = eval.Evaluate(cfg, MakeTelemetry(externalReqs: stuckReqs), T0.AddMinutes(46));
         Assert.False(rStuck46.ShouldHoldSystemAwake);
-        Assert.Equal(HeuristicPhase.QuietObservation, rStuck46.Phase);
         Assert.Contains("Chronically stuck request down-weighted", rStuck46.StuckExternalRequestNote);
         Assert.Contains(rStuck46.AdaptationEvents, e => e.Contains("Down-weighted chronically stuck external request", StringComparison.Ordinal));
+        Assert.True(rStuck46.ShouldTriggerSleepWarning);
+    }
 
-        // 4. Subsequent 5 minutes of quiet proceeds to pre-sleep warning
-        var rSleep = eval.Evaluate(cfg, MakeTelemetry(externalReqs: stuckReqs), T0.AddMinutes(51));
-        Assert.True(rSleep.ShouldTriggerSleepWarning);
+    [Fact]
+    public void Evaluator_WakelockWhoseOwnerIsWorking_StillHoldsAsBackgroundWork()
+    {
+        var tracker = new HeuristicBaselineTracker(null, T0);
+        var eval = new HeuristicAutoSleepEvaluator(tracker);
+        var cfg = new HeuristicConfig { Sensitivity = HeuristicSensitivity.Responsive };
+        eval.Reset(T0);
+
+        var req = new ExternalRequestInfo("renderer.exe", PowerRequestTypeFlags.System, IsExplicitlyAllowed: false, CanonicalKey: "renderer.exe");
+        var busy = new Dictionary<string, RequestOwnerActivity> { ["renderer.exe"] = new RequestOwnerActivity(6.0, 0, 1) };
+        var r = eval.Evaluate(cfg, MakeTelemetry(externalReqs: [req]) with { RequestOwnerActivity = busy }, T0.AddMinutes(30));
+
+        Assert.Equal(HeuristicPhase.BackgroundWork, r.Phase);
+        Assert.True(r.ShouldHoldSystemAwake);
+        Assert.Contains("still working", r.StuckExternalRequestNote);
     }
 
     [Fact]

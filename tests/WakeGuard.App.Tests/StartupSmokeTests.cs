@@ -80,11 +80,18 @@ public sealed class StartupSmokeTests(AvaloniaHeadlessFixture fx) : IClassFixtur
             var mainWindow = new MainWindow();
             Assert.True(mainWindow.ShowInTaskbar);
             Assert.NotNull(mainWindow.Icon);
-            Assert.True(mainWindow.MinWidth >= 980);
-            Assert.True(mainWindow.MinHeight >= 660);
+            // The main window is the compact Afterglow-style dashboard: fixed width, sized to its content
+            Assert.False(mainWindow.CanResize);
+            Assert.Equal(SizeToContent.Height, mainWindow.SizeToContent);
 
             mainWindow.Show();
             mainWindow.Close();
+
+            var settingsWindow = new SettingsWindow();
+            Assert.True(settingsWindow.MinWidth >= 980);
+            Assert.True(settingsWindow.MinHeight >= 600);
+            settingsWindow.Show();
+            settingsWindow.Close();
 
             var viewsAndControls = new object[]
             {
@@ -99,7 +106,9 @@ public sealed class StartupSmokeTests(AvaloniaHeadlessFixture fx) : IClassFixtur
                 new BlockersView(),
                 new TimelineView(),
                 new PowerSettingsView(),
-                new SettingsView()
+                new SettingsView(),
+                new ChangeLogView(),
+                new AwakeHistoryChart()
             };
 
             Assert.All(viewsAndControls, item => Assert.NotNull(item));

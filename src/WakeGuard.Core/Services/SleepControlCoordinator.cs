@@ -41,6 +41,7 @@ public sealed class SleepControlCoordinator : IDisposable
 {
     private readonly SleepControlConfigStore _configStore;
     private readonly WakeGuardStore _store;
+    private readonly HeuristicHistoryRecorder _historyRecorder;
     private readonly ISystemTelemetryProvider _telemetry;
     private readonly ISystemPowerController _powerController;
     private readonly ISystemMitigationController? _mitigationController;
@@ -83,6 +84,7 @@ public sealed class SleepControlCoordinator : IDisposable
     {
         _configStore = configStore;
         _store = store;
+        _historyRecorder = new HeuristicHistoryRecorder(store);
         _telemetry = telemetry;
         _powerController = powerController;
         _mitigationController = mitigationController;
@@ -162,6 +164,26 @@ public sealed class SleepControlCoordinator : IDisposable
     public SleepControlLiveState? LatestState { get; private set; }
     public bool IsKeepAwakeActive => Settings.Mode == SleepControlMode.KeepAwake;
     public bool IsHoldingWakeLock => Settings.Mode == SleepControlMode.KeepAwake || _isHeuristicHoldingAwake;
+
+    /// <summary>
+    /// Whether the monitor should toast about a blocking wakelock. In Heuristic mode the engine is the judge: a
+    /// wakelock it's honoring (its owner is working, or it's still being judged) isn't an offender, so only ones it
+    /// has judged stuck are worth interrupting you for.
+    /// </summary>
+    public bool IsWakelockWorthAlerting(string canonicalKey)
+    {
+        if (Settings.Mode != SleepControlMode.Heuristic)
+        {
+            return true;
+        }
+
+        // Called from the monitor's thread: copy first (List.ToArray doesn't throw on a concurrent change)
+        return _heuristicEvaluator.Mitigations.ActiveMitigations.ToArray().Any(m =>
+            m.State == MitigationState.Active
+            && m.Kind is MitigationKind.SoftStuckRequest or MitigationKind.TemporaryRequestOverride
+            && (string.Equals(m.CanonicalKey, canonicalKey, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(m.TargetName, canonicalKey, StringComparison.OrdinalIgnoreCase)));
+    }
     public bool IsHibernateAvailable => _powerController.IsHibernateAvailable();
     public bool IsModernStandbyS0ix => _powerController.IsModernStandbyS0ix();
     public bool IsPromptOpen => _isPromptOpen;
@@ -695,6 +717,15 @@ public sealed class SleepControlCoordinator : IDisposable
             {
                 heuristicEval = _heuristicEvaluator.Evaluate(Settings.Heuristic, telemetry, nowUtc);
                 await HandleHeuristicEvaluationAsync(heuristicEval, nowUtc, telemetry.GameDetection?.ProcessName).ConfigureAwait(false);
+                try
+                {
+                    _historyRecorder.Observe(heuristicEval, _isHeuristicHoldingAwake, nowUtc);
+                }
+                catch (Exception ex)
+                {
+                    // The chart's history is a nicety; never let a database hiccup disturb sleep control.
+                    System.Diagnostics.Debug.WriteLine($"Heuristic history write failed: {ex.Message}");
+                }
             }
 
             var kaDetails = SleepControlTechnicalDetailsFormatter.BuildKeepAwakeDetails(
@@ -1242,7 +1273,6 @@ public sealed class SleepControlCoordinator : IDisposable
             HeuristicPhase.ActiveUse => eval.HoldOrQuietReason.StartsWith("active game", StringComparison.Ordinal)
                                         || eval.HoldOrQuietReason.StartsWith("fullscreen app or video", StringComparison.Ordinal)
                                         || eval.HoldOrQuietReason.StartsWith("video playback", StringComparison.Ordinal)
-                                        || eval.HoldOrQuietReason.StartsWith("active display wake request", StringComparison.Ordinal)
                                         || eval.HoldOrQuietReason.StartsWith("active Remote Desktop (RDP)", StringComparison.Ordinal)
                                         || eval.HoldOrQuietReason.StartsWith("active webcam / video call", StringComparison.Ordinal),
             HeuristicPhase.BackgroundWork => !Settings.Heuristic.AllowDisplayOffDuringBackgroundWork,
@@ -1275,7 +1305,7 @@ public sealed class SleepControlCoordinator : IDisposable
         {
             var dispRes = _powerController.TurnOffDisplays();
             _lastCommandText = dispRes.CommandText;
-            _heuristicEvaluator.MarkDisplayTurnedOff();
+            _heuristicEvaluator.MarkDisplayTurnedOff(nowUtc);
             AppendLog(
                 ChangeActionType.PowerActionExecuted,
                 target: "Heuristic Display Turn-Off",
@@ -1319,7 +1349,9 @@ public sealed class SleepControlCoordinator : IDisposable
                     if (newlyBlocking.Count > 0)
                     {
                         var names = string.Join(", ", newlyBlocking.Select(r => r.CallerName).Take(2));
-                        _heuristicEvaluator.RecordDisplayOnlyActionCompleted(TimeSpan.FromSeconds(15), nowUtc);
+                        // The refresh already fed the request into the monitor's cache, so the next ticks judge it
+                        // properly; keep the quiet time observed so far instead of starting the whole window again.
+                        _heuristicEvaluator.DeferSleepForRecheck(TimeSpan.FromSeconds(20), nowUtc);
                         AppendLog(
                             ChangeActionType.HeuristicAdapted,
                             target: "Pre-sleep wakelock check",
@@ -1424,6 +1456,11 @@ public sealed class SleepControlCoordinator : IDisposable
                 _appliedHoldSignature = null;
             }
             _heuristicEvaluator.Reset(nowUtc);
+            if (effectiveAction is PowerCompletionAction.Sleep or PowerCompletionAction.Hibernate)
+            {
+                // Lets the evaluator tell, after resume, whether you came straight back (a premature sleep)
+                _heuristicEvaluator.NoteSleepExecuted(nowUtc);
+            }
             _configStore.SaveHeuristicBaseline(_baselineTracker.State, nowUtc);
 
             var res = _powerController.ExecutePowerAction(effectiveAction);

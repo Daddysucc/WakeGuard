@@ -1,0 +1,177 @@
+<UserControl
+    x:Class="WakeGuard.App.Views.ChangeLogView"
+    xmlns="https://github.com/avaloniaui"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:vm="using:WakeGuard.App.ViewModels"
+    xmlns:controls="using:WakeGuard.App.Controls"
+    xmlns:svc="using:WakeGuard.App.Services"
+    xmlns:conv="using:WakeGuard.App.Converters"
+    x:CompileBindings="True"
+    x:DataType="vm:SettingsViewModel"
+    Classes="window-surface">
+    <Grid Margin="22,18,22,22" ColumnDefinitions="*,Auto" ColumnSpacing="14">
+        <Grid Grid.Column="0" RowDefinitions="Auto,*">
+            <Grid Grid.Row="0" Margin="0,0,0,10" ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                <StackPanel Grid.Column="0" Spacing="2">
+                    <TextBlock Classes="page-title" Text="Change Log" />
+                    <TextBlock
+                        Classes="card-subtitle"
+                        Text="Every change WakeGuard made to Windows, newest first. Revert All undoes them in reverse order." />
+                </StackPanel>
+
+                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                    <Button
+                        Content="Revert All Managed Changes"
+                        Theme="{StaticResource SecondaryButton}"
+                        Classes="danger"
+                        Command="{Binding RevertAllManagedChangesCommand}"
+                        ToolTip.Tip="Reverts every change WakeGuard made in strict reverse order with read-back verification. Never touches locked Ethernet Wake-on-LAN settings." />
+                    <Button
+                        Content="Refresh"
+                        Theme="{StaticResource GhostButton}"
+                        Command="{Binding RefreshAllCommand}"
+                        ToolTip.Tip="Reload Change Log entries." />
+                    <Button
+                        Content="{Binding DetailToggleLabel}"
+                        Theme="{StaticResource GhostButton}"
+                        Command="{Binding ToggleDetailPanelCommand}"
+                        ToolTip.Tip="Show or hide full before/after values, command strings, and exit codes." />
+                </StackPanel>
+            </Grid>
+
+            <!-- Audit Change Log -->
+            <Border Grid.Row="1" Classes="table-shell">
+                <ScrollViewer
+                    HorizontalScrollBarVisibility="Auto"
+                    VerticalScrollBarVisibility="Disabled">
+                    <Grid MinWidth="840" RowDefinitions="Auto,*">
+                        <Border Grid.Row="0" Classes="table-header">
+                            <Grid ColumnSpacing="12">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="142" />
+                                    <ColumnDefinition Width="150" />
+                                    <ColumnDefinition Width="1.4*" MinWidth="180" />
+                                    <ColumnDefinition Width="1.1*" MinWidth="150" />
+                                    <ColumnDefinition Width="105" />
+                                    <ColumnDefinition Width="100" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Classes="table-col-header" Text="Timestamp" ToolTip.Tip="Local date and time when the change was recorded." />
+                                <TextBlock Grid.Column="1" Classes="table-col-header" Text="Action" ToolTip.Tip="Type of configuration change or power mode transition." />
+                                <TextBlock Grid.Column="2" Classes="table-col-header" Text="Target" ToolTip.Tip="Target entity, power setting, adapter, or mode affected." />
+                                <TextBlock Grid.Column="3" Classes="table-col-header" Text="Before &#x2192; After" ToolTip.Tip="Previous value and resulting new value." />
+                                <TextBlock Grid.Column="4" Classes="table-col-header" Text="Result" ToolTip.Tip="Whether the command passed verification, was recorded, blocked by WoL lock, or failed." />
+                                <TextBlock Grid.Column="5" Classes="table-col-header" Text="Source" ToolTip.Tip="Who or what initiated the change (User, Setup Wizard, Revert All, Drift Monitor, System)." />
+                            </Grid>
+                        </Border>
+
+                        <ListBox
+                            Grid.Row="1"
+                            Classes="data-table"
+                            ItemsSource="{Binding ChangeLogEntries}"
+                            SelectedItem="{Binding SelectedChangeLogEntry}">
+                            <ListBox.ItemTemplate>
+                                <DataTemplate x:DataType="vm:ChangeLogRowViewModel">
+                                    <Border
+                                        BorderBrush="{DynamicResource InsetDividerBrush}"
+                                        BorderThickness="0,0,0,1"
+                                        Padding="14,8">
+                                        <Grid ColumnSpacing="12">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="142" />
+                                                <ColumnDefinition Width="150" />
+                                                <ColumnDefinition Width="1.4*" MinWidth="180" />
+                                                <ColumnDefinition Width="1.1*" MinWidth="150" />
+                                                <ColumnDefinition Width="105" />
+                                                <ColumnDefinition Width="100" />
+                                            </Grid.ColumnDefinitions>
+
+                                            <TextBlock
+                                                Grid.Column="0"
+                                                Classes="tnum"
+                                                Text="{Binding TimestampText}"
+                                                FontSize="11.5"
+                                                Foreground="{DynamicResource TextSecondaryBrush}"
+                                                MaxLines="1"
+                                                VerticalAlignment="Center" />
+
+                                            <TextBlock
+                                                Grid.Column="1"
+                                                Text="{Binding ActionText}"
+                                                FontSize="12"
+                                                FontWeight="Medium"
+                                                Foreground="{DynamicResource TextPrimaryBrush}"
+                                                TextTrimming="CharacterEllipsis"
+                                                MaxLines="1"
+                                                VerticalAlignment="Center"
+                                                ToolTip.Tip="{Binding ActionText}" />
+
+                                            <TextBlock
+                                                Grid.Column="2"
+                                                Text="{Binding TargetDescription}"
+                                                FontSize="12"
+                                                Foreground="{DynamicResource TextSecondaryBrush}"
+                                                TextWrapping="WrapWithOverflow"
+                                                VerticalAlignment="Center" />
+
+                                            <TextBlock
+                                                Grid.Column="3"
+                                                Text="{Binding TransitionText}"
+                                                FontSize="11.5"
+                                                Foreground="{DynamicResource TextMutedBrush}"
+                                                TextWrapping="WrapWithOverflow"
+                                                VerticalAlignment="Center" />
+
+                                            <Border
+                                                Grid.Column="4"
+                                                Classes="status-chip"
+                                                Classes.ok="{Binding IsStatusOk}"
+                                                Classes.warn="{Binding IsStatusWarn}"
+                                                Classes.bad="{Binding IsStatusBad}"
+                                                HorizontalAlignment="Left"
+                                                VerticalAlignment="Center"
+                                                ToolTip.Tip="{Binding ResultToolTip, Converter={x:Static conv:NonEmptyToolTipConverter.Instance}}">
+                                                <StackPanel Orientation="Horizontal" Spacing="5">
+                                                    <Ellipse
+                                                        Classes="status-dot"
+                                                        Classes.ok="{Binding IsStatusOk}"
+                                                        Classes.warn="{Binding IsStatusWarn}"
+                                                        Classes.bad="{Binding IsStatusBad}" />
+                                                    <TextBlock
+                                                        Text="{Binding ResultBadgeText}"
+                                                        FontSize="11"
+                                                        FontWeight="SemiBold"
+                                                        Foreground="{DynamicResource TextPrimaryBrush}" />
+                                                </StackPanel>
+                                            </Border>
+
+                                            <TextBlock
+                                                Grid.Column="5"
+                                                Text="{Binding InitiatorText}"
+                                                FontSize="11.5"
+                                                Foreground="{DynamicResource TextSecondaryBrush}"
+                                                TextTrimming="CharacterEllipsis"
+                                                MaxLines="1"
+                                                VerticalAlignment="Center" />
+                                        </Grid>
+                                    </Border>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+                    </Grid>
+                </ScrollViewer>
+            </Border>
+        </Grid>
+
+        <!-- Collapsible Technical Details Drawer (Default Closed) -->
+        <controls:TechnicalDetailsDrawer
+            Grid.Column="1"
+            Title="Change Log Details"
+            DetailsText="{Binding SelectedTechnicalDetails}"
+            EmptyMessage="Select any Change Log entry to inspect its full before/after values, executed command, and verification result."
+            HasSelection="{Binding HasSelectedChangeLogEntry}"
+            CopyCommand="{Binding CopyTechnicalDetailsCommand}"
+            CloseCommand="{Binding CloseDetailPanelCommand}"
+            IsVisible="{Binding IsDetailPanelVisible}"
+            VerticalAlignment="Top" />
+    </Grid>
+</UserControl>

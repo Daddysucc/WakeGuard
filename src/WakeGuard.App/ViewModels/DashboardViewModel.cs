@@ -3,6 +3,7 @@ using Avalonia.Media.Imaging;
 using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
+using WakeGuard.App.Controls;
 using WakeGuard.App.Services;
 using WakeGuard.Core.Commands;
 using WakeGuard.Core.Models;
@@ -38,10 +39,17 @@ public sealed class ActiveRequestRowViewModel : ActiveRequestRowViewModelLike
     public AudioDriverAttribution? AudioAttribution { get; init; }
     public bool HasAudioAttribution => !string.IsNullOrWhiteSpace(AudioAttributionText);
     public required RequestClassification Classification { get; init; }
-    public string StatusText => Classification == RequestClassification.Blocking ? "Blocking" : "Ignored";
+    public string StatusText => Classification switch
+    {
+        RequestClassification.Blocking => "Blocking",
+        RequestClassification.WakeGuardHold => "WakeGuard hold",
+        _ => "Ignored"
+    };
     public string StatusToolTip => PlainEnglishTooltips.ExplainLiveClassification(Classification);
     public bool IsBlocking => Classification == RequestClassification.Blocking;
-    public bool CanOverride => OverridableFlags != PowerRequestTypeFlags.None;
+    public bool IsWakeGuardHold => Classification == RequestClassification.WakeGuardHold;
+    public bool IsIgnored => Classification == RequestClassification.Ignored;
+    public bool CanOverride => OverridableFlags != PowerRequestTypeFlags.None && !IsWakeGuardHold;
     public string ActionLabel => IsBlocking ? "Ignore" : "Unblock";
     public string ActionToolTip => IsBlocking
         ? "Add a Windows override so this request no longer prevents display-off or sleep."
@@ -74,6 +82,8 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
     private int _lastProjectedMinute = -1;
     private DateOnly _lastProjectedDate;
     private bool _isLoadingCycle;
+    private (DateOnly Date, IReadOnlyList<TimelineBarSegment> Segments) _yesterdaySegments = (default, []);
+    private DateTimeOffset _lastSegmentsLoadUtc = DateTimeOffset.MinValue;
 
     public DashboardViewModel(
         MonitoringService monitoring,
@@ -129,6 +139,12 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
 
     [ObservableProperty] private string _clockText = DateTime.Now.ToString("HH:mm");
     [ObservableProperty] private DayCycleProjectionResult? _cycleProjection;
+    [ObservableProperty] private AwakeHistoryData? _historyData;
+    [ObservableProperty] private int _historyRangeHours = 24;
+    [ObservableProperty] private string _headlineText = "Starting";
+    [ObservableProperty] private string _headlineModeText = string.Empty;
+    [ObservableProperty] private string _headlineDetailText = "Reading Windows power requests...";
+    [ObservableProperty] private string _planChipText = "—";
     [ObservableProperty] private string _cycleSummaryText = "Today's sleep, quiet, and activity cycle";
 
     [ObservableProperty] private SleepControlMode _currentMode = SleepControlMode.MonitorOnly;
@@ -143,6 +159,26 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
     public bool HasSelectedRequest => SelectedRequest is not null;
     public bool HasManualOverrideNotice => !string.IsNullOrWhiteSpace(ManualOverrideNotice);
     public bool IsHeuristicMode => CurrentMode == SleepControlMode.Heuristic;
+    public bool IsRange24Hours => HistoryRangeHours == 24;
+    public bool IsRange6Hours => HistoryRangeHours == 6;
+    public string HistoryTitleText => $"Last {HistoryRangeHours} hours";
+
+    partial void OnHistoryRangeHoursChanged(int value)
+    {
+        OnPropertyChanged(nameof(IsRange24Hours));
+        OnPropertyChanged(nameof(IsRange6Hours));
+        OnPropertyChanged(nameof(HistoryTitleText));
+        RebuildCycleProjectionFromCache();
+    }
+
+    [RelayCommand]
+    private void SetHistoryRange(string? hours)
+    {
+        if (int.TryParse(hours, out var h) && h is 6 or 24)
+        {
+            HistoryRangeHours = h;
+        }
+    }
     public bool IsKeepAwakeMode => CurrentMode == SleepControlMode.KeepAwake;
     public bool IsAutoSleepMode => CurrentMode == SleepControlMode.AutoSleep;
     public bool IsMonitorOnlyMode => CurrentMode == SleepControlMode.MonitorOnly;
@@ -273,6 +309,8 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
             .Select(r => r.Identity.CanonicalKey)
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .Count();
+        var ignoredCount = snapshot.Evaluation.EvaluatedRequests.Count(r => r.Classification == RequestClassification.Ignored);
+        var isOwnHoldActive = snapshot.Evaluation.EvaluatedRequests.Any(r => r.Classification == RequestClassification.WakeGuardHold);
 
         StatusColor = snapshot.StatusColor;
         if (snapshot.IsPaused)
@@ -286,6 +324,14 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
             StatusBannerText = $"Sleep Blocked by {blockingCallerCount} {(blockingCallerCount == 1 ? "Caller" : "Callers")}";
             StatusPillText = $"{blockingCount} Blocking";
             StatusSubtext = $"{callerCount} {(callerCount == 1 ? "caller" : "callers")} · {totalRequests} {(totalRequests == 1 ? "request" : "requests")} · {blockingCount} blocking";
+        }
+        else if (isOwnHoldActive)
+        {
+            StatusBannerText = "Kept Awake by WakeGuard";
+            StatusPillText = "WakeGuard hold";
+            StatusSubtext = ignoredCount > 0
+                ? $"WakeGuard is holding the PC awake on purpose · {ignoredCount} other {(ignoredCount == 1 ? "request" : "requests")} ignored"
+                : "WakeGuard is holding the PC awake on purpose; no other requests are blocking";
         }
         else if (totalRequests > 0)
         {
@@ -301,6 +347,12 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
         }
 
         ActivePlanText = snapshot.ActivePlan.SchemeName;
+        PlanChipText = $"{snapshot.ActivePlan.SchemeName} · screen {FormatTimeout(snapshot.ActivePlan.IsDisplayTimeoutNever, snapshot.ActivePlan.DisplayTimeoutSeconds)} · sleep {FormatTimeout(snapshot.ActivePlan.IsSleepTimeoutNever, snapshot.ActivePlan.SleepTimeoutSeconds)}";
+        if (CurrentMode == SleepControlMode.MonitorOnly)
+        {
+            HeadlineText = blockingCount > 0 ? "Blocked" : "Watching";
+            HeadlineDetailText = blockingCount > 0 ? $"{StatusBannerText}. {StatusSubtext}." : "WakeGuard logs what keeps the PC awake but leaves sleep to Windows.";
+        }
         var dispText = snapshot.ActivePlan.IsDisplayTimeoutNever ? "Never" : $"{snapshot.ActivePlan.DisplayTimeoutSeconds / 60}m";
         var sleepText = snapshot.ActivePlan.IsSleepTimeoutNever ? "Never" : $"{snapshot.ActivePlan.SleepTimeoutSeconds / 60}m";
         ActivePlanTooltip = $"Active Windows power plan: {snapshot.ActivePlan.SchemeName}\nAC Display Off: {dispText} · AC Sleep: {sleepText}";
@@ -337,6 +389,7 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
         }
 
         CurrentMode = live.Mode;
+        UpdateHeadline(live);
         ManualOverrideNotice = UiRuntimePolicy.GetManualOverridePrecedenceNotice(live.Mode);
 
         if (live.Mode == SleepControlMode.KeepAwake)
@@ -356,6 +409,49 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
         {
             _latestGhostWakes = ghostWakes;
             RebuildCycleProjectionFromCache();
+        }
+    }
+
+    /// <summary>
+    /// The dashboard headline, in Afterglow's manner: a short word for the state ("Working", "Quiet", "Kept awake"),
+    /// the mode beside it, and one plain sentence saying why.
+    /// </summary>
+    private void UpdateHeadline(SleepControlLiveState live)
+    {
+        HeadlineModeText = live.Mode switch
+        {
+            SleepControlMode.Heuristic => "Heuristic",
+            SleepControlMode.KeepAwake => "Keep Awake",
+            SleepControlMode.AutoSleep => "Auto-Sleep Guard",
+            _ => "Monitor only"
+        };
+
+        switch (live.Mode)
+        {
+            case SleepControlMode.Heuristic when live.HeuristicEval is { } h:
+                HeadlineText = h.Phase switch
+                {
+                    HeuristicPhase.ActiveUse => "In use",
+                    HeuristicPhase.BackgroundWork => "Working",
+                    HeuristicPhase.QuietObservation => "Quiet",
+                    HeuristicPhase.DisplayDimmed => "Display off",
+                    HeuristicPhase.PreSleepCountdown => "Sleeping soon",
+                    _ => "Standing by"
+                };
+                HeadlineDetailText = h.PlainEnglishSummary;
+                break;
+            case SleepControlMode.KeepAwake:
+                HeadlineText = "Kept awake";
+                HeadlineDetailText = live.KeepAwakeEval?.SummaryStatusText ?? "WakeGuard is keeping the PC awake.";
+                break;
+            case SleepControlMode.AutoSleep:
+                HeadlineText = "Guarding";
+                HeadlineDetailText = live.AutoSleepEval?.SummaryStatusText ?? "Auto-Sleep Guard is watching for idle time.";
+                break;
+            case SleepControlMode.MonitorOnly:
+                HeadlineText = "Watching";
+                HeadlineDetailText = "WakeGuard logs what keeps the PC awake but leaves sleep to Windows.";
+                break;
         }
     }
 
@@ -391,6 +487,7 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
             var effectiveFlags = blockingFlags != PowerRequestTypeFlags.None ? blockingFlags : allFlags;
             var overridableFlags = PowerRequestTypeHelper.FilterOverridable(effectiveFlags);
             var isBlocking = group.Any(x => x.Classification == RequestClassification.Blocking);
+            var isOwnHold = !isBlocking && group.Any(x => x.Classification == RequestClassification.WakeGuardHold);
 
             var reason = string.Join(" | ", group
                 .Select(g => g.Request.Reason)
@@ -413,7 +510,9 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
                 ReasonText = string.IsNullOrWhiteSpace(reason) ? "—" : reason,
                 AudioAttributionText = audioAttr?.Summary,
                 AudioAttribution = audioAttr,
-                Classification = isBlocking ? RequestClassification.Blocking : RequestClassification.Ignored,
+                Classification = isBlocking ? RequestClassification.Blocking
+                    : isOwnHold ? RequestClassification.WakeGuardHold
+                    : RequestClassification.Ignored,
                 ResolvedWin32Path = first.Identity.ResolvedWin32Path,
                 ExeIcon = first.Identity.CallerType == CallerType.Process
                     ? ShellIconHelper.GetSmallExeIcon(first.Identity.ResolvedWin32Path)
@@ -460,7 +559,7 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
         {
             // Redraw 24-hour curve once per minute rollover (or refresh at midnight)
             var today = DateOnly.FromDateTime(DateTime.Now);
-            if (today != _lastProjectedDate)
+            if (today != _lastProjectedDate || DateTimeOffset.UtcNow - _lastSegmentsLoadUtc > TimeSpan.FromMinutes(5))
             {
                 _ = RefreshCycleProjectionAsync();
             }
@@ -485,6 +584,9 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
         return true;
     }
 
+    private static string FormatTimeout(bool never, uint seconds) =>
+        never ? "never" : seconds < 3600 ? $"{seconds / 60} min" : $"{seconds / 3600.0:0.#} h";
+
     private async Task RefreshCycleProjectionAsync()
     {
         if (_isLoadingCycle)
@@ -499,6 +601,14 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
             _lastProjectedDate = today;
             var res = await _timelineService.LoadDayTimelineAsync(today, TimeZoneInfo.Local);
             _latestBarSegments = res.BarSegments;
+            var yesterday = today.AddDays(-1);
+            if (_yesterdaySegments.Date != yesterday)
+            {
+                var prev = await _timelineService.LoadDayTimelineAsync(yesterday, TimeZoneInfo.Local);
+                _yesterdaySegments = (yesterday, prev.BarSegments);
+            }
+
+            _lastSegmentsLoadUtc = DateTimeOffset.UtcNow;
             RebuildCycleProjectionFromCache();
         }
         catch
@@ -518,6 +628,33 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
         var proj = DayCycleProjector.Build(today, _latestBarSegments, _latestGhostWakes, nowLocal);
         CycleProjection = proj;
         CycleSummaryText = proj.SummaryText;
+        RebuildHistory();
+    }
+
+    private void RebuildHistory()
+    {
+        try
+        {
+            var end = DateTimeOffset.UtcNow;
+            var start = end.AddHours(-HistoryRangeHours);
+            var history = _store.GetHeuristicHistory(start, end);
+            var fallback = _sleepControl.LatestState?.HeuristicEval;
+            var today = DateOnly.FromDateTime(DateTime.Now);
+            var days = new List<(DateOnly, IReadOnlyList<TimelineBarSegment>)> { (today, _latestBarSegments) };
+            if (_yesterdaySegments.Date == today.AddDays(-1))
+            {
+                days.Add((_yesterdaySegments.Date, _yesterdaySegments.Segments));
+            }
+
+            HistoryData = AwakeHistoryBuilder.Build(
+                start, end, history, days, TimeZoneInfo.Local,
+                fallback?.HoldThreshold ?? 0.65,
+                fallback?.ReleaseThreshold ?? 0.35);
+        }
+        catch (Exception ex)
+        {
+            CrashLogger.LogException("DashboardHistory", ex);
+        }
     }
 
     private void UpdateLiveCountdowns()

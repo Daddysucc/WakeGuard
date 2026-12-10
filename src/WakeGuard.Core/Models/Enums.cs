@@ -187,7 +187,13 @@ public enum DisplayState
 public enum RequestClassification
 {
     Blocking = 0,
-    Ignored = 1
+    Ignored = 1,
+
+    /// <summary>
+    /// WakeGuard's own request while it is deliberately keeping the PC awake (Keep Awake mode or a heuristic
+    /// hold). Not a culprit: never counted as blocking, flagged as a violation, or offered for override.
+    /// </summary>
+    WakeGuardHold = 2
 }
 
 public enum EntityStatus

@@ -53,6 +53,7 @@ public sealed class SleepControlService : IDisposable
     public SleepControlLiveState? LatestState => _coordinator.LatestState;
     public bool IsKeepAwakeActive => _coordinator.IsKeepAwakeActive;
     public bool IsHoldingWakeLock => _coordinator.IsHoldingWakeLock;
+    public bool IsWakelockWorthAlerting(string canonicalKey) => _coordinator.IsWakelockWorthAlerting(canonicalKey);
     public bool IsHibernateAvailable => _coordinator.IsHibernateAvailable;
     public bool IsModernStandbyS0ix => _coordinator.IsModernStandbyS0ix;
 

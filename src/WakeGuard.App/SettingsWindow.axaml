@@ -1,0 +1,255 @@
+<Window
+    x:Class="WakeGuard.App.SettingsWindow"
+    xmlns="https://github.com/avaloniaui"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:vm="using:WakeGuard.App.ViewModels"
+    xmlns:views="using:WakeGuard.App.Views"
+    xmlns:conv="using:WakeGuard.App.Converters"
+    x:CompileBindings="True"
+    x:DataType="vm:MainWindowViewModel"
+    Classes="app-window"
+    Title="WakeGuard · Settings"
+    Icon="avares://WakeGuard.App/Assets/WakeGuard.ico"
+    Width="1180"
+    Height="800"
+    MinWidth="1000"
+    MinHeight="620"
+    ExtendClientAreaToDecorationsHint="True"
+    ExtendClientAreaTitleBarHeightHint="0"
+    WindowDecorations="BorderOnly"
+    WindowStartupLocation="CenterScreen">
+    <Window.Styles>
+        <Style Selector="TextBlock.nav-group">
+            <Setter Property="Margin" Value="12,14,0,4" />
+            <Setter Property="FontSize" Value="11" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="Foreground" Value="{DynamicResource TextDimBrush}" />
+        </Style>
+        <Style Selector="Border.feedback-bar">
+            <Setter Property="Background" Value="{DynamicResource StatusAccentBgBrush}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource AccentBorderBrush}" />
+        </Style>
+        <Style Selector="Border.feedback-bar.error">
+            <Setter Property="Background" Value="{DynamicResource StatusBadBgBrush}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource StatusBadBrush}" />
+        </Style>
+    </Window.Styles>
+
+    <Border x:Name="RootChrome">
+        <DockPanel>
+            <!-- Title bar: the app, what it is doing, and the window's buttons (as in Afterglow) -->
+            <Border
+                Height="32"
+                Padding="12,0,0,0"
+                Classes="title-surface"
+                BorderBrush="{DynamicResource TitleBorderBrush}"
+                BorderThickness="0,0,0,1"
+                DockPanel.Dock="Top"
+                DoubleTapped="OnTitleBarDoubleTapped"
+                PointerPressed="OnTitleBarPointerPressed">
+                <Grid ColumnDefinitions="Auto,Auto,Auto,*,Auto,Auto,Auto">
+                    <Image
+                        Grid.Column="0"
+                        Width="18"
+                        Height="18"
+                        VerticalAlignment="Center"
+                        Source="avares://WakeGuard.App/Assets/WakeGuard.ico" />
+                    <TextBlock
+                        Grid.Column="1"
+                        Margin="8,0,10,0"
+                        VerticalAlignment="Center"
+                        FontSize="13"
+                        FontWeight="SemiBold"
+                        Text="WakeGuard" />
+                    <Border
+                        Grid.Column="2"
+                        Width="1"
+                        Height="14"
+                        Background="{DynamicResource DividerBrush}" />
+                    <TextBlock
+                        Grid.Column="3"
+                        Margin="10,0,12,0"
+                        VerticalAlignment="Center"
+                        FontSize="12"
+                        Foreground="{DynamicResource TextMutedBrush}"
+                        Text="{Binding HeaderStatusText}"
+                        TextTrimming="CharacterEllipsis"
+                        MaxLines="1" />
+
+                    <Button
+                        Grid.Column="4"
+                        Theme="{StaticResource CaptionButton}"
+                        Content="&#x2500;"
+                        ToolTip.Tip="Minimize"
+                        Click="OnMinimizeClick" />
+                    <Button
+                        x:Name="MaximizeButton"
+                        Grid.Column="5"
+                        Theme="{StaticResource CaptionButton}"
+                        Content="&#x25A1;"
+                        ToolTip.Tip="Maximize / Restore"
+                        Click="OnMaximizeRestoreClick" />
+                    <Button
+                        Grid.Column="6"
+                        Theme="{StaticResource CaptionButton}"
+                        Classes="close"
+                        Content="&#x2715;"
+                        ToolTip.Tip="Close Settings"
+                        Click="OnCloseClick" />
+                </Grid>
+            </Border>
+
+            <Grid ColumnDefinitions="208,*">
+                <!-- Sidebar: the pages, and the version -->
+                <Border
+                    Grid.Column="0"
+                    Padding="10,6,10,12"
+                    Classes="sidebar-surface"
+                    BorderBrush="{DynamicResource TitleBorderBrush}"
+                    BorderThickness="0,0,1,0">
+                    <DockPanel>
+                        <StackPanel
+                            Margin="6,8,0,0"
+                            DockPanel.Dock="Bottom"
+                            Orientation="Horizontal"
+                            Spacing="6">
+                            <TextBlock
+                                VerticalAlignment="Center"
+                                Classes="tnum"
+                                FontSize="11.5"
+                                Foreground="{DynamicResource TextDimBrush}"
+                                Text="{Binding AppVersionText}" />
+                            <TextBlock
+                                VerticalAlignment="Center"
+                                FontSize="11.5"
+                                Foreground="{DynamicResource TextDimBrush}"
+                                Text="·" />
+                            <Button
+                                Theme="{StaticResource LinkButton}"
+                                FontSize="11.5"
+                                Foreground="{DynamicResource TextDimBrush}"
+                                Content="Refresh now"
+                                Command="{Binding RefreshNowCommand}"
+                                ToolTip.Tip="Force an immediate powercfg and telemetry refresh." />
+                        </StackPanel>
+
+                        <ScrollViewer VerticalScrollBarVisibility="Auto">
+                            <StackPanel Spacing="2">
+                                <TextBlock Classes="nav-group" Text="Sleep modes" Margin="12,6,0,4" />
+                                <Button Theme="{StaticResource NavButton}" Classes="nav-item" AutomationProperties.Name="Heuristic" Classes.on="{Binding IsHeuristicSelected}" Command="{Binding SelectTabCommand}" CommandParameter="{x:Static vm:AppTab.Heuristic}">
+                                    <StackPanel Orientation="Horizontal" Spacing="10">
+                                        <Path Width="15" Height="15" Stretch="Uniform" Data="M12,2A10,10 0 0,0 2,12A10,10 0 0,0 12,22A10,10 0 0,0 22,12A10,10 0 0,0 12,2M12,4A8,8 0 0,1 20,12A8,8 0 0,1 12,20A8,8 0 0,1 4,12A8,8 0 0,1 12,4M12,6A6,6 0 0,0 6,12H8A4,4 0 0,1 12,8V6M12,10A2,2 0 0,0 10,12A2,2 0 0,0 12,14A2,2 0 0,0 14,12A2,2 0 0,0 12,10Z" />
+                                        <TextBlock Text="Heuristic" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </Button>
+                                <Button Theme="{StaticResource NavButton}" Classes="nav-item" AutomationProperties.Name="Keep Awake" Classes.on="{Binding IsKeepAwakeSelected}" Command="{Binding SelectTabCommand}" CommandParameter="{x:Static vm:AppTab.KeepAwake}">
+                                    <StackPanel Orientation="Horizontal" Spacing="10">
+                                        <Path Width="15" Height="15" Stretch="Uniform" Data="M12,7A5,5 0 0,1 17,12A5,5 0 0,1 12,17A5,5 0 0,1 7,12A5,5 0 0,1 12,7M12,9A3,3 0 0,0 9,12A3,3 0 0,0 12,15A3,3 0 0,0 15,12A3,3 0 0,0 12,9M12,2L14.39,5.42C13.65,5.15 12.84,5 12,5C11.16,5 10.35,5.15 9.61,5.420L12,2M3.34,7L7.5,6.65C6.9,7.16 6.36,7.78 5.94,8.5C5.52,9.22 5.25,10 5.11,10.79L3.34,7M3.36,17L5.12,13.23C5.26,14 5.53,14.78 5.95,15.5C6.37,16.24 6.91,16.86 7.5,17.37L3.36,17M20.65,7L18.88,10.79C18.74,10 18.47,9.23 18.05,8.5C17.63,7.78 17.1,7.15 16.5,6.64L20.65,7M20.64,17L16.5,17.36C17.09,16.85 17.62,16.22 18.04,15.5C18.46,14.77 18.73,14 18.87,13.21L20.64,17M12,22L9.59,18.56C10.330,18.83 11.14,19 12,19C12.82,19 13.63,18.83 14.37,18.56L12,22Z" />
+                                        <TextBlock Text="Keep Awake" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </Button>
+                                <Button Theme="{StaticResource NavButton}" Classes="nav-item" AutomationProperties.Name="Auto-Sleep Guard" Classes.on="{Binding IsAutoSleepSelected}" Command="{Binding SelectTabCommand}" CommandParameter="{x:Static vm:AppTab.AutoSleep}">
+                                    <StackPanel Orientation="Horizontal" Spacing="10">
+                                        <Path Width="15" Height="15" Stretch="Uniform" Data="M17.75,4.09L15.22,6.03L16.13,9.09L13.5,7.28L10.87,9.09L11.78,6.03L9.25,4.09L12.44,4L13.5,1L14.56,4L17.75,4.09M21.25,11L19.61,12.25L20.2,14.23L18.5,13.06L16.8,14.23L17.39,12.25L15.75,11L17.81,10.95L18.5,9L19.19,10.950L21.25,11M18.97,15.95C19.8,15.87 20.69,17.05 20.16,17.8C19.84,18.25 19.5,18.67 19.08,19.07C15.17,23 8.84,23 4.94,19.07C1.03,15.17 1.03,8.83 4.94,4.93C5.34,4.53 5.76,4.17 6.21,3.85C6.96,3.32 8.14,4.21 8.06,5.04C7.79,7.9 8.75,10.87 10.95,13.06C13.14,15.26 16.1,16.22 18.97,15.95Z" />
+                                        <TextBlock Text="Auto-Sleep Guard" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </Button>
+
+                                <TextBlock Classes="nav-group" Text="Manage" />
+                                <Button Theme="{StaticResource NavButton}" Classes="nav-item" AutomationProperties.Name="Blockers &amp; Overrides" Classes.on="{Binding IsBlockersSelected}" Command="{Binding SelectTabCommand}" CommandParameter="{x:Static vm:AppTab.Blockers}">
+                                    <StackPanel Orientation="Horizontal" Spacing="10">
+                                        <Path Width="15" Height="15" Stretch="Uniform" Data="M12,1L3,5V11C3,16.55 6.84,21.74 12,23C17.16,21.74 21,16.55 21,11V5L12,1M12,7C13.4,7 14.8,8.1 14.8,9.5V11C15.4,11 16,11.6 16,12.2V15.7C16,16.4 15.4,17 14.7,17H9.2C8.6,17 8,16.4 8,15.7V12.2C8,11.6 8.6,11 9.2,11V9.5C9.2,8.1 10.6,7 12,7M12,8.2C11.2,8.2 10.5,8.7 10.5,9.5V11H13.5V9.5C13.5,8.7 12.8,8.2 12,8.2Z" />
+                                        <TextBlock Text="Blockers &amp; Overrides" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </Button>
+                                <Button Theme="{StaticResource NavButton}" Classes="nav-item" AutomationProperties.Name="Power &amp; Wake Devices" Classes.on="{Binding IsPowerSettingsSelected}" Command="{Binding SelectTabCommand}" CommandParameter="{x:Static vm:AppTab.PowerSettings}">
+                                    <StackPanel Orientation="Horizontal" Spacing="10">
+                                        <Path Width="15" Height="15" Stretch="Uniform" Data="M7,2V13H10V22L17,10H13L17,2H7Z" />
+                                        <TextBlock Text="Power &amp; Wake Devices" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </Button>
+
+                                <TextBlock Classes="nav-group" Text="History" />
+                                <Button Theme="{StaticResource NavButton}" Classes="nav-item" AutomationProperties.Name="Timeline" Classes.on="{Binding IsTimelineSelected}" Command="{Binding SelectTabCommand}" CommandParameter="{x:Static vm:AppTab.Timeline}">
+                                    <StackPanel Orientation="Horizontal" Spacing="10">
+                                        <Path Width="15" Height="15" Stretch="Uniform" Data="M2,2H4V20H22V22H2V2M7,10H17V13H7V10M11,15H21V18H11V15M6,4H22V8H20V6H8V8H6V4Z" />
+                                        <TextBlock Text="Timeline" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </Button>
+                                <Button Theme="{StaticResource NavButton}" Classes="nav-item" AutomationProperties.Name="Change Log" Classes.on="{Binding IsChangeLogSelected}" Command="{Binding SelectTabCommand}" CommandParameter="{x:Static vm:AppTab.ChangeLog}">
+                                    <StackPanel Orientation="Horizontal" Spacing="10">
+                                        <Path Width="15" Height="15" Stretch="Uniform" Data="M13.5,8H12V13L16.28,15.54L17,14.33L13.5,12.25V8M13,3A9,9 0 0,0 4,12H1L4.96,16.03L9,12H6A7,7 0 0,1 13,5A7,7 0 0,1 20,12A7,7 0 0,1 13,19C11.07,19 9.32,18.21 8.06,16.94L6.64,18.36C8.27,20 10.5,21 13,21A9,9 0 0,0 22,12A9,9 0 0,0 13,3" />
+                                        <TextBlock Text="Change Log" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </Button>
+
+                                <TextBlock Classes="nav-group" Text="App" />
+                                <Button Theme="{StaticResource NavButton}" Classes="nav-item" AutomationProperties.Name="General" Classes.on="{Binding IsGeneralSelected}" Command="{Binding SelectTabCommand}" CommandParameter="{x:Static vm:AppTab.General}">
+                                    <StackPanel Orientation="Horizontal" Spacing="10">
+                                        <Path Width="15" Height="15" Stretch="Uniform" Data="M3,17V19H9V17H3M3,5V7H13V5H3M13,21V19H21V17H13V15H11V21H13M7,9V11H3V13H7V15H9V9H7M21,13V11H11V13H21M15,9H17V7H21V5H17V3H15V9Z" />
+                                        <TextBlock Text="General" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </Button>
+                            </StackPanel>
+                        </ScrollViewer>
+                    </DockPanel>
+                </Border>
+
+                <!-- The active page -->
+                <Grid Grid.Column="1" RowDefinitions="Auto,*">
+                    <Border
+                        Grid.Row="0"
+                        Margin="20,12,20,0"
+                        Padding="12,8"
+                        CornerRadius="7"
+                        BorderThickness="1"
+                        Classes="feedback-bar"
+                        Classes.error="{Binding IsFeedbackError}"
+                        IsVisible="{Binding HasFeedback}">
+                        <Grid ColumnDefinitions="*,Auto">
+                            <TextBlock
+                                Text="{Binding FeedbackMessage}"
+                                FontSize="12.5"
+                                Foreground="{DynamicResource TextPrimaryBrush}"
+                                TextWrapping="Wrap"
+                                VerticalAlignment="Center" />
+                            <Button
+                                Grid.Column="1"
+                                Theme="{StaticResource GhostButton}"
+                                Padding="8,3"
+                                Content="Dismiss"
+                                Command="{Binding DismissFeedbackCommand}" />
+                        </Grid>
+                    </Border>
+
+                    <Grid Grid.Row="1">
+                        <Border IsVisible="{Binding IsHeuristicSelected}">
+                            <views:HeuristicView DataContext="{Binding Heuristic}" />
+                        </Border>
+                        <Border IsVisible="{Binding IsKeepAwakeSelected}">
+                            <views:KeepAwakeView DataContext="{Binding KeepAwake}" />
+                        </Border>
+                        <Border IsVisible="{Binding IsAutoSleepSelected}">
+                            <views:AutoSleepView DataContext="{Binding AutoSleep}" />
+                        </Border>
+                        <Border IsVisible="{Binding IsBlockersSelected}">
+                            <views:BlockersView DataContext="{Binding Blockers}" />
+                        </Border>
+                        <Border IsVisible="{Binding IsPowerSettingsSelected}">
+                            <views:PowerSettingsView DataContext="{Binding PowerSettings}" />
+                        </Border>
+                        <Border IsVisible="{Binding IsTimelineSelected}">
+                            <views:TimelineView DataContext="{Binding Timeline}" />
+                        </Border>
+                        <Border IsVisible="{Binding IsChangeLogSelected}">
+                            <views:ChangeLogView DataContext="{Binding SettingsLog}" />
+                        </Border>
+                        <Border IsVisible="{Binding IsGeneralSelected}">
+                            <views:SettingsView DataContext="{Binding SettingsLog}" />
+                        </Border>
+                    </Grid>
+                </Grid>
+            </Grid>
+        </DockPanel>
+    </Border>
+</Window>
