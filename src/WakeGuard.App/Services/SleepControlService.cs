@@ -233,6 +233,15 @@ public sealed class SleepControlService : IDisposable
         ScheduleImmediateTick();
     }
 
+    public IReadOnlyList<LearnedAdjustment> GetLearnedAdjustments() => _coordinator.GetLearnedAdjustments();
+
+    public async Task<bool> UndoLearnedAdjustmentAsync(string adjustmentId)
+    {
+        var ok = await _coordinator.UndoLearnedAdjustmentAsync(adjustmentId).ConfigureAwait(false);
+        ScheduleImmediateTick();
+        return ok;
+    }
+
     public void ResetHeuristicBaseline()
     {
         _coordinator.ResetHeuristicBaseline();

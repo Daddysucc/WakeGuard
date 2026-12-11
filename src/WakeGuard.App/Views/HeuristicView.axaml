@@ -923,6 +923,48 @@
                             </ItemsControl.ItemTemplate>
                         </ItemsControl>
                     </StackPanel>
+
+                    <!-- Learned From You -->
+                    <StackPanel Spacing="6" IsVisible="{Binding HasLearnedFromYou}">
+                        <Border Classes="divider" />
+                        <TextBlock
+                            Text="Learned From You"
+                            FontSize="12.5"
+                            FontWeight="SemiBold"
+                            Foreground="{DynamicResource TextPrimaryBrush}" />
+                        <TextBlock
+                            Text="What your reactions to sleeps and screen-offs changed. Undo puts back how WakeGuard behaved before (and undoes later changes to the same thing that built on it)."
+                            FontSize="11.5"
+                            TextWrapping="Wrap"
+                            Foreground="{DynamicResource TextMutedBrush}" />
+                        <ItemsControl ItemsSource="{Binding LearnedFromYou}">
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate x:DataType="vm:LearnedAdjustmentRowViewModel">
+                                    <Border Classes="inset" Padding="10,8" Margin="0,0,0,4">
+                                        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                                            <StackPanel Spacing="2">
+                                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                                    <Border Classes="req-tag">
+                                                        <TextBlock Text="{Binding KindText}" FontSize="11" Foreground="{DynamicResource AccentTextBrush}" />
+                                                    </Border>
+                                                    <TextBlock Classes="tnum" Text="{Binding WhenText}" FontSize="11.5" Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center" />
+                                                </StackPanel>
+                                                <TextBlock Text="{Binding Description}" FontSize="11.5" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap" />
+                                            </StackPanel>
+                                            <Button
+                                                Grid.Column="1"
+                                                Content="Undo"
+                                                Theme="{StaticResource SecondaryButton}"
+                                                VerticalAlignment="Center"
+                                                ToolTip.Tip="Put back how WakeGuard behaved before this change"
+                                                Command="{Binding $parent[UserControl].((vm:HeuristicViewModel)DataContext).UndoLearnedAdjustmentCommand}"
+                                                CommandParameter="{Binding Id}" />
+                                        </Grid>
+                                    </Border>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                    </StackPanel>
                 </StackPanel>
             </Border>
 

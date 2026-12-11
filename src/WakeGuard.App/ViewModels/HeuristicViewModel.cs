@@ -139,6 +139,23 @@ public sealed class HeuristicSignalRowViewModel : ObservableObject
     }
 }
 
+/// <summary>One lesson in the "Learned from you" list. Lessons never change once recorded.</summary>
+public sealed class LearnedAdjustmentRowViewModel(LearnedAdjustment adjustment)
+{
+    public string Id => adjustment.Id;
+    public string Description => adjustment.Description + ".";
+    public string WhenText => adjustment.AtUtc.ToLocalTime().ToString("MMM d, h:mm tt");
+    public string KindText => adjustment.Kind switch
+    {
+        LearnedAdjustmentKind.SignalTrust => "Signal trust",
+        LearnedAdjustmentKind.AppCare => "App",
+        LearnedAdjustmentKind.AppSleepPatience => "Wait before sleep",
+        LearnedAdjustmentKind.AppDisplayPatience => "Wait before screen off",
+        LearnedAdjustmentKind.MediaPatience => "Media",
+        _ => adjustment.Kind.ToString()
+    };
+}
+
 public sealed class HeuristicMitigationRowViewModel : ObservableObject
 {
     private TemporaryMitigationRecord _record = null!;
@@ -242,6 +259,8 @@ public sealed partial class HeuristicViewModel : ObservableObject
     public ObservableCollection<HeuristicSignalRowViewModel> SignalRows { get; } = [];
     public ObservableCollection<HeuristicMitigationRowViewModel> ActiveMitigations { get; } = [];
     public ObservableCollection<GhostWakeIncident> RecentGhostWakes { get; } = [];
+    public ObservableCollection<LearnedAdjustmentRowViewModel> LearnedFromYou { get; } = [];
+    [ObservableProperty] private bool _hasLearnedFromYou;
 
     [ObservableProperty] private SleepControlMode _currentMode;
     [ObservableProperty] private string _modeBannerTitle = "Heuristic Auto-Sleep — Inactive";
@@ -450,6 +469,16 @@ public sealed partial class HeuristicViewModel : ObservableObject
         if (await _sleepControl.UndoHeuristicMitigationAsync(mitigationId))
         {
             _showFeedback("Reverted temporary mitigation and restored prior behavior.", false);
+        }
+    }
+
+    [RelayCommand]
+    private async Task UndoLearnedAdjustmentAsync(string? adjustmentId)
+    {
+        if (string.IsNullOrWhiteSpace(adjustmentId)) return;
+        if (await _sleepControl.UndoLearnedAdjustmentAsync(adjustmentId))
+        {
+            _showFeedback("Undid that adjustment: WakeGuard is back to how it behaved before it.", false);
         }
     }
 
@@ -732,6 +761,14 @@ public sealed partial class HeuristicViewModel : ObservableObject
             HasActiveMitigations = false;
             HasRecentGhostWakes = false;
         }
+
+        // Lessons stay listed (and undoable) while Heuristic is paused
+        CollectionSync.Sync(
+            LearnedFromYou, _sleepControl.GetLearnedAdjustments(),
+            a => a.Id, r => r.Id,
+            a => new LearnedAdjustmentRowViewModel(a),
+            (_, _) => { });
+        HasLearnedFromYou = LearnedFromYou.Count > 0;
 
         UpdateHibernateWarningBanner();
         OnPropertyChanged(nameof(HasAnySituationalBanner));

@@ -281,6 +281,38 @@ public sealed class AppCareRecord
     public DateTimeOffset LastUpdatedUtc { get; set; }
 }
 
+/// <summary>What one of your reactions taught Heuristic.</summary>
+public enum LearnedAdjustmentKind
+{
+    SignalTrust,
+    AppCare,
+    AppSleepPatience,
+    AppDisplayPatience,
+    MediaPatience
+}
+
+/// <summary>
+/// One lesson learned from your reactions to sleeps and display-offs, with the state it replaced so it can be undone.
+/// Never changed after it is recorded.
+/// </summary>
+public sealed class LearnedAdjustment
+{
+    public string Id { get; set; } = Guid.NewGuid().ToString("N");
+    public DateTimeOffset AtUtc { get; set; }
+    public LearnedAdjustmentKind Kind { get; set; }
+
+    /// <summary>Signal key, app key, or "media".</summary>
+    public string Subject { get; set; } = string.Empty;
+    public string Description { get; set; } = string.Empty;
+
+    /// <summary>The stored value before the change (multiplier or minutes) and when it was last set.</summary>
+    public double BeforeValue { get; set; }
+    public DateTimeOffset BeforeUpdatedUtc { get; set; }
+
+    /// <summary>For <see cref="LearnedAdjustmentKind.AppCare"/>: the app's evidence before, or null if there was none.</summary>
+    public AppCareRecord? BeforeAppCare { get; set; }
+}
+
 /// <summary>A learned wait before sleep for an absence, from how long absences like it usually last.</summary>
 public sealed record LearnedAwayTarget(
     double TargetMinutes,
@@ -346,6 +378,9 @@ public sealed class HeuristicBaselineState
 
     /// <summary>Per app in front when you left: break lengths and earned patience.</summary>
     public Dictionary<string, AppHabitRecord> AppHabits { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Recent lessons from your reactions, oldest first (capped), each undoable.</summary>
+    public List<LearnedAdjustment> LearnedAdjustments { get; set; } = [];
     public const double RecentDayOfWeekMemoryDays = 14.0;
 
     public void EnsureRoutinesNormalized()
@@ -359,6 +394,7 @@ public sealed class HeuristicBaselineState
         AppHabits ??= new(StringComparer.OrdinalIgnoreCase);
         LearnedAppKinds ??= new(StringComparer.OrdinalIgnoreCase);
         RecurringJobs ??= new(StringComparer.OrdinalIgnoreCase);
+        LearnedAdjustments ??= [];
         RecentDayOfWeekRoutines ??= [];
         while (RecentDayOfWeekRoutines.Count < 7)
         {
@@ -1859,10 +1895,23 @@ public sealed class HeuristicBaselineTracker
         }
         var current = GetAppDisplayPatienceMinutes(key, nowUtc);
         var rec = AppHabit(key, nowUtc);
+        var (beforeValue, beforeUtc) = (rec.DisplayPatienceMinutes, rec.DisplayPatienceUpdatedUtc);
         rec.DisplayPatienceMinutes = premature
             ? Math.Min(MaxAppDisplayPatienceMinutes, current + AppDisplayPatienceStepMinutes)
             : Math.Max(0.0, current - AppDisplayPatienceStepMinutes * 0.2);
         rec.DisplayPatienceUpdatedUtc = nowUtc;
+        if (premature && rec.DisplayPatienceMinutes > current)
+        {
+            NoteLearned(new LearnedAdjustment
+            {
+                AtUtc = nowUtc,
+                Kind = LearnedAdjustmentKind.AppDisplayPatience,
+                Subject = key,
+                Description = $"You woke the screen right after it turned off with {key} in front: it now stays on {rec.DisplayPatienceMinutes:0.#}m longer with {key} in front",
+                BeforeValue = beforeValue,
+                BeforeUpdatedUtc = beforeUtc
+            });
+        }
         return rec.DisplayPatienceMinutes;
     }
 
@@ -1879,10 +1928,23 @@ public sealed class HeuristicBaselineTracker
         }
         var current = GetAppPatienceMinutes(key, nowUtc);
         var rec = AppHabit(key, nowUtc);
+        var (beforeValue, beforeUtc) = (rec.PatienceMinutes, rec.PatienceUpdatedUtc);
         rec.PatienceMinutes = cameStraightBack
             ? Math.Min(MaxAppPatienceMinutes, current + AppPatienceStepMinutes)
             : Math.Max(0.0, current - AppPatienceStepMinutes * 0.25);
         rec.PatienceUpdatedUtc = nowUtc;
+        if (cameStraightBack && rec.PatienceMinutes > current)
+        {
+            NoteLearned(new LearnedAdjustment
+            {
+                AtUtc = nowUtc,
+                Kind = LearnedAdjustmentKind.AppSleepPatience,
+                Subject = key,
+                Description = $"You came straight back after a sleep with {key} in front: waiting {rec.PatienceMinutes:0.#}m longer when you leave {key} in front",
+                BeforeValue = beforeValue,
+                BeforeUpdatedUtc = beforeUtc
+            });
+        }
         return rec.PatienceMinutes;
     }
 
@@ -2008,9 +2070,23 @@ public sealed class HeuristicBaselineTracker
     /// <summary>You objected to a media cutoff (a long movie, a long playlist): wait longer from now on. Returns the new extra wait.</summary>
     public double AddMediaPatience(DateTimeOffset nowUtc)
     {
-        _state.MediaPatienceMinutes = Math.Min(MaxMediaPatienceMinutes, GetMediaPatienceMinutes(nowUtc) + MediaPatienceStepMinutes);
+        var (beforeValue, beforeUtc) = (_state.MediaPatienceMinutes, _state.MediaPatienceUpdatedUtc);
+        var current = GetMediaPatienceMinutes(nowUtc);
+        _state.MediaPatienceMinutes = Math.Min(MaxMediaPatienceMinutes, current + MediaPatienceStepMinutes);
         _state.MediaPatienceUpdatedUtc = nowUtc;
         _state.LastSavedUtc = nowUtc;
+        if (_state.MediaPatienceMinutes > current)
+        {
+            NoteLearned(new LearnedAdjustment
+            {
+                AtUtc = nowUtc,
+                Kind = LearnedAdjustmentKind.MediaPatience,
+                Subject = "media",
+                Description = $"You objected to sleeping with media left playing: waiting +{_state.MediaPatienceMinutes:0}m longer before media stops holding the PC awake",
+                BeforeValue = beforeValue,
+                BeforeUpdatedUtc = beforeUtc
+            });
+        }
         return _state.MediaPatienceMinutes;
     }
 
@@ -2077,6 +2153,7 @@ public sealed class HeuristicBaselineTracker
         foreach (var (key, activity) in known)
         {
             var rec = GetRecord(key);
+            var (storedBefore, storedBeforeUtc) = (rec.FeedbackMultiplier, rec.LastFeedbackUtc);
             var before = RelaxedFeedbackMultiplier(rec, nowUtc);
             var share = peak > 0 ? Math.Clamp(Math.Max(0.0, activity) / peak, MinFeedbackShare, 1.0) : 1.0;
 
@@ -2086,11 +2163,21 @@ public sealed class HeuristicBaselineTracker
                 MaxFeedbackMultiplier);
             rec.LastFeedbackUtc = nowUtc;
 
-            if (Math.Abs(Math.Round(rec.FeedbackMultiplier, 1) - Math.Round(before, 1)) >= 0.1)
+            if (Math.Abs(Math.Round(rec.FeedbackMultiplier, 1) - Math.Round(before, 1)) >= 0.1 - 1e-9)
             {
-                notes.Add(cared
+                var note = cared
                     ? $"Trusting {key} activity more (×{rec.FeedbackMultiplier:0.00}): it was busy when you objected to a sleep"
-                    : $"Trusting {key} activity less (×{rec.FeedbackMultiplier:0.00}): it was busy during sleeps nobody minded");
+                    : $"Trusting {key} activity less (×{rec.FeedbackMultiplier:0.00}): it was busy during sleeps nobody minded";
+                notes.Add(note);
+                NoteLearned(new LearnedAdjustment
+                {
+                    AtUtc = nowUtc,
+                    Kind = LearnedAdjustmentKind.SignalTrust,
+                    Subject = key,
+                    Description = note,
+                    BeforeValue = storedBefore,
+                    BeforeUpdatedUtc = storedBeforeUtc
+                });
             }
         }
         _state.LastSavedUtc = nowUtc;
@@ -2138,10 +2225,15 @@ public sealed class HeuristicBaselineTracker
         var changed = new List<string>();
         foreach (var app in apps.Select(AppKey).Where(a => a.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase))
         {
+            AppCareRecord? stored = null;
             if (!_state.AppCare.TryGetValue(app, out var rec))
             {
                 rec = new AppCareRecord { LastUpdatedUtc = nowUtc };
                 _state.AppCare[app] = rec;
+            }
+            else
+            {
+                stored = CopyAppCare(rec);
             }
 
             var before = Verdict(rec);
@@ -2159,10 +2251,129 @@ public sealed class HeuristicBaselineTracker
 
             if (cared) rec.Care += 1.0;
             else rec.Ignore += 0.5;
-            if (Verdict(rec) != before) changed.Add(app);
+            if (Verdict(rec) != before)
+            {
+                changed.Add(app);
+                NoteLearned(new LearnedAdjustment
+                {
+                    AtUtc = nowUtc,
+                    Kind = LearnedAdjustmentKind.AppCare,
+                    Subject = app,
+                    Description = DescribeAppCare(app, Verdict(rec)),
+                    BeforeAppCare = stored
+                });
+            }
         }
         _state.LastSavedUtc = nowUtc;
         return changed;
+    }
+
+    private static AppCareRecord CopyAppCare(AppCareRecord r) => new()
+    {
+        Care = r.Care,
+        Ignore = r.Ignore,
+        Contradictions = r.Contradictions,
+        LastUpdatedUtc = r.LastUpdatedUtc
+    };
+
+    // ------------------------------------------------------------------------------------------------------------
+    // Learned from you: lessons from your reactions, each undoable
+    // ------------------------------------------------------------------------------------------------------------
+
+    public const int MaxLearnedAdjustments = 40;
+
+    // Guards the lesson list, which the UI reads while the sleep loop adds to it
+    private readonly object _learnedGate = new();
+
+    private void NoteLearned(LearnedAdjustment adjustment)
+    {
+        lock (_learnedGate)
+        {
+            _state.LearnedAdjustments ??= [];
+            var list = _state.LearnedAdjustments;
+            list.Add(adjustment);
+            if (list.Count > MaxLearnedAdjustments)
+            {
+                list.RemoveRange(0, list.Count - MaxLearnedAdjustments);
+            }
+        }
+    }
+
+    /// <summary>Recent lessons learned from your reactions, newest first.</summary>
+    public IReadOnlyList<LearnedAdjustment> GetLearnedAdjustments()
+    {
+        lock (_learnedGate)
+        {
+            var list = _state.LearnedAdjustments ?? [];
+            return Enumerable.Reverse(list).ToList();
+        }
+    }
+
+    /// <summary>
+    /// Undoes a lesson: puts back what it replaced. Later lessons about the same thing were built on it, so they are
+    /// undone with it. Returns the lessons removed (the requested one first), or an empty list if it is no longer listed.
+    /// </summary>
+    public IReadOnlyList<LearnedAdjustment> UndoLearnedAdjustment(string id, DateTimeOffset nowUtc)
+    {
+        List<LearnedAdjustment> undone;
+        LearnedAdjustment target;
+        lock (_learnedGate)
+        {
+            var list = _state.LearnedAdjustments ?? [];
+            var idx = list.FindIndex(a => string.Equals(a.Id, id, StringComparison.OrdinalIgnoreCase));
+            if (idx < 0)
+            {
+                return [];
+            }
+            target = list[idx];
+            undone = list
+                .Skip(idx)
+                .Where(a => a.Kind == target.Kind && string.Equals(a.Subject, target.Subject, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            list.RemoveAll(undone.Contains);
+        }
+
+        switch (target.Kind)
+        {
+            case LearnedAdjustmentKind.SignalTrust:
+                if (BoundsByKey.ContainsKey(target.Subject))
+                {
+                    var rec = GetRecord(target.Subject);
+                    rec.FeedbackMultiplier = target.BeforeValue;
+                    rec.LastFeedbackUtc = target.BeforeUpdatedUtc;
+                }
+                break;
+            case LearnedAdjustmentKind.AppCare:
+                if (target.BeforeAppCare is { } care)
+                {
+                    _state.AppCare[target.Subject] = CopyAppCare(care);
+                }
+                else
+                {
+                    _state.AppCare.Remove(target.Subject);
+                }
+                break;
+            case LearnedAdjustmentKind.AppSleepPatience:
+                if (_state.AppHabits.TryGetValue(target.Subject, out var sleepHabit))
+                {
+                    sleepHabit.PatienceMinutes = target.BeforeValue;
+                    sleepHabit.PatienceUpdatedUtc = target.BeforeUpdatedUtc;
+                }
+                break;
+            case LearnedAdjustmentKind.AppDisplayPatience:
+                if (_state.AppHabits.TryGetValue(target.Subject, out var displayHabit))
+                {
+                    displayHabit.DisplayPatienceMinutes = target.BeforeValue;
+                    displayHabit.DisplayPatienceUpdatedUtc = target.BeforeUpdatedUtc;
+                }
+                break;
+            case LearnedAdjustmentKind.MediaPatience:
+                _state.MediaPatienceMinutes = target.BeforeValue;
+                _state.MediaPatienceUpdatedUtc = target.BeforeUpdatedUtc;
+                break;
+        }
+        _state.LastSavedUtc = nowUtc;
+        return undone;
     }
 
     public AppCareVerdict GetAppCare(string? nameOrPath)

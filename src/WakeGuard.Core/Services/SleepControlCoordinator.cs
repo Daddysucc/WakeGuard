@@ -388,6 +388,48 @@ public sealed class SleepControlCoordinator : IDisposable
             nowUtc: now);
     }
 
+    /// <summary>Recent lessons Heuristic learned from your reactions, newest first.</summary>
+    public IReadOnlyList<LearnedAdjustment> GetLearnedAdjustments() => _baselineTracker.GetLearnedAdjustments();
+
+    /// <summary>Undoes a learned lesson (and later lessons about the same thing that built on it).</summary>
+    public async Task<bool> UndoLearnedAdjustmentAsync(string adjustmentId, DateTimeOffset? nowOverrideUtc = null)
+    {
+        var now = nowOverrideUtc ?? DateTimeOffset.UtcNow;
+        IReadOnlyList<LearnedAdjustment> undone;
+        // The sleep loop changes the same learned state on every tick: undo between ticks
+        await _tickLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            undone = _baselineTracker.UndoLearnedAdjustment(adjustmentId, now);
+            if (undone.Count == 0)
+            {
+                return false;
+            }
+            _configStore.SaveHeuristicBaseline(_baselineTracker.State, now);
+            _lastBaselinePersistUtc = now;
+        }
+        finally
+        {
+            _tickLock.Release();
+        }
+
+        var first = undone[0];
+        AppendLog(
+            ChangeActionType.HeuristicAdapted,
+            target: $"Undid a learned adjustment ({first.Subject})",
+            prev: first.Description,
+            next: "Undone by you",
+            cmd: null,
+            exitCode: null,
+            succeeded: true,
+            err: undone.Count > 1
+                ? $"Also undid {undone.Count - 1} later adjustment(s) about {first.Subject} that built on it."
+                : null,
+            initiator: ChangeInitiator.User,
+            nowUtc: now);
+        return true;
+    }
+
     public void ResetHeuristicBaseline(DateTimeOffset? nowOverrideUtc = null)
     {
         var now = nowOverrideUtc ?? DateTimeOffset.UtcNow;
