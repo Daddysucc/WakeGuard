@@ -406,7 +406,7 @@ public sealed class HeuristicAutoSleepEvaluator
         var routineQuietMinutes = baseQuietMinutes;
         if (config.EnableAdaptiveRoutineLearning && !hasCustomQuiet && !lowBatteryOverride && !_ghostWakeFastSleepActive)
         {
-            var routine = _tracker.EvaluateRoutineForHour(nowUtc.ToLocalTime().Hour);
+            var routine = _tracker.EvaluateRoutine(nowUtc);
             routineBand = routine.Band;
             if (routine.Band == LearnedRoutineBand.PeakActive)
             {
@@ -1622,7 +1622,7 @@ public sealed class HeuristicAutoSleepEvaluator
                 : _ghostWakeFastSleepActive
                     ? $"Fast re-sleep after ghost wake — {KeepAwakeRuleEvaluator.FormatTimeSpanCompact(effectiveQuiet)} / {KeepAwakeRuleEvaluator.FormatTimeSpanCompact(quietTarget)} until {config.SleepAction}."
                     : isWarmingUp
-                        ? $"Warming up baseline ({baselineMaturityPercent}%) — quiet for {KeepAwakeRuleEvaluator.FormatTimeSpanCompact(effectiveQuiet)} / {KeepAwakeRuleEvaluator.FormatTimeSpanCompact(quietTarget)}{prunedSuffix}."
+                        ? $"Quiet for {KeepAwakeRuleEvaluator.FormatTimeSpanCompact(effectiveQuiet)} / {KeepAwakeRuleEvaluator.FormatTimeSpanCompact(quietTarget)} until {config.SleepAction} (still learning this PC's quiet levels){prunedSuffix}."
                         : $"Quiet window: {KeepAwakeRuleEvaluator.FormatTimeSpanCompact(effectiveQuiet)} / {KeepAwakeRuleEvaluator.FormatTimeSpanCompact(quietTarget)} until {config.SleepAction}{prunedSuffix}{ghostSuffix}.";
 
         var quietContextLabel = pendingWakelock is not null
@@ -1947,14 +1947,13 @@ public sealed class HeuristicAutoSleepEvaluator
             ? 0.0
             : Math.Clamp((smoothedValue - rec.UpperP85) / denom, 0.0, 2.5);
 
-        // Check Pruned BEFORE WarmingUp so a pruned signal never hides behind "Warming Up" while weight = 0
+        // No separate warm-up status: a signal counts from its first reading, and its quiet floor simply firms up
+        // as confidence grows (noted in the reason text while it is still low).
         var status = rec.IsPruned
             ? SignalReliabilityStatus.Pruned
-            : isWarmingUp
-                ? SignalReliabilityStatus.WarmingUp
-                : rec.ReliabilityWeight < _tracker.GetNominalWeight(key) * 0.9
-                    ? SignalReliabilityStatus.DownWeighted
-                    : SignalReliabilityStatus.Active;
+            : rec.ReliabilityWeight < _tracker.GetNominalWeight(key) * 0.9
+                ? SignalReliabilityStatus.DownWeighted
+                : SignalReliabilityStatus.Active;
 
         var surgeThreshold = _tracker.ComputePrunedSurgeThreshold(key, marginMult, PrunedRelativeSurgeMultiplier);
         var isRelativeSurge = rec.IsPruned && smoothedValue >= surgeThreshold;
@@ -1976,8 +1975,8 @@ public sealed class HeuristicAutoSleepEvaluator
         else
         {
             var workPart = workAvgText is not null ? $" · Work {workAvgText}" : string.Empty;
-            var quietPart = isWarmingUp && rec.QuietSampleMinutes < 20.0
-                ? $" · {rec.QuietSampleMinutes:F0}/20m quiet"
+            var quietPart = HeuristicBaselineTracker.LearningConfidence(rec.QuietSampleMinutes) < 0.5
+                ? " · learning quiet level"
                 : string.Empty;
             reasonText = $"45s avg {smoothedReadingText}{workPart}{quietPart}";
         }

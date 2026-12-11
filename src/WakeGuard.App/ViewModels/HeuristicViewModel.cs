@@ -30,7 +30,7 @@ public sealed class HeuristicSignalRowViewModel : ObservableObject
     public string ScoreText => Score.IsRelativeSurge ? $"{Score.ActivityScore:F2}*" : $"{Score.ActivityScore:F2}";
     public string StatusText => Score.Status switch
     {
-        SignalReliabilityStatus.WarmingUp => "Warming Up",
+        SignalReliabilityStatus.WarmingUp => "Learning",
         SignalReliabilityStatus.Active => "Active",
         SignalReliabilityStatus.DownWeighted => "Down-Weighted",
         SignalReliabilityStatus.Pruned => "Pruned (Noisy)",
@@ -41,15 +41,6 @@ public sealed class HeuristicSignalRowViewModel : ObservableObject
     {
         get
         {
-            if (Score.Status == SignalReliabilityStatus.WarmingUp)
-            {
-                var pct = Math.Clamp(
-                    (int)Math.Round(Score.QuietSampleMinutes / Math.Max(1.0, Score.QuietTargetMinutes) * 100.0),
-                    0,
-                    99);
-                return pct > 0 ? $"Warm {pct}%" : "Warming";
-            }
-
             return Score.Status switch
             {
                 SignalReliabilityStatus.Active => "Active",
@@ -77,7 +68,7 @@ public sealed class HeuristicSignalRowViewModel : ObservableObject
             {
                 sb.AppendLine($"Hold Edge: {Score.EffectiveThresholdText} · Weight: {WeightText} · Score: {ScoreText}");
             }
-            sb.AppendLine($"Quiet Baseline: {Score.QuietSampleMinutes:F1} / {Score.QuietTargetMinutes:F0} min (learns after 5m idle; saved across reboots)");
+            sb.AppendLine($"Quiet Baseline: learned from {Score.QuietSampleMinutes:F0} min idle, {HeuristicBaselineTracker.LearningConfidence(Score.QuietSampleMinutes) * 100:F0}% confidence (keeps adapting; saved across reboots)");
             if (Score.WorkSampleMinutes >= 1.0 && !string.IsNullOrWhiteSpace(Score.WorkAverageText))
             {
                 sb.AppendLine($"Active Work Highs: {Score.WorkAverageText} typical ({Score.WorkSampleMinutes:F0}m active observed)");
@@ -593,21 +584,15 @@ public sealed partial class HeuristicViewModel : ObservableObject
             ModeBannerSubtitle = eval.PlainEnglishSummary;
             BaselineMaturityPercent = eval.BaselineMaturityPercent;
             BaselineStatusText = eval.IsWarmingUp
-                ? $"Warming up baseline ({eval.BaselineMaturityPercent}%) — using conservative defaults"
-                : $"Adapted rolling quiet baseline ({eval.BaselineMaturityPercent}%)";
-            BaselineHeadlineText = eval.IsWarmingUp
-                ? $"Warming up ({eval.BaselineMaturityPercent}%)"
-                : $"Adapted ({eval.BaselineMaturityPercent}%)";
-            BaselineDetailText = eval.IsWarmingUp
-                ? (eval.IsLearningQuietBaselineNow
-                    ? $"Learning quiet floor now · {eval.ActivityContextLabel}"
-                    : "Learns after 5m idle · Saved across reboots")
-                : $"Rolling baseline (saved) · {eval.ActivityContextLabel}";
-            SignalHealthSubtitleText = eval.IsWarmingUp
-                ? (eval.IsLearningQuietBaselineNow
-                    ? "Learning quiet floor from idle telemetry now (saved across reboots) · Noisy signals auto-prune."
-                    : "Quiet floor learns after 5m idle (saved across reboots) · Active work highs & routine learning now.")
-                : "Rolling quiet baseline adapted (saved across reboots) · Noisy signals auto-prune.";
+                ? "Still learning this PC's quiet levels — adapts quickly at first, then keeps adjusting"
+                : "Tuned to this PC's quiet levels — keeps adjusting as your background load changes";
+            BaselineHeadlineText = eval.IsWarmingUp ? "Learning your PC" : "Tuned to your PC";
+            BaselineDetailText = eval.IsLearningQuietBaselineNow
+                ? $"Learning quiet levels now · {eval.ActivityContextLabel}"
+                : $"Learns whenever the PC sits idle · {eval.ActivityContextLabel}";
+            SignalHealthSubtitleText = eval.IsLearningQuietBaselineNow
+                ? "Learning quiet levels from idle telemetry now (saved across reboots) · Noisy signals auto-prune."
+                : "Quiet levels learn whenever the PC sits idle (saved across reboots) · Noisy signals auto-prune.";
             CompositeScoreText = $"{eval.CompositeWorkScore:F2} (hold ≥ {eval.HoldThreshold:F2} / release ≤ {eval.ReleaseThreshold:F2})";
             CompositeScoreValueText = $"{eval.CompositeWorkScore:F2}";
             CompositeThresholdsText = $"Hold ≥ {eval.HoldThreshold:F2} · Release ≤ {eval.ReleaseThreshold:F2}";
@@ -677,9 +662,9 @@ public sealed partial class HeuristicViewModel : ObservableObject
                 ? "Heuristic Auto-Sleep Disarmed (Monitor Only)"
                 : $"Paused — {live.Mode} Mode Is Active";
             ModeBannerSubtitle = "Activating Heuristic Auto-Sleep automatically turns off manual Keep Awake and Auto-Sleep Guard rules so modes never overlap.";
-            BaselineHeadlineText = $"Baseline ({BaselineMaturityPercent}%)";
+            BaselineHeadlineText = "Paused";
             BaselineDetailText = "Paused while another mode is active";
-            SignalHealthSubtitleText = "Quiet floor learns after 5m idle (saved across reboots) · Noisy signals auto-prune.";
+            SignalHealthSubtitleText = "Quiet levels learn whenever the PC sits idle (saved across reboots) · Noisy signals auto-prune.";
             CompositeScoreValueText = "—";
             CompositeThresholdsText = "Paused";
             QuietWindowText = "Inactive";

@@ -97,7 +97,7 @@ public static class SleepControlTechnicalDetailsFormatter
             sb.AppendLine($"Custom Quiet Mins:  AC={(settings.Heuristic.CustomQuietMinutesAc > 0 ? $"{settings.Heuristic.CustomQuietMinutesAc}m" : "Profile")} | Battery={(settings.Heuristic.CustomQuietMinutesBattery > 0 ? $"{settings.Heuristic.CustomQuietMinutesBattery}m" : "Profile")}");
         }
         sb.AppendLine($"Execution State:    {executionStateSummary}");
-        sb.AppendLine($"Baseline Maturity:  {(eval is not null ? eval.BaselineMaturityPercent : tracker.GetBaselineMaturityPercent())}% ({(eval is not null ? (eval.IsWarmingUp ? "Warming up with conservative defaults" : "Adapted rolling quiet floor") : (tracker.IsWarmingUp ? "Warming up with conservative defaults" : "Adapted rolling quiet floor"))})");
+        sb.AppendLine($"Baseline Maturity:  {(eval is not null ? eval.BaselineMaturityPercent : tracker.GetBaselineMaturityPercent())}% ({(eval is not null ? (eval.IsWarmingUp ? "Still learning; adapts quickly at first" : "Tuned; keeps adapting slowly") : (tracker.IsWarmingUp ? "Still learning; adapts quickly at first" : "Tuned; keeps adapting slowly"))})");
         sb.AppendLine($"Display Options:    AllowDisplayOffDuringWork={settings.Heuristic.AllowDisplayOffDuringBackgroundWork}, DimBeforeSleep={settings.Heuristic.TurnOffDisplaysBeforeSleep}");
         sb.AppendLine($"Sleep Action:       {settings.Heuristic.SleepAction} (warning {settings.Heuristic.PreSleepWarningSeconds}s, low-battery={settings.Heuristic.LowBatteryForceSleepPercent}%)");
         sb.AppendLine($"Power Capabilities: Hibernate={(hibernateAvailable ? "Available" : "Disabled (no hiberfil.sys)")} | Standby={(isModernStandbyS0ix ? "Modern Standby (S0ix)" : "Classic Sleep (S3)")}");

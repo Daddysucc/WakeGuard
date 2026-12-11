@@ -102,8 +102,8 @@
                                 Spacing="4"
                                 VerticalAlignment="Center"
                                 Background="Transparent"
-                                ToolTip.Tip="Progress toward learning your PC's rolling quiet baseline floors from idle samples.">
-                                <TextBlock Text="BASELINE MATURITY" FontSize="10.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" />
+                                ToolTip.Tip="WakeGuard learns your PC's normal idle levels for CPU, GPU, network and disk whenever it sits idle, and keeps adjusting them over time. Nothing to complete: it works from the start.">
+                                <TextBlock Text="QUIET BASELINE" FontSize="10.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" />
                                 <TextBlock
                                     Classes="tnum"
                                     Text="{Binding BaselineHeadlineText}"
@@ -115,15 +115,6 @@
                                     FontSize="11.5"
                                     Foreground="{DynamicResource TextMutedBrush}"
                                     TextWrapping="Wrap" />
-                                <ProgressBar
-                                    Minimum="0"
-                                    Maximum="100"
-                                    Value="{Binding BaselineMaturityPercent}"
-                                    MinHeight="4"
-                                    Height="4"
-                                    Margin="0,3,0,0"
-                                    Foreground="{DynamicResource AccentBrush}"
-                                    Background="{DynamicResource CardBrush}" />
                             </StackPanel>
 
                             <Border Grid.Column="1" Classes="v-divider" Margin="14,2" />

@@ -316,26 +316,28 @@ public sealed class StartupSmokeTests(AvaloniaHeadlessFixture fx) : IClassFixtur
     }
 
     [Fact]
-    public void HeuristicSignalRowViewModel_FormatsWarmingPercentageAndLearningToolTip()
+    public void HeuristicSignalRowViewModel_ShowsLearningConfidence_WithoutAProgressTarget()
     {
-        var warmingZero = new HeuristicSignalRowViewModel
+        var fresh = new HeuristicSignalRowViewModel
         {
             Score = new HeuristicSignalScore(
                 "Cpu", "CPU", "9.5%", "floor 2.0% (edge 6.0%)", 0.75, 1.0, 0.75,
-                SignalReliabilityStatus.WarmingUp, false, "45s avg 11.4% · Work 11.0% · 0/20m quiet",
+                SignalReliabilityStatus.Active, false, "45s avg 11.4% · Work 11.0% · learning quiet level",
                 QuietSampleMinutes: 0, QuietTargetMinutes: 20.0, WorkSampleMinutes: 12.0,
                 WorkAverageText: "11.0%", EffectiveThresholdText: "13.2%")
         };
-        Assert.Equal("Warming", warmingZero.ShortStatusText);
-        Assert.Contains("0.0 / 20 min", warmingZero.RowToolTipText, StringComparison.Ordinal);
-        Assert.Contains("11.0%", warmingZero.RowToolTipText, StringComparison.Ordinal);
-        Assert.Contains("13.2%", warmingZero.RowToolTipText, StringComparison.Ordinal);
+        // No "Warm NN%" bar to fill: a learning signal is simply Active, with its confidence in the tooltip.
+        Assert.Equal("Active", fresh.ShortStatusText);
+        Assert.Contains("0% confidence", fresh.RowToolTipText, StringComparison.Ordinal);
+        Assert.DoesNotContain("/ 20 min", fresh.RowToolTipText, StringComparison.Ordinal);
+        Assert.Contains("11.0%", fresh.RowToolTipText, StringComparison.Ordinal);
+        Assert.Contains("13.2%", fresh.RowToolTipText, StringComparison.Ordinal);
 
-        var warmingPartial = new HeuristicSignalRowViewModel
+        var partial = new HeuristicSignalRowViewModel
         {
-            Score = warmingZero.Score with { QuietSampleMinutes = 9.0 }
+            Score = fresh.Score with { QuietSampleMinutes = 20.0 }
         };
-        Assert.Equal("Warm 45%", warmingPartial.ShortStatusText);
+        Assert.Contains("95% confidence", partial.RowToolTipText, StringComparison.Ordinal);
     }
 
     [Fact]

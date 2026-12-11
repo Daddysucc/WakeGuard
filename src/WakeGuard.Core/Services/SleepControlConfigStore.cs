@@ -116,8 +116,7 @@ public sealed class SleepControlConfigStore
             }
 
             parsed.Signals = new Dictionary<string, SignalBaselineRecord>(parsed.Signals, StringComparer.OrdinalIgnoreCase);
-            parsed.Routine ??= new HourlyUsageProfile();
-            parsed.Routine.EnsureNormalized();
+            parsed.EnsureRoutinesNormalized();
             return parsed;
         }
         catch

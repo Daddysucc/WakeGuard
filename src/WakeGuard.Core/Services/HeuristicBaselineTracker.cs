@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using WakeGuard.Core.Models;
 
 namespace WakeGuard.Core.Services;
@@ -43,6 +44,13 @@ public sealed class HourlyUsageProfile
     public double[] HourlyCancelWeight { get; set; } = new double[24];
     public DateTimeOffset LastDecayUtc { get; set; }
 
+    /// <summary>
+    /// Time constant of the routine's fading memory. A single weekday's profile only gets new data once a week, so it
+    /// keeps a longer memory than the all-days and weekday/weekend profiles. Set on load, not persisted.
+    /// </summary>
+    [JsonIgnore]
+    public double MemoryDays { get; set; } = 14.0;
+
     public void EnsureNormalized()
     {
         if (HourlyActiveMinutes is null || HourlyActiveMinutes.Length != 24)
@@ -69,7 +77,50 @@ public sealed class HourlyUsageProfile
 public sealed class HeuristicBaselineState
 {
     public Dictionary<string, SignalBaselineRecord> Signals { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>All days combined: the fallback while a day type is still thin on data.</summary>
     public HourlyUsageProfile Routine { get; set; } = new();
+    public HourlyUsageProfile WeekdayRoutine { get; set; } = new();
+    public HourlyUsageProfile WeekendRoutine { get; set; } = new();
+
+    /// <summary>One profile per <see cref="DayOfWeek"/> (index 0 = Sunday), the most specific routine layer.</summary>
+    public List<HourlyUsageProfile> DayOfWeekRoutines { get; set; } = [];
+
+    public void EnsureRoutinesNormalized()
+    {
+        Routine ??= new HourlyUsageProfile();
+        Routine.EnsureNormalized();
+        WeekdayRoutine ??= new HourlyUsageProfile();
+        WeekdayRoutine.EnsureNormalized();
+        WeekendRoutine ??= new HourlyUsageProfile();
+        WeekendRoutine.EnsureNormalized();
+        DayOfWeekRoutines ??= [];
+        while (DayOfWeekRoutines.Count < 7)
+        {
+            DayOfWeekRoutines.Add(new HourlyUsageProfile());
+        }
+        if (DayOfWeekRoutines.Count > 7)
+        {
+            DayOfWeekRoutines.RemoveRange(7, DayOfWeekRoutines.Count - 7);
+        }
+        for (var i = 0; i < 7; i++)
+        {
+            DayOfWeekRoutines[i] ??= new HourlyUsageProfile();
+            DayOfWeekRoutines[i].EnsureNormalized();
+            DayOfWeekRoutines[i].MemoryDays = 42.0;
+        }
+    }
+
+    public IEnumerable<HourlyUsageProfile> AllRoutines()
+    {
+        EnsureRoutinesNormalized();
+        yield return Routine;
+        yield return WeekdayRoutine;
+        yield return WeekendRoutine;
+        foreach (var d in DayOfWeekRoutines)
+        {
+            yield return d;
+        }
+    }
     public DateTimeOffset CreatedUtc { get; set; }
     public DateTimeOffset LastSavedUtc { get; set; }
 }
@@ -107,8 +158,21 @@ public sealed class HeuristicBaselineTracker
         [KeyDiskIo] = new(1.0, 3.5, 1.0, 0.75, 0.2, 15.0, 1.0, 30.0, 0.2, 10.0, 5_000.0, 25.0)
     };
 
-    private const double WarmupMinutesTarget = 20.0;
+    /// <summary>
+    /// Quiet-floor confidence grows smoothly with observed quiet time: ~50% after 5 min, ~95% after 20 min.
+    /// There is no fixed warm-up period to complete; learning simply slows as evidence accumulates.
+    /// </summary>
+    private const double ConfidenceTauMinutes = 6.6;
+    private const double MinLearningTauMinutes = 8.0;
+    private const double MaxLearningTauMinutes = 600.0;
+    private const double EarlyLearningTolerance = 0.35;
     private const double WorkWarmupMinutesTarget = 15.0;
+
+    /// <summary>Minutes of observation (over an hour and its neighbours) for a day type's own routine to be fully trusted.</summary>
+    private const double DayTypeTrustMinutes = 180.0;
+
+    /// <summary>Same, for a single day of the week; it fills ~5x slower than "weekday", so it asks for less.</summary>
+    private const double DayOfWeekTrustMinutes = 120.0;
     private const double PruneThresholdWeight = 0.25;
     private const double RecoveryThresholdWeight = 0.45;
 
@@ -126,12 +190,15 @@ public sealed class HeuristicBaselineTracker
     {
         _state = initialState ?? CreateDefaultState(nowUtc ?? DateTimeOffset.UtcNow);
         _state.Signals.Remove("RamChurn");
-        _state.Routine ??= new HourlyUsageProfile();
-        _state.Routine.EnsureNormalized();
+        _state.EnsureRoutinesNormalized();
         EnsureAllSignalsPresent(nowUtc ?? DateTimeOffset.UtcNow);
     }
 
     public HeuristicBaselineState State => _state;
+
+    /// <summary>How much a signal's learned quiet floor can be trusted, 0..1, from the quiet time observed so far.</summary>
+    public static double LearningConfidence(double quietSampleMinutes) =>
+        quietSampleMinutes <= 0 ? 0.0 : 1.0 - Math.Exp(-quietSampleMinutes / ConfidenceTauMinutes);
 
     public bool IsWarmingUp => GetBaselineMaturityPercent() < 100;
 
@@ -157,8 +224,8 @@ public sealed class HeuristicBaselineTracker
         // cannot hold the user's baseline maturity below 100% indefinitely.
         var nonPruned = keys.Where(k => !GetRecord(k).IsPruned).ToArray();
         var targetKeys = nonPruned.Length > 0 ? nonPruned : keys;
-        var avgMinutes = targetKeys.Average(k => Math.Min(WarmupMinutesTarget, GetRecord(k).QuietSampleMinutes));
-        return Math.Clamp((int)Math.Round(avgMinutes / WarmupMinutesTarget * 100.0), 0, 100);
+        var confidence = targetKeys.Average(k => LearningConfidence(GetRecord(k).QuietSampleMinutes));
+        return confidence >= 0.95 ? 100 : Math.Clamp((int)Math.Floor(confidence * 100.0), 0, 99);
     }
 
     public void Reset(DateTimeOffset nowUtc)
@@ -205,9 +272,12 @@ public sealed class HeuristicBaselineTracker
 
         var effectiveThreshold = ComputeEffectiveThreshold(signalKey, quietFloorMarginMultiplier);
         var calmCeiling = Math.Max(rec.UpperP85 * 1.1, effectiveThreshold * 0.72);
-        var inWarmup = rec.QuietSampleMinutes < WarmupMinutesTarget;
-        var warmupCeiling = Math.Min(bounds.MaxP50, effectiveThreshold * 1.35);
-        var isWithinCalmLearnBand = rawValue <= effectiveThreshold || (inWarmup && rawValue <= warmupCeiling);
+        // Early on the floor may still sit below this PC's true idle level, so readings a little above the threshold
+        // are still learned from (and not counted as noise). That allowance fades smoothly as confidence grows.
+        var confidence = LearningConfidence(rec.QuietSampleMinutes);
+        var tolerance = EarlyLearningTolerance * (1.0 - confidence);
+        var learnCeiling = Math.Max(effectiveThreshold, Math.Min(bounds.MaxP50, effectiveThreshold * (1.0 + tolerance)));
+        var isWithinCalmLearnBand = rawValue <= learnCeiling;
 
         // 1. Update rolling quiet floor only when NOT corroborated by real multi-signal work
         //    and value is within calm band (prevents erratic noise from inflating floor before pruning,
@@ -216,10 +286,10 @@ public sealed class HeuristicBaselineTracker
         {
             rec.QuietSampleMinutes += dt;
 
-            // Sample-time decay (~10h quiet observation half-life once matured; fast initial fit during warm-up)
-            var alpha = inWarmup
-                ? 1.0 - Math.Exp(-dt / 8.0)
-                : 1.0 - Math.Exp(-dt / 600.0);
+            // Running-average style learning: the time constant grows with the evidence already gathered (fast first fit,
+            // then steadier), up to a ~10h memory so the floor keeps tracking slow changes in this PC's background load.
+            var learningTau = Math.Clamp(MinLearningTauMinutes + rec.QuietSampleMinutes, MinLearningTauMinutes, MaxLearningTauMinutes);
+            var alpha = 1.0 - Math.Exp(-dt / learningTau);
 
             // Winsorize outlier before updating median so a brief spike cannot yank the floor up
             var maxWinsorized = rec.MedianP50 + Math.Max(rec.MadSpread * 3.0, rec.MedianP50 * 0.6 + bounds.DefaultMad);
@@ -256,7 +326,7 @@ public sealed class HeuristicBaselineTracker
         }
         else if (!isCorroboratedByOtherWork)
         {
-            if (rawValue > effectiveThreshold && !(inWarmup && rawValue <= warmupCeiling))
+            if (rawValue > learnCeiling)
             {
                 rec.ConsecutiveNoisyQuietMinutes += dt;
                 rec.ConsecutiveCalmQuietMinutes = 0;
@@ -399,6 +469,39 @@ public sealed class HeuristicBaselineTracker
         return Math.Max(baseThreshold, noiseAnchored);
     }
 
+    public static bool IsWeekend(DateTimeOffset localTime) =>
+        localTime.DayOfWeek is DayOfWeek.Saturday or DayOfWeek.Sunday;
+
+    private HourlyUsageProfile CombinedRoutine
+    {
+        get
+        {
+            _state.Routine ??= new HourlyUsageProfile();
+            _state.Routine.EnsureNormalized();
+            return _state.Routine;
+        }
+    }
+
+    private HourlyUsageProfile DayTypeRoutine(DateTimeOffset localTime)
+    {
+        _state.EnsureRoutinesNormalized();
+        return IsWeekend(localTime) ? _state.WeekendRoutine : _state.WeekdayRoutine;
+    }
+
+    private HourlyUsageProfile DayOfWeekRoutine(DateTimeOffset localTime)
+    {
+        _state.EnsureRoutinesNormalized();
+        return _state.DayOfWeekRoutines[(int)localTime.DayOfWeek];
+    }
+
+    /// <summary>Every routine layer that <paramref name="localTime"/> belongs to: all days, its day type, its weekday.</summary>
+    private IEnumerable<HourlyUsageProfile> ProfilesFor(DateTimeOffset localTime)
+    {
+        yield return CombinedRoutine;
+        yield return DayTypeRoutine(localTime);
+        yield return DayOfWeekRoutine(localTime);
+    }
+
     public void ObserveRoutineMinute(DateTimeOffset nowUtc, bool isUserActive, double elapsedMinutes)
     {
         if (elapsedMinutes <= 0)
@@ -406,17 +509,17 @@ public sealed class HeuristicBaselineTracker
             return;
         }
 
-        _state.Routine ??= new HourlyUsageProfile();
-        var routine = _state.Routine;
-        routine.EnsureNormalized();
-        ApplyRoutineDecayIfNeeded(routine, nowUtc);
-
+        var local = nowUtc.ToLocalTime();
         var dt = Math.Clamp(elapsedMinutes, 0.001, 5.0);
-        var localHour = Math.Clamp(nowUtc.ToLocalTime().Hour, 0, 23);
-        routine.HourlyObservedMinutes[localHour] += dt;
-        if (isUserActive)
+        var localHour = Math.Clamp(local.Hour, 0, 23);
+        foreach (var routine in ProfilesFor(local))
         {
-            routine.HourlyActiveMinutes[localHour] += dt;
+            ApplyRoutineDecayIfNeeded(routine, nowUtc);
+            routine.HourlyObservedMinutes[localHour] += dt;
+            if (isUserActive)
+            {
+                routine.HourlyActiveMinutes[localHour] += dt;
+            }
         }
 
         _state.LastSavedUtc = nowUtc;
@@ -430,10 +533,10 @@ public sealed class HeuristicBaselineTracker
             return 0.0;
         }
 
-        _state.Routine ??= new HourlyUsageProfile();
-        var routine = _state.Routine;
-        routine.EnsureNormalized();
-        ApplyRoutineDecayIfNeeded(routine, gapEndUtc);
+        foreach (var routine in _state.AllRoutines())
+        {
+            ApplyRoutineDecayIfNeeded(routine, gapEndUtc);
+        }
 
         var localCursor = gapStartUtc.ToLocalTime();
         var localEnd = gapEndUtc.ToLocalTime();
@@ -454,8 +557,11 @@ public sealed class HeuristicBaselineTracker
             if (minutes > 0)
             {
                 var h = Math.Clamp(localCursor.Hour, 0, 23);
-                routine.HourlyObservedMinutes[h] += minutes;
-                routine.HourlyOfflineSleepMinutes[h] += minutes;
+                foreach (var routine in ProfilesFor(localCursor))
+                {
+                    routine.HourlyObservedMinutes[h] += minutes;
+                    routine.HourlyOfflineSleepMinutes[h] += minutes;
+                }
                 totalCredited += minutes;
             }
 
@@ -480,7 +586,7 @@ public sealed class HeuristicBaselineTracker
         }
 
         var days = (nowUtc - routine.LastDecayUtc).TotalDays;
-        var decay = Math.Exp(-days / 14.0);
+        var decay = Math.Exp(-days / routine.MemoryDays);
         for (var h = 0; h < 24; h++)
         {
             routine.HourlyObservedMinutes[h] *= decay;
@@ -491,39 +597,53 @@ public sealed class HeuristicBaselineTracker
         routine.LastDecayUtc = nowUtc;
     }
 
-    public void RecordRoutineCancelOrDelay(DateTimeOffset nowUtc)
-    {
-        _state.Routine ??= new HourlyUsageProfile();
-        var routine = _state.Routine;
-        routine.EnsureNormalized();
-
-        var localHour = Math.Clamp(nowUtc.ToLocalTime().Hour, 0, 23);
-        routine.HourlyCancelWeight[localHour] = Math.Min(10.0, routine.HourlyCancelWeight[localHour] + 1.0);
-        _state.LastSavedUtc = nowUtc;
-    }
+    public void RecordRoutineCancelOrDelay(DateTimeOffset nowUtc) => AddRoutineCancelWeight(nowUtc, 1.0);
 
     /// <summary>
     /// A premature display-off is a weaker sign than a cancelled sleep (you were reading or watching, maybe briefly),
     /// so it weighs less: two in the same hour (within the ~2-week memory) make that hour a learned active one.
     /// </summary>
-    public void RecordRoutineDisplayRegret(DateTimeOffset nowUtc)
-    {
-        _state.Routine ??= new HourlyUsageProfile();
-        var routine = _state.Routine;
-        routine.EnsureNormalized();
+    public void RecordRoutineDisplayRegret(DateTimeOffset nowUtc) => AddRoutineCancelWeight(nowUtc, 0.75);
 
-        var localHour = Math.Clamp(nowUtc.ToLocalTime().Hour, 0, 23);
-        routine.HourlyCancelWeight[localHour] = Math.Min(10.0, routine.HourlyCancelWeight[localHour] + 0.75);
+    private void AddRoutineCancelWeight(DateTimeOffset nowUtc, double weight)
+    {
+        var local = nowUtc.ToLocalTime();
+        var localHour = Math.Clamp(local.Hour, 0, 23);
+        foreach (var routine in ProfilesFor(local))
+        {
+            routine.HourlyCancelWeight[localHour] = Math.Min(10.0, routine.HourlyCancelWeight[localHour] + weight);
+        }
         _state.LastSavedUtc = nowUtc;
     }
 
-    public RoutineHourAssessment EvaluateRoutineForHour(int localHour)
-    {
-        _state.Routine ??= new HourlyUsageProfile();
-        var routine = _state.Routine;
-        routine.EnsureNormalized();
+    /// <summary>Routine assessment for an hour from the all-days profile alone.</summary>
+    public RoutineHourAssessment EvaluateRoutineForHour(int localHour) =>
+        AssessHour(((localHour % 24) + 24) % 24, CombinedRoutine, []);
 
-        var h = ((localHour % 24) + 24) % 24;
+    /// <summary>
+    /// Routine assessment for the time of day and day of <paramref name="nowUtc"/>. Layers go from general to specific
+    /// (all days → weekday/weekend → that day of the week); each more specific layer is blended in only as far as it has
+    /// its own data for this time of day, so e.g. Saturday mornings can diverge from weekday mornings without ever
+    /// starting from zero.
+    /// </summary>
+    public RoutineHourAssessment EvaluateRoutine(DateTimeOffset nowUtc)
+    {
+        var local = nowUtc.ToLocalTime();
+        var dayName = local.DayOfWeek.ToString();
+        return AssessHour(
+            local.Hour,
+            CombinedRoutine,
+            [
+                (DayTypeRoutine(local), DayTypeTrustMinutes, IsWeekend(local) ? "weekend" : "weekday"),
+                (DayOfWeekRoutine(local), DayOfWeekTrustMinutes, dayName)
+            ]);
+    }
+
+    private static RoutineHourAssessment AssessHour(
+        int h,
+        HourlyUsageProfile combined,
+        IReadOnlyList<(HourlyUsageProfile Profile, double TrustMinutes, string Label)> layers)
+    {
         var prev = (h + 23) % 24;
         var next = (h + 1) % 24;
 
@@ -531,19 +651,49 @@ public sealed class HeuristicBaselineTracker
         var coveredHours = 0;
         for (var i = 0; i < 24; i++)
         {
-            totalObsMin += routine.HourlyObservedMinutes[i];
-            if (routine.HourlyObservedMinutes[i] >= 20.0)
+            totalObsMin += combined.HourlyObservedMinutes[i];
+            if (combined.HourlyObservedMinutes[i] >= 20.0)
             {
                 coveredHours++;
             }
         }
 
+        // How far to trust each layer's own data for this time of day (0 = defer entirely to the layer below).
+        var trusts = layers
+            .Select(l => Math.Clamp(
+                (l.Profile.HourlyObservedMinutes[prev] + l.Profile.HourlyObservedMinutes[h] + l.Profile.HourlyObservedMinutes[next]) / l.TrustMinutes,
+                0.0,
+                1.0))
+            .ToArray();
+
+        double Blend(Func<HourlyUsageProfile, double> read)
+        {
+            var value = read(combined);
+            for (var i = 0; i < layers.Count; i++)
+            {
+                value = trusts[i] * read(layers[i].Profile) + (1.0 - trusts[i]) * value;
+            }
+            return value;
+        }
+
+        double Ratio(int hour) => Blend(p => HourActiveRatio(p, hour));
+
+        var smoothedRatio = 0.2 * Ratio(prev) + 0.6 * Ratio(h) + 0.2 * Ratio(next);
+        var cancelWeight = Blend(p => p.HourlyCancelWeight[h]);
+        var observedThisHour = layers.Aggregate(combined.HourlyObservedMinutes[h], (m, l) => Math.Max(m, l.Profile.HourlyObservedMinutes[h]));
+
         var totalHours = totalObsMin / 60.0;
-        var ratioPrev = HourActiveRatio(routine, prev);
-        var ratioCur = HourActiveRatio(routine, h);
-        var ratioNext = HourActiveRatio(routine, next);
-        var smoothedRatio = 0.2 * ratioPrev + 0.6 * ratioCur + 0.2 * ratioNext;
-        var cancelWeight = routine.HourlyCancelWeight[h];
+        // Name the most specific layer that is actually steering this hour.
+        string? steeringLabel = null;
+        for (var i = layers.Count - 1; i >= 0; i--)
+        {
+            if (trusts[i] >= 0.5)
+            {
+                steeringLabel = layers[i].Label;
+                break;
+            }
+        }
+        var when = steeringLabel is not null ? $"{steeringLabel} {h:00}:00" : $"{h:00}:00";
 
         if (totalHours < 24.0 || coveredHours < 8)
         {
@@ -562,17 +712,17 @@ public sealed class HeuristicBaselineTracker
                 1.25,
                 smoothedRatio,
                 totalHours,
-                $"Learned peak active hour ({h:00}:00, {smoothedRatio * 100:F0}% active) — extra patience enabled");
+                $"Learned peak active hour ({when}, {smoothedRatio * 100:F0}% active) — extra patience enabled");
         }
 
-        if (routine.HourlyObservedMinutes[h] >= 30.0 && smoothedRatio <= 0.12 && cancelWeight < 0.5)
+        if (observedThisHour >= 30.0 && smoothedRatio <= 0.12 && cancelWeight < 0.5)
         {
             return new RoutineHourAssessment(
                 LearnedRoutineBand.QuietOffHours,
                 0.65,
                 smoothedRatio,
                 totalHours,
-                $"Learned off-hours quiet window ({h:00}:00, {smoothedRatio * 100:F0}% active) — sleeping sooner");
+                $"Learned off-hours quiet window ({when}, {smoothedRatio * 100:F0}% active) — sleeping sooner");
         }
 
         return new RoutineHourAssessment(
@@ -580,7 +730,7 @@ public sealed class HeuristicBaselineTracker
             1.0,
             smoothedRatio,
             totalHours,
-            $"Neutral routine hour ({h:00}:00, {smoothedRatio * 100:F0}% active)");
+            $"Neutral routine hour ({when}, {smoothedRatio * 100:F0}% active)");
     }
 
     public string FormatLearnedOffHoursSummary()
@@ -588,12 +738,11 @@ public sealed class HeuristicBaselineTracker
         var offHours = new List<int>();
         var totalHours = 0.0;
         var coveredHours = 0;
-        _state.Routine ??= new HourlyUsageProfile();
-        _state.Routine.EnsureNormalized();
+        var combined = CombinedRoutine;
 
         for (var h = 0; h < 24; h++)
         {
-            var obs = _state.Routine.HourlyObservedMinutes[h];
+            var obs = combined.HourlyObservedMinutes[h];
             totalHours += obs / 60.0;
             if (obs >= 20.0)
             {
