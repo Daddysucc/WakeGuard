@@ -25,6 +25,27 @@ public sealed class AppDisplayNameResolverTests
     }
 
     [Theory]
+    [InlineData("VLC media player", "a media player")]
+    [InlineData("PotPlayer", "a media player")]
+    [InlineData("Opera Internet Browser", "a web browser")]
+    [InlineData("Macrium Reflect Backup", "a backup tool")]
+    [InlineData("Microsoft OneDrive Sync Service", "a file sync tool")]
+    [InlineData("Google Update Setup", "an installer or updater")]
+    [InlineData("Windows PowerShell", "a script or command-line tool that's running")]
+    [InlineData("Host Process for Windows Services", "a background service or helper")]
+    [InlineData("Hue Sync", null)]
+    [InlineData("Windows Security notification icon", null)]
+    [InlineData("Windows Shell Experience Host", null)]
+    [InlineData("Spotify Launcher", null)]
+    [InlineData("Visual Studio Code", null)]
+    [InlineData("Discord", null)]
+    [InlineData(null, null)]
+    public void Descriptions_GiveAnEducatedGuessAtWhatKindOfProgramItIs(string? description, string? expected)
+    {
+        Assert.Equal(expected, HeuristicAutoSleepEvaluator.KindFromDescription(description));
+    }
+
+    [Theory]
     [InlineData(@"C:\Program Files\HandBrake\HandBrake.exe", "HandBrake")]
     [InlineData("Spotify.exe", "Spotify")]
     [InlineData("\"obs64.exe\"", "obs64")]

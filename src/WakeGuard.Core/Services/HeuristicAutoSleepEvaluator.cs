@@ -2381,8 +2381,7 @@ public sealed partial class HeuristicAutoSleepEvaluator
         var fullscreenIsOnlyGame = isUnattendedGameFallback
             && (string.IsNullOrWhiteSpace(t.FullscreenAppName) || MatchesGameProcess(t.FullscreenAppName, game?.ProcessName));
         var hasFullscreenVisual = allowVisualVetoes && t.IsFullscreenAppActive && !fullscreenIsOnlyGame && !mediaLeftPlaying;
-        var isForegroundVideoApp = !string.IsNullOrWhiteSpace(t.ForegroundAppName)
-            && (VideoPlayerOrBrowserProcesses.Contains(HeuristicBaselineTracker.AppKey(t.ForegroundAppName)) || _tracker.IsLearnedVideoApp(t.ForegroundAppName));
+        var isForegroundVideoApp = IsVideoCapableApp(t.ForegroundAppName);
         var hasWindowedVideoDecode = allowVisualVetoes
             && !mediaLeftPlaying
             && !hasFullscreenVisual

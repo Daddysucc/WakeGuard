@@ -87,6 +87,63 @@ public sealed partial class HeuristicAutoSleepEvaluator
         return WakeGuard.Core.Interop.AppDisplayNameResolver.TryGet(process, name) ?? name;
     }
 
+    /// <summary>The program's own description ("VLC media player"), when WakeGuard can read it.</summary>
+    private static string? DescriptionOf(string? process)
+    {
+        if (string.IsNullOrWhiteSpace(process))
+        {
+            return null;
+        }
+        var key = HeuristicBaselineTracker.AppKey(process);
+        return WakeGuard.Core.Interop.AppDisplayNameResolver.TryGet(process, key);
+    }
+
+    // What a program's own description says it is: (words to look for, what to call it). First match wins.
+    private static readonly (string[] Words, string Kind)[] DescriptionKinds =
+    [
+        (["media player", "video player", "music player", " player", "player "], "a media player"),
+        (["browser"], "a web browser"),
+        (["backup", "imaging", "snapshot"], "a backup tool"),
+        (["file sync", "sync service", "sync client", "cloud drive", "onedrive", "dropbox", "google drive", "syncthing", "icloud"], "a file sync tool"),
+        (["torrent", "download manager", "downloader"], "a download tool"),
+        (["update", "updater", "installer", "setup", "install"], "an installer or updater"),
+        (["encoder", "transcod", "render", "converter"], "an encoder or renderer"),
+        (["recorder", "capture", "broadcast", "streaming"], "a recording or streaming tool"),
+        (["antivirus", "anti-malware", "antimalware", "virus", "malware", "defender"], "a security scan"),
+        (["powershell", "command processor", "script host", "python", "node.js", "terminal", "console host"], "a script or command-line tool that's running"),
+        (["game client", "game launcher"], "a game launcher"),
+        (["meeting", "conferenc", "voice", "chat"], "a chat or meeting app"),
+        (["service", "host process", "agent", "daemon", "helper"], "a background service or helper"),
+    ];
+
+    /// <summary>
+    /// An educated guess at what kind of program it is from its own description ("Macrium Reflect Backup" → "a backup
+    /// tool"), or null when the description says nothing useful.
+    /// </summary>
+    public static string? KindFromDescription(string? description)
+    {
+        if (string.IsNullOrWhiteSpace(description))
+        {
+            return null;
+        }
+        var d = $" {description.Trim()} ";
+        foreach (var (words, kind) in DescriptionKinds)
+        {
+            if (words.Any(w => d.Contains(w, StringComparison.OrdinalIgnoreCase)))
+            {
+                return kind;
+            }
+        }
+        return null;
+    }
+
+    /// <summary>A video player or browser: on the built-in list, learned from use, or saying so in its own description.</summary>
+    private bool IsVideoCapableApp(string? app) =>
+        !string.IsNullOrWhiteSpace(app)
+        && (VideoPlayerOrBrowserProcesses.Contains(HeuristicBaselineTracker.AppKey(app))
+            || _tracker.IsLearnedVideoApp(app)
+            || KindFromDescription(DescriptionOf(app)) is "a media player" or "a web browser");
+
     /// <summary>What a screen-only wakelock with nothing else to go on is inferred to be doing.</summary>
     internal const string DisplayOnlyActivity = "asking only to keep the screen on";
 
@@ -170,8 +227,10 @@ public sealed partial class HeuristicAutoSleepEvaluator
 
         if (found.Count == 0)
         {
+            // Known names first, then what the program says it is, then what kind of caller it is
             if (ScriptHosts.Contains(key)) found.Add("a script or command-line tool that's running");
             else if (UpdatersAndInstallers.Contains(key) || key.Contains("update", StringComparison.Ordinal) || key.Contains("setup", StringComparison.Ordinal)) found.Add("an installer or updater");
+            else if (r.CallerType == CallerType.Process && KindFromDescription(DescriptionOf(r.CallerName)) is { } kind) found.Add($"{kind} (from its description)");
             else if (r.CallerType == CallerType.Service || key == "svchost") found.Add("a Windows service doing background work");
         }
         if (found.Count == 0)
@@ -310,11 +369,12 @@ public sealed partial class HeuristicAutoSleepEvaluator
         }
         var fullscreen = t.IsFullscreenAppActive && !string.IsNullOrWhiteSpace(t.FullscreenAppName) ? t.FullscreenAppName : null;
         var fullscreenIsGame = fullscreen is not null && MatchesGameProcess(fullscreen, f.Game?.ProcessName);
-        bool IsVideoApp(string? app) => !string.IsNullOrWhiteSpace(app)
-            && (VideoPlayerOrBrowserProcesses.Contains(HeuristicBaselineTracker.AppKey(app)) || _tracker.IsLearnedVideoApp(app));
-        string HowKnown(string app) => _tracker.IsLearnedVideoApp(app) && !VideoPlayerOrBrowserProcesses.Contains(HeuristicBaselineTracker.AppKey(app))
-            ? "recognised as a video app from how you use it"
-            : "a known video player or browser";
+        bool IsVideoApp(string? app) => IsVideoCapableApp(app);
+        string HowKnown(string app) => VideoPlayerOrBrowserProcesses.Contains(HeuristicBaselineTracker.AppKey(app))
+            ? "a known video player or browser"
+            : _tracker.IsLearnedVideoApp(app)
+                ? "recognised as a video app from how you use it"
+                : $"{KindFromDescription(DescriptionOf(app))}, from its description";
         string VisualState()
         {
             if (f.MediaLeftPlaying) return "left playing with nobody at the PC, so it no longer counts";
