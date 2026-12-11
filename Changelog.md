@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.0.3
+
+Heuristic Auto-Sleep now learns far more of how you use your PC, and keeps adapting as your habits change, without asking you anything. Almost all of it is learned from when you come back, from whether you return right after the screen goes off or the PC sleeps, and from what runs while you're away.
+
+- Fixed: the dashboard and settings could stop updating after a few minutes.
+- The fixed 20-minute warm-up is gone. WakeGuard learns your routine for each time of day, for weekdays and weekends, and for each day of the week. A day runs from 4 AM to 4 AM, so a late night counts as the day before. Each day also borrows a little from neighbouring days of the same kind.
+- Learns how long your breaks usually last, by time of day and situation: normal, locked, a game open, or media playing. It also learns per app left on screen. It sleeps once you're unlikely to be back soon, and turns the displays off on the same basis.
+- Learns which background apps you care about. If you come back soon after WakeGuard sleeps the PC while an app was working, that app keeps the PC awake next time. Apps that keep working through sleeps you never come back for stop holding it awake.
+- Downloads, uploads and disk work are attributed to the app doing them, so a download you care about holds the PC awake and a background sync doesn't.
+- Recurring jobs: an app that starts working at the same time every day, week or month is learned. If it's one you care about, sleep waits until it has had its chance to run.
+- Recognises games, video players and game-streaming hosts from how they behave, not only from built-in lists. Remote streaming hosts (Sunshine, Apollo, Parsec, NVIDIA GameStream, Virtual Desktop, Chrome Remote Desktop, Splashtop, RustDesk, AnyDesk, TeamViewer and VNC, plus ones it learns) now keeps the PC awake like a Remote Desktop session.
+- Adapts faster when your habits change, including a change on just one weekday, and re-learns your break lengths when they shift.
+- On battery, when you'll probably be away for hours, it hibernates instead of sleeping. If you come back soon after a hibernate, it becomes more careful about choosing it.
+- Media left playing: audio or video that has played for 4 hours with no keyboard, mouse or controller input no longer keeps the PC awake. Autoplay or a stream nobody is watching won't keep it up all night. The limit adapts to how long you usually leave media playing, and grows each time you cancel a sleep it caused. Calls, remote sessions and apps you've allowed still keep the PC awake. You can turn it off in Heuristic settings.
+- Signals that often turn out to matter when you come back count for more, and ones that don't count for less.
+- Heuristic's technical details now include a report of what it has learned: your routine, break lengths, apps by how you use them, and recurring jobs.
+- New: a decision log of what Heuristic saw and decided, used to measure and tune its judgement. It's kept only on this PC (in `%ProgramData%\WakeGuard\decision-log`) for 14 days, 150 MB at most, and can be turned off in Heuristic settings.
+- The awake-history chart compresses values above the hold threshold, so busy periods no longer flatten the rest of the chart.
+
 ## 1.0.2
 
 - WakeGuard now always starts with Administrator rights and no UAC prompt: the installer registers a `WakeGuard Launcher` task that opening WakeGuard uses to start elevated. Previously the app launched by the installer could run without Administrator rights, and every later start showed a UAC prompt.
