@@ -2022,34 +2022,66 @@ public sealed class HeuristicBaselineTracker
     private const double MaxFeedbackMultiplier = 1.5;
     private const double FeedbackRelaxDays = 60.0;
 
+    /// <summary>Smallest share of a feedback step a busy signal gets, however minor its part next to the busiest one.</summary>
+    private const double MinFeedbackShare = 0.25;
+
+    /// <summary>
+    /// The learned multiplier as it stands at <paramref name="nowUtc"/>: without fresh feedback, trust drifts back to
+    /// neutral (time constant <see cref="FeedbackRelaxDays"/>) so an old lesson doesn't stick forever. The stored value
+    /// is the multiplier as of <see cref="SignalBaselineRecord.LastFeedbackUtc"/>; the drift is applied on every read.
+    /// </summary>
+    private static double RelaxedFeedbackMultiplier(SignalBaselineRecord rec, DateTimeOffset nowUtc)
+    {
+        var m = rec.FeedbackMultiplier;
+        if (rec.LastFeedbackUtc != default && nowUtc > rec.LastFeedbackUtc)
+        {
+            var keep = Math.Exp(-(nowUtc - rec.LastFeedbackUtc).TotalDays / FeedbackRelaxDays);
+            m = 1.0 + (m - 1.0) * keep;
+        }
+        return Math.Clamp(m, MinFeedbackMultiplier, MaxFeedbackMultiplier);
+    }
+
+    /// <summary>The learned trust multiplier for a signal as of <paramref name="nowUtc"/> (1.00 = neutral).</summary>
+    public double GetFeedbackMultiplier(string signalKey, DateTimeOffset nowUtc) =>
+        RelaxedFeedbackMultiplier(GetRecord(signalKey), nowUtc);
+
     /// <summary>Reliability weight times the learned feedback multiplier: what the signal actually counts for.</summary>
-    public double GetEffectiveWeight(string signalKey)
+    public double GetEffectiveWeight(string signalKey, DateTimeOffset nowUtc)
     {
         var rec = GetRecord(signalKey);
-        return rec.ReliabilityWeight * Math.Clamp(rec.FeedbackMultiplier, MinFeedbackMultiplier, MaxFeedbackMultiplier);
+        return rec.ReliabilityWeight * RelaxedFeedbackMultiplier(rec, nowUtc);
     }
 
     /// <summary>
-    /// Adjusts trust in signals that were busy around a sleep decision. Returns readable notes for multipliers that moved
-    /// by a visible step.
+    /// Adjusts trust in signals that were busy around a sleep decision, each by a full step. Returns readable notes for
+    /// multipliers that moved by a visible step.
     /// </summary>
-    public IReadOnlyList<string> RecordSignalFeedback(IEnumerable<string> signalKeys, bool cared, DateTimeOffset nowUtc)
+    public IReadOnlyList<string> RecordSignalFeedback(IEnumerable<string> signalKeys, bool cared, DateTimeOffset nowUtc) =>
+        RecordSignalFeedback(
+            signalKeys.Distinct(StringComparer.OrdinalIgnoreCase).ToDictionary(k => k, _ => 1.0, StringComparer.OrdinalIgnoreCase),
+            cared,
+            nowUtc);
+
+    /// <summary>
+    /// Adjusts trust in signals that were busy around a sleep decision, in proportion to how busy each one was: the
+    /// busiest signal takes the full step, the others a share matching their activity relative to it (at least
+    /// <see cref="MinFeedbackShare"/>). <paramref name="activityByKey"/> holds each signal's unweighted activity score,
+    /// so a signal that is already trusted more does not also collect more credit. Returns readable notes for
+    /// multipliers that moved by a visible step.
+    /// </summary>
+    public IReadOnlyList<string> RecordSignalFeedback(IReadOnlyDictionary<string, double> activityByKey, bool cared, DateTimeOffset nowUtc)
     {
         var notes = new List<string>();
-        foreach (var key in signalKeys.Distinct(StringComparer.OrdinalIgnoreCase).Where(BoundsByKey.ContainsKey))
+        var known = activityByKey.Where(kv => BoundsByKey.ContainsKey(kv.Key)).ToList();
+        var peak = known.Count > 0 ? known.Max(kv => Math.Max(0.0, kv.Value)) : 0.0;
+        foreach (var (key, activity) in known)
         {
             var rec = GetRecord(key);
-            var before = rec.FeedbackMultiplier;
-
-            // Without fresh feedback, trust drifts back to neutral so an old lesson doesn't stick forever
-            if (rec.LastFeedbackUtc != default && nowUtc > rec.LastFeedbackUtc)
-            {
-                var keep = Math.Exp(-(nowUtc - rec.LastFeedbackUtc).TotalDays / FeedbackRelaxDays);
-                rec.FeedbackMultiplier = 1.0 + (rec.FeedbackMultiplier - 1.0) * keep;
-            }
+            var before = RelaxedFeedbackMultiplier(rec, nowUtc);
+            var share = peak > 0 ? Math.Clamp(Math.Max(0.0, activity) / peak, MinFeedbackShare, 1.0) : 1.0;
 
             rec.FeedbackMultiplier = Math.Clamp(
-                rec.FeedbackMultiplier + (cared ? 0.10 : -0.05),
+                before + (cared ? 0.10 : -0.05) * share,
                 MinFeedbackMultiplier,
                 MaxFeedbackMultiplier);
             rec.LastFeedbackUtc = nowUtc;
@@ -2239,7 +2271,7 @@ public sealed class HeuristicBaselineTracker
             .Where(x => x.Rec.Care + x.Rec.Ignore >= 0.5)
             .OrderBy(x => x.App, StringComparer.OrdinalIgnoreCase)
             .ToList();
-        sb.AppendLine($"  Signal trust learned from your reactions (1.00 = neutral; drifts back over ~2 months): {string.Join(" · ", BoundsByKey.Keys.Select(k => $"{k} ×{GetRecord(k).FeedbackMultiplier:0.00}"))}");
+        sb.AppendLine($"  Signal trust learned from your reactions (1.00 = neutral; drifts back over ~2 months): {string.Join(" · ", BoundsByKey.Keys.Select(k => $"{k} ×{GetFeedbackMultiplier(k, DateTimeOffset.UtcNow):0.00}"))}");
         var mediaPatience = GetMediaPatienceMinutes(DateTimeOffset.UtcNow);
         if (mediaPatience >= 1.0)
         {

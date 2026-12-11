@@ -150,7 +150,7 @@ public sealed partial class HeuristicAutoSleepEvaluator
 
     // Per-signal recent activity (slowly decaying peak) and the signals active when Heuristic last slept the PC.
     private readonly Dictionary<string, double> _recentSignalActivity = new(StringComparer.OrdinalIgnoreCase);
-    private List<string> _signalsActiveAtSleep = [];
+    private Dictionary<string, double> _signalsActiveAtSleep = new(StringComparer.OrdinalIgnoreCase);
     private const double SignalActiveForFeedback = 0.2;
     private TimeSpan _backgroundAppHoldElapsed = TimeSpan.Zero;
     private readonly List<string> _deferredAdaptationEvents = [];
@@ -288,7 +288,7 @@ public sealed partial class HeuristicAutoSleepEvaluator
         if (_lastSleepExecutedUtc is { } slept && resumedUtc - slept > PrematureSleepWindow && _signalsActiveAtSleep.Count > 0)
         {
             CreditSignals(_signalsActiveAtSleep, cared: false, resumedUtc, _deferredAdaptationEvents);
-            _signalsActiveAtSleep = [];
+            _signalsActiveAtSleep.Clear();
         }
         if (_lastSleepExecutedUtc is { } mediaSleptAt && resumedUtc - mediaSleptAt > PrematureSleepWindow)
         {
@@ -330,10 +330,13 @@ public sealed partial class HeuristicAutoSleepEvaluator
         events.Add($"You objected to sleeping with media left playing (a long movie or playlist?): waiting +{extra:0}m longer before media stops holding the PC awake.");
     }
 
-    private List<string> RecentActiveSignals() =>
-        _recentSignalActivity.Where(kv => kv.Value >= SignalActiveForFeedback).Select(kv => kv.Key).ToList();
+    /// <summary>Signals busy recently enough to share credit for a sleep decision, with their (unweighted) activity.</summary>
+    private Dictionary<string, double> RecentActiveSignals() =>
+        _recentSignalActivity
+            .Where(kv => kv.Value >= SignalActiveForFeedback)
+            .ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.OrdinalIgnoreCase);
 
-    private void CreditSignals(IEnumerable<string> signals, bool cared, DateTimeOffset nowUtc, List<string> events)
+    private void CreditSignals(IReadOnlyDictionary<string, double> signals, bool cared, DateTimeOffset nowUtc, List<string> events)
     {
         foreach (var note in _tracker.RecordSignalFeedback(signals, cared, nowUtc))
         {
@@ -2519,7 +2522,7 @@ public sealed partial class HeuristicAutoSleepEvaluator
         var cappedResidualWeight = Math.Min(_tracker.GetNominalWeight(key), PrunedSurgeResidualWeight);
         var effectiveWeight = rec.IsPruned
             ? (isRelativeSurge ? cappedResidualWeight : 0.0)
-            : _tracker.GetEffectiveWeight(key);
+            : _tracker.GetEffectiveWeight(key, _lastTickUtc ?? DateTimeOffset.UtcNow);
         var contrib = ratio * effectiveWeight;
 
         string reasonText;
@@ -2668,7 +2671,7 @@ public sealed partial class HeuristicAutoSleepEvaluator
                 CreditApps(_appsBusyAtSleep, cared: false, nowUtc, adaptationEvents);
                 _appsBusyAtSleep = [];
                 CreditSignals(_signalsActiveAtSleep, cared: false, nowUtc, adaptationEvents);
-                _signalsActiveAtSleep = [];
+                _signalsActiveAtSleep.Clear();
                 _mediaCutoffAtSleep = false;
                 CreditAppInFront(cameStraightBack: false, nowUtc, adaptationEvents);
             }
@@ -2678,7 +2681,7 @@ public sealed partial class HeuristicAutoSleepEvaluator
                 CreditApps(_appsBusyAtSleep, cared: true, nowUtc, adaptationEvents);
                 _appsBusyAtSleep = [];
                 CreditSignals(_signalsActiveAtSleep, cared: true, nowUtc, adaptationEvents);
-                _signalsActiveAtSleep = [];
+                _signalsActiveAtSleep.Clear();
                 if (_mediaCutoffAtSleep)
                 {
                     ObjectToMediaCutoff(nowUtc, adaptationEvents);
