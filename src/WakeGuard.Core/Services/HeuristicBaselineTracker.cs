@@ -230,6 +230,10 @@ public sealed class AppHabitRecord
     public DateTimeOffset LastUpdatedUtc { get; set; }
     public double PatienceMinutes { get; set; }
     public DateTimeOffset PatienceUpdatedUtc { get; set; }
+
+    /// <summary>Extra minutes before the displays go dark with this app in front, earned from premature display-offs.</summary>
+    public double DisplayPatienceMinutes { get; set; }
+    public DateTimeOffset DisplayPatienceUpdatedUtc { get; set; }
 }
 
 /// <summary>What WakeGuard has learned about whether you care when an app keeps working while you're away.</summary>
@@ -1513,6 +1517,41 @@ public sealed class HeuristicBaselineTracker
         return rec.PatienceMinutes * Math.Exp(-days / AppHabitMemoryDays);
     }
 
+    public const double AppDisplayPatienceStepMinutes = 1.0;
+    public const double MaxAppDisplayPatienceMinutes = 10.0;
+
+    /// <summary>Extra minutes before display-off with <paramref name="app"/> in front (earned, fades over ~a month).</summary>
+    public double GetAppDisplayPatienceMinutes(string? app, DateTimeOffset nowUtc)
+    {
+        var key = AppKey(app);
+        if (key.Length == 0 || !_state.AppHabits.TryGetValue(key, out var rec) || rec.DisplayPatienceMinutes <= 0)
+        {
+            return 0.0;
+        }
+        var days = Math.Max(0.0, (nowUtc - rec.DisplayPatienceUpdatedUtc).TotalDays);
+        return rec.DisplayPatienceMinutes * Math.Exp(-days / AppHabitMemoryDays);
+    }
+
+    /// <summary>
+    /// Passive feedback about a display-off with <paramref name="app"/> in front: input within seconds means it was too
+    /// soon (more patience); otherwise a little patience is given back. Returns the new patience.
+    /// </summary>
+    public double RecordAppDisplayOutcome(string? app, bool premature, DateTimeOffset nowUtc)
+    {
+        var key = AppKey(app);
+        if (key.Length == 0)
+        {
+            return 0.0;
+        }
+        var current = GetAppDisplayPatienceMinutes(key, nowUtc);
+        var rec = AppHabit(key, nowUtc);
+        rec.DisplayPatienceMinutes = premature
+            ? Math.Min(MaxAppDisplayPatienceMinutes, current + AppDisplayPatienceStepMinutes)
+            : Math.Max(0.0, current - AppDisplayPatienceStepMinutes * 0.2);
+        rec.DisplayPatienceUpdatedUtc = nowUtc;
+        return rec.DisplayPatienceMinutes;
+    }
+
     /// <summary>
     /// Passive feedback about a sleep that happened with <paramref name="app"/> in front: you came straight back and
     /// used the PC (too soon: more patience), or the sleep stood (a little less). Returns the new patience.
@@ -1894,20 +1933,20 @@ public sealed class HeuristicBaselineTracker
         }
         var nowForApps = DateTimeOffset.UtcNow;
         var appHabits = _state.AppHabits
-            .Select(kv => (App: kv.Key, Rec: kv.Value, N: kv.Value.AwayCounts?.Sum() ?? 0.0, Patience: GetAppPatienceMinutes(kv.Key, nowForApps)))
-            .Where(x => x.N >= 3.0 || x.Patience >= 1.0)
+            .Select(kv => (App: kv.Key, Rec: kv.Value, N: kv.Value.AwayCounts?.Sum() ?? 0.0, Patience: GetAppPatienceMinutes(kv.Key, nowForApps), Display: GetAppDisplayPatienceMinutes(kv.Key, nowForApps)))
+            .Where(x => x.N >= 3.0 || x.Patience >= 1.0 || x.Display >= 1.0)
             .OrderByDescending(x => x.N)
             .Take(10)
             .ToList();
         if (appHabits.Count > 0)
         {
-            sb.AppendLine("  Breaks by app in front when you left (half back within / most back within · extra patience earned):");
-            foreach (var (app, rec, n, patience) in appHabits)
+            sb.AppendLine("  Breaks by app in front when you left (half back within / most back within · extra sleep / display patience earned):");
+            foreach (var (app, rec, n, patience, display) in appHabits)
             {
                 var stats = n >= 3.0
                     ? $"~{Quantile(rec.AwayCounts.Select(c => c / n).ToArray(), 0.5):0}m / ~{Quantile(rec.AwayCounts.Select(c => c / n).ToArray(), 0.8):0}m ({n:0} breaks)"
                     : "few breaks yet";
-                sb.AppendLine($"    {app}: {stats}{(patience >= 1.0 ? $" · +{patience:0.#}m" : string.Empty)}");
+                sb.AppendLine($"    {app}: {stats}{(patience >= 1.0 ? $" · sleep +{patience:0.#}m" : string.Empty)}{(display >= 1.0 ? $" · display +{display:0.#}m" : string.Empty)}");
             }
         }
         sb.AppendLine("  Apps working while you're away (evidence fades over ~30 days):");

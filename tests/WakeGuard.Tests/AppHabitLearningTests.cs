@@ -64,4 +64,27 @@ public sealed class AppHabitLearningTests
         Assert.True(t.GetAppPatienceMinutes("excel", now.AddDays(60)) < 1.0);
         Assert.Equal(0.0, t.GetAppPatienceMinutes("notepad", now));
     }
+
+    [Fact]
+    public void DisplayOff_LearnsFromReadingPauses_AndPerAppPrematureDisplayOffs()
+    {
+        var now = LocalAt(Day0, 9);
+        var t = new HeuristicBaselineTracker(null, now);
+        for (var d = 0; d < 14; d++)
+        {
+            var day = Day0.AddDays(d);
+            // Often idle 3–5 min (reading) and then back with the same app in front
+            foreach (var m in new[] { 3.0, 4.0, 5.0, 4.0 })
+                t.RecordAway(new RecordedAway(LocalAt(day, 11), TimeSpan.FromMinutes(m), AwayContext.Normal, "acrord32"), LocalAt(day, 11, 10));
+        }
+        var display = t.EstimateAwayTarget(LocalAt(Day0.AddDays(14), 11), AwayContext.Normal, HeuristicAutoSleepEvaluator.DisplayLookAheadMinutes, HeuristicAutoSleepEvaluator.DisplayReturnProbability, 2.0, 30.0, "acrord32")!;
+        Assert.True(display.TargetMinutes >= 5.0, $"display waits {display.TargetMinutes}m"); // past the reading pauses
+
+        t.RecordAppDisplayOutcome("AcroRd32.exe", premature: true, now);
+        t.RecordAppDisplayOutcome("acrord32", premature: true, now);
+        Assert.Equal(2 * HeuristicBaselineTracker.AppDisplayPatienceStepMinutes, t.GetAppDisplayPatienceMinutes("acrord32", now), 3);
+        t.RecordAppDisplayOutcome("acrord32", premature: false, now);
+        Assert.Equal(1.8, t.GetAppDisplayPatienceMinutes("acrord32", now), 3);
+        Assert.Contains("acrord32:", t.FormatLearnedHabitsReport(), StringComparison.Ordinal);
+    }
 }

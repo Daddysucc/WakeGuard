@@ -70,6 +70,8 @@ public sealed class HeuristicAutoSleepEvaluator
     public static readonly TimeSpan PrematureDisplayOffWindow = TimeSpan.FromSeconds(45);
     private const double PrematureDisplayOffPatienceMinutes = 2.0;
     private const double MaxDisplayPatienceMinutes = 10.0;
+    public const double DisplayReturnProbability = 0.3;
+    public const double DisplayLookAheadMinutes = 5.0;
 
     /// <summary>A wakelock judged stuck within this window is judged again in half the time.</summary>
     public static readonly TimeSpan RepeatOffenderWindow = TimeSpan.FromDays(14);
@@ -632,9 +634,22 @@ public sealed class HeuristicAutoSleepEvaluator
             // A learned active hour (including one learned from premature display-offs) keeps the screen on longer too
             displayOffMin *= 1.25;
         }
-        if (_displayExtraPatienceMinutes > 0 && !lowBatteryOverride)
+        // Learned display-off: dark once there's under a 30% chance you'll be back within 5 minutes, judged from your
+        // own breaks (same time, day, situation and app in front). Reading pauses you usually come back from keep it on;
+        // if you usually leave for longer, the screen goes dark after a couple of minutes.
+        var displayCeiling = Math.Max(1.0, quietTarget.TotalMinutes - 1.0);
+        if (learningBreaks
+            && _tracker.EstimateAwayTarget(
+                absenceStartUtc, telemetry.IsSessionLocked ? AwayContext.Locked : AwayContext.Normal,
+                lookAheadMinutes: DisplayLookAheadMinutes, returnProbability: DisplayReturnProbability,
+                Math.Min(2.0, displayCeiling), displayCeiling, _departureApp) is { } learnedDisplay)
         {
-            displayOffMin = Math.Min(displayOffMin + _displayExtraPatienceMinutes, Math.Max(1.0, quietTarget.TotalMinutes - 1.0));
+            displayOffMin = learnedDisplay.Confidence * learnedDisplay.TargetMinutes + (1.0 - learnedDisplay.Confidence) * displayOffMin;
+        }
+        var appDisplayPatience = lowBatteryOverride ? 0.0 : _tracker.GetAppDisplayPatienceMinutes(_departureApp, nowUtc);
+        if ((_displayExtraPatienceMinutes > 0 || appDisplayPatience > 0) && !lowBatteryOverride)
+        {
+            displayOffMin = Math.Min(displayOffMin + _displayExtraPatienceMinutes + appDisplayPatience, displayCeiling);
         }
         var displayTarget = TimeSpan.FromMinutes(displayOffMin);
 
@@ -2454,7 +2469,9 @@ public sealed class HeuristicAutoSleepEvaluator
         {
             var reactedAfter = lastInputUtc - offAt;
             _displayTurnedOffAtUtc = null;
-            if (reactedAfter >= TimeSpan.Zero && reactedAfter <= PrematureDisplayOffWindow)
+            var premature = reactedAfter >= TimeSpan.Zero && reactedAfter <= PrematureDisplayOffWindow;
+            _tracker.RecordAppDisplayOutcome(_departureApp, premature, nowUtc);
+            if (premature)
             {
                 _displayExtraPatienceMinutes = Math.Min(MaxDisplayPatienceMinutes, _displayExtraPatienceMinutes + PrematureDisplayOffPatienceMinutes);
                 _tracker.RecordRoutineDisplayRegret(offAt);
