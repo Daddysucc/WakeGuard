@@ -105,6 +105,38 @@ public sealed class HabitChangeAdaptationTests
     }
 
     [Fact]
+    public void AChangeOnOneWeekdayOnly_IsPickedUpWithinTwoWeeks()
+    {
+        var start = NextDay(new DateTime(2026, 9, 7), DayOfWeek.Monday);
+        var tracker = new HeuristicBaselineTracker(null, LocalAt(start, 0));
+        Simulate(tracker, start, 28, (day, h) => Weekday(day) && h is >= 9 and <= 16);
+        var before = tracker.EvaluateRoutine(LocalAt(NextDay(start.AddDays(28), DayOfWeek.Friday), 21));
+        Assert.Equal(LearnedRoutineBand.QuietOffHours, before.Band);
+
+        // Two weeks in which Friday evenings (only) are now spent at the PC
+        Simulate(tracker, start.AddDays(28), 14, (day, h) =>
+            (Weekday(day) && h is >= 9 and <= 16) || (day.DayOfWeek == DayOfWeek.Friday && h is >= 19 and <= 23));
+
+        var friday = tracker.EvaluateRoutine(LocalAt(NextDay(start.AddDays(42), DayOfWeek.Friday), 21));
+        var thursday = tracker.EvaluateRoutine(LocalAt(NextDay(start.AddDays(42), DayOfWeek.Thursday), 21));
+        Assert.NotEqual(LearnedRoutineBand.QuietOffHours, friday.Band);
+        Assert.True(friday.ActiveRatio >= 0.45, $"Friday {friday.ActiveRatio:0.00}");
+        Assert.Equal(LearnedRoutineBand.QuietOffHours, thursday.Band);
+    }
+
+    [Fact]
+    public void AnAppYouStoppedCaringAbout_LosesProtectionAfterThreeQuietSleeps()
+    {
+        var t = new HeuristicBaselineTracker(null, LocalAt(new DateTime(2026, 9, 7), 12));
+        var now = LocalAt(new DateTime(2026, 9, 7), 12);
+        for (var i = 0; i < 6; i++) t.RecordAppFeedback(["handbrake"], cared: true, now.AddHours(i));
+        Assert.Equal(AppCareVerdict.Protected, t.GetAppCare("handbrake"));
+
+        for (var i = 0; i < 3; i++) t.RecordAppFeedback(["handbrake"], cared: false, now.AddHours(10 + i));
+        Assert.NotEqual(AppCareVerdict.Protected, t.GetAppCare("handbrake"));
+    }
+
+    [Fact]
     public void BreaksThatKeepRunningLonger_TriggerRelearning()
     {
         // Used to come back from afternoon breaks after ~20 min; now leaves for an hour or more

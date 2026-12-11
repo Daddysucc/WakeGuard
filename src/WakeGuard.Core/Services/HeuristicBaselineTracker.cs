@@ -230,6 +230,9 @@ public sealed class AppCareRecord
 {
     public double Care { get; set; }
     public double Ignore { get; set; }
+
+    /// <summary>Feedback in a row that went against the current verdict; enough of it means your view changed.</summary>
+    public int Contradictions { get; set; }
     public DateTimeOffset LastUpdatedUtc { get; set; }
 }
 
@@ -280,6 +283,13 @@ public sealed class HeuristicBaselineState
     /// <summary>Per app (normalized process name): evidence that you care, or don't, when it works while you're away.</summary>
     public Dictionary<string, AppCareRecord> AppCare { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>
+    /// One short-memory (~2 week) profile per day of the week: catches a habit that changed on one day only (say, a
+    /// new Friday evening routine), which the pooled weekday layer would dilute.
+    /// </summary>
+    public List<HourlyUsageProfile> RecentDayOfWeekRoutines { get; set; } = [];
+    public const double RecentDayOfWeekMemoryDays = 14.0;
+
     public void EnsureRoutinesNormalized()
     {
         Routine ??= new HourlyUsageProfile();
@@ -288,6 +298,21 @@ public sealed class HeuristicBaselineState
         WeekdayRoutine.EnsureNormalized();
         WeekendRoutine ??= new HourlyUsageProfile();
         WeekendRoutine.EnsureNormalized();
+        RecentDayOfWeekRoutines ??= [];
+        while (RecentDayOfWeekRoutines.Count < 7)
+        {
+            RecentDayOfWeekRoutines.Add(new HourlyUsageProfile());
+        }
+        if (RecentDayOfWeekRoutines.Count > 7)
+        {
+            RecentDayOfWeekRoutines.RemoveRange(7, RecentDayOfWeekRoutines.Count - 7);
+        }
+        for (var i = 0; i < 7; i++)
+        {
+            RecentDayOfWeekRoutines[i] ??= new HourlyUsageProfile();
+            RecentDayOfWeekRoutines[i].EnsureNormalized();
+            RecentDayOfWeekRoutines[i].MemoryDays = RecentDayOfWeekMemoryDays;
+        }
         RecentWeekdayRoutine ??= new HourlyUsageProfile();
         RecentWeekdayRoutine.EnsureNormalized();
         RecentWeekdayRoutine.MemoryDays = RecentMemoryDays;
@@ -321,6 +346,10 @@ public sealed class HeuristicBaselineState
         yield return WeekendRoutine;
         yield return RecentWeekdayRoutine;
         yield return RecentWeekendRoutine;
+        foreach (var d in RecentDayOfWeekRoutines)
+        {
+            yield return d;
+        }
         foreach (var d in DayOfWeekRoutines)
         {
             yield return d;
@@ -732,6 +761,7 @@ public sealed class HeuristicBaselineTracker
     {
         yield return CombinedRoutine;
         yield return RecentDayTypeRoutine(RoutineDay(localTime));
+        yield return _state.RecentDayOfWeekRoutines[(int)RoutineDay(localTime)];
         yield return DayTypeRoutine(localTime);
         yield return DayOfWeekRoutine(localTime);
     }
@@ -892,7 +922,7 @@ public sealed class HeuristicBaselineTracker
     {
         var local = nowUtc.ToLocalTime();
         var day = RoutineDay(local);
-        return AssessHour(local.Hour, CombinedRoutine, RoutineLayers(day), recent: RecentPair(day));
+        return AssessHour(local.Hour, CombinedRoutine, RoutineLayers(day), recent: RecentPair(day), recentDay: RecentDayPair(day));
     }
 
     private HourlyUsageProfile RecentDayTypeRoutine(DayOfWeek day)
@@ -902,6 +932,20 @@ public sealed class HeuristicBaselineTracker
     }
 
     /// <summary>The recent-days profile for this day type and the long-term profile it is compared against.</summary>
+    /// <summary>
+    /// The recent profile of this one day of the week, compared against the long-term profile of its day type. (Its own
+    /// long-term profile holds only a handful of samples and absorbs a change almost as fast as the recent one; when a
+    /// day differs from its day type for good, moving toward its recent data is harmless.)
+    /// </summary>
+    private (HourlyUsageProfile Recent, HourlyUsageProfile Usual, HourlyUsageProfile Own) RecentDayPair(DayOfWeek day)
+    {
+        _state.EnsureRoutinesNormalized();
+        return (
+            _state.RecentDayOfWeekRoutines[(int)day],
+            IsWeekendDay(day) ? _state.WeekendRoutine : _state.WeekdayRoutine,
+            _state.DayOfWeekRoutines[(int)day]);
+    }
+
     private (HourlyUsageProfile Recent, HourlyUsageProfile Usual) RecentPair(DayOfWeek day)
     {
         _state.EnsureRoutinesNormalized();
@@ -917,9 +961,9 @@ public sealed class HeuristicBaselineTracker
     /// long-term profile of the same day type (a 10-point gap starts to count, 30 points takes over fully; the long-term
     /// profile already holds some of the new days, so a real change shows as a smaller gap than it is).
     /// </summary>
-    private static double RecentOverride(double recentObservedMinutes, double recentRatio, double usualRatio) =>
+    private static double RecentOverride(double recentObservedMinutes, double recentRatio, double usualRatio, double startGap = 0.10, double fullGap = 0.30) =>
         Math.Clamp(recentObservedMinutes / RecentTrustMinutes, 0.0, 1.0)
-        * Math.Clamp((Math.Abs(recentRatio - usualRatio) - 0.10) / 0.20, 0.0, 1.0);
+        * Math.Clamp((Math.Abs(recentRatio - usualRatio) - startGap) / (fullGap - startGap), 0.0, 1.0);
 
     private (HourlyUsageProfile Profile, double TrustMinutes, string Label)[] RoutineLayers(DayOfWeek day)
     {
@@ -940,7 +984,8 @@ public sealed class HeuristicBaselineTracker
         HourlyUsageProfile combined,
         IReadOnlyList<(HourlyUsageProfile Profile, double TrustMinutes, string Label)> layers,
         ActivityKind kind = ActivityKind.AtThePc,
-        (HourlyUsageProfile Recent, HourlyUsageProfile Usual)? recent = null)
+        (HourlyUsageProfile Recent, HourlyUsageProfile Usual)? recent = null,
+        (HourlyUsageProfile Recent, HourlyUsageProfile Usual, HourlyUsageProfile Own)? recentDay = null)
     {
         var prev = (h + 23) % 24;
         var next = (h + 1) % 24;
@@ -997,6 +1042,20 @@ public sealed class HeuristicBaselineTracker
             var usualRatio = Smoothed(rp.Usual);
             recentGate = RecentOverride(Obs3(rp.Recent, prev, h, next), recentRatio, usualRatio);
             smoothedRatio = Math.Clamp(smoothedRatio + recentGate * (recentRatio - smoothedRatio), 0.0, 1.0);
+        }
+
+        // A change on one day of the week only: needs a bigger gap (one odd Friday nudges, two take over)
+        if (recentDay is { } rd)
+        {
+            var recentRatio = Smoothed(rd.Recent);
+            var usualRatio = Smoothed(rd.Usual);
+            var dayGate = RecentOverride(Obs3(rd.Recent, prev, h, next), recentRatio, usualRatio, startGap: 0.20, fullGap: 0.45);
+            smoothedRatio = Math.Clamp(smoothedRatio + dayGate * (recentRatio - smoothedRatio), 0.0, 1.0);
+            if (Math.Abs(recentRatio - Smoothed(rd.Own)) >= 0.15)
+            {
+                // Only call it "recent days" when the last weeks differ from this day's own history
+                recentGate = Math.Max(recentGate, dayGate);
+            }
         }
         var cancelWeight = Blend(p => p.HourlyCancelWeight[h]);
         var observedThisHour = layers.Aggregate(combined.HourlyObservedMinutes[h], (m, l) => Math.Max(m, l.Profile.HourlyObservedMinutes[h]));
@@ -1462,7 +1521,7 @@ public sealed class HeuristicBaselineTracker
 
     private (double Likelihood, string Label) ActivityLikelihood(DayOfWeek day, int hour, ActivityKind kind, bool useRecent = false)
     {
-        var assessment = AssessHour(hour, CombinedRoutine, RoutineLayers(day), kind, useRecent ? RecentPair(day) : null);
+        var assessment = AssessHour(hour, CombinedRoutine, RoutineLayers(day), kind, useRecent ? RecentPair(day) : null, useRecent ? RecentDayPair(day) : null);
         return (assessment.ActiveRatio, assessment.Summary);
     }
 
@@ -1571,6 +1630,8 @@ public sealed class HeuristicBaselineTracker
         return s.Trim().ToLowerInvariant();
     }
 
+    private const int AppCareContradictionsToRelearn = 3;
+
     private static void DecayAppRecord(AppCareRecord rec, DateTimeOffset nowUtc)
     {
         if (rec.LastUpdatedUtc != default && nowUtc > rec.LastUpdatedUtc)
@@ -1599,6 +1660,17 @@ public sealed class HeuristicBaselineTracker
 
             var before = Verdict(rec);
             DecayAppRecord(rec, nowUtc);
+
+            // Your view of an app changed: after 3 reactions in a row against the verdict, most old evidence goes
+            var contradicts = (before == AppCareVerdict.Protected && !cared) || (before == AppCareVerdict.Background && cared);
+            rec.Contradictions = contradicts ? rec.Contradictions + 1 : 0;
+            if (rec.Contradictions >= AppCareContradictionsToRelearn)
+            {
+                if (before == AppCareVerdict.Protected) rec.Care *= 0.25;
+                else rec.Ignore *= 0.25;
+                rec.Contradictions = 0;
+            }
+
             if (cared) rec.Care += 1.0;
             else rec.Ignore += 0.5;
             if (Verdict(rec) != before) changed.Add(app);
@@ -1673,7 +1745,7 @@ public sealed class HeuristicBaselineTracker
             for (var h = 0; h < 24; h++)
             {
                 var usual = AssessHour(h, CombinedRoutine, RoutineLayers(today)).ActiveRatio;
-                var lately = AssessHour(h, CombinedRoutine, RoutineLayers(today), recent: RecentPair(today)).ActiveRatio;
+                var lately = AssessHour(h, CombinedRoutine, RoutineLayers(today), recent: RecentPair(today), recentDay: RecentDayPair(today)).ActiveRatio;
                 if (lately - usual >= 0.1) more.Add(h);
                 else if (usual - lately >= 0.1) less.Add(h);
             }
