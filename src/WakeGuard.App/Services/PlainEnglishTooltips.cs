@@ -295,6 +295,9 @@ public static class PlainEnglishTooltips
     public const string UnattendedGameFallbackTooltip =
         "Prevents a paused or idle title-screen menu from keeping your PC awake overnight: after this many minutes of zero keyboard, mouse, or controller input with quiet disk and network I/O, WakeGuard ignores the game's static GPU/audio/display holds and begins a cancelable sleep countdown. Set to 0 to disable.";
 
+    public const string MediaLeftPlayingTooltip =
+        "Off by default: audio or video always keeps your PC awake. Turn on to let sleep happen when media has been playing this long with no keyboard, mouse or controller input (autoplay left running, a stream nobody is watching). Once WakeGuard has seen enough of your own \"media left playing\" breaks it uses what it learned instead (never under 45 minutes), so if you often watch whole movies without touching anything it waits longer. Calls, remote sessions and Allowed apps still keep the PC awake.";
+
     public const string GameAltTabGraceTooltip =
         "Seconds to keep active gameplay protection alive when you Alt-Tab out of a detected game while it stays running and you keep using the PC.";
 

@@ -68,6 +68,7 @@ public sealed class SleepControlConfigStore
             parsed.Heuristic.UnattendedGameFallbackMinutes = Math.Clamp(parsed.Heuristic.UnattendedGameFallbackMinutes, 0, 480);
             parsed.Heuristic.GameAltTabGraceSeconds = Math.Clamp(parsed.Heuristic.GameAltTabGraceSeconds, 0, 300);
             parsed.Heuristic.RdpIdleFallbackMinutes = Math.Clamp(parsed.Heuristic.RdpIdleFallbackMinutes, 0, 480);
+            parsed.Heuristic.MediaLeftPlayingMinutes = Math.Clamp(parsed.Heuristic.MediaLeftPlayingMinutes, 30, 480);
             parsed.Heuristic.CustomQuietMinutesAc = Math.Clamp(parsed.Heuristic.CustomQuietMinutesAc, 0, 240);
             parsed.Heuristic.CustomQuietMinutesBattery = Math.Clamp(parsed.Heuristic.CustomQuietMinutesBattery, 0, 240);
             parsed.Heuristic.PostGhostWakeFastSleepMinutes = Math.Clamp(parsed.Heuristic.PostGhostWakeFastSleepMinutes, 0, 15);

@@ -461,6 +461,36 @@
                             </StackPanel>
                         </Grid>
 
+                        <controls:SettingRowControl
+                            Title="Let sleep happen when media is left playing"
+                            Description="Off: audio or video always keeps the PC awake"
+                            IsChecked="{Binding EndMediaLeftPlaying}"
+                            ToggleToolTip="{x:Static svc:PlainEnglishTooltips.MediaLeftPlayingTooltip}" />
+
+                        <Grid
+                            ColumnDefinitions="*,Auto"
+                            ColumnSpacing="12"
+                            Background="Transparent"
+                            IsEnabled="{Binding EndMediaLeftPlaying}"
+                            ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.MediaLeftPlayingTooltip}">
+                            <StackPanel Grid.Column="0" Spacing="1" VerticalAlignment="Center">
+                                <TextBlock
+                                    Text="Media left playing with no input for"
+                                    FontSize="12.5"
+                                    Foreground="{DynamicResource TextSecondaryBrush}"
+                                    TextWrapping="Wrap" />
+                                <TextBlock
+                                    Text="Adapts to your habits once learned (min 45)"
+                                    FontSize="11.5"
+                                    Foreground="{DynamicResource TextMutedBrush}"
+                                    TextWrapping="Wrap" />
+                            </StackPanel>
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                <TextBox Theme="{StaticResource ValueTextBox}" Width="68" Text="{Binding MediaLeftPlayingMinutes}" />
+                                <TextBlock Classes="control-label" Width="26" Text="min" />
+                            </StackPanel>
+                        </Grid>
+
                         <Border Classes="divider" />
 
                         <controls:SettingRowControl

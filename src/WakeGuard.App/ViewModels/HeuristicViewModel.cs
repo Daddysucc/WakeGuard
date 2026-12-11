@@ -241,6 +241,8 @@ public sealed partial class HeuristicViewModel : ObservableObject
 
     [ObservableProperty] private bool _enableGameDetection = true;
     [ObservableProperty] private int _unattendedGameFallbackMinutes = 60;
+    [ObservableProperty] private bool _endMediaLeftPlaying;
+    [ObservableProperty] private int _mediaLeftPlayingMinutes = 120;
     [ObservableProperty] private int _gameAltTabGraceSeconds = 75;
     [ObservableProperty] private bool _respectActiveRdpSession = true;
     [ObservableProperty] private int _rdpIdleFallbackMinutes = 0;
@@ -330,6 +332,8 @@ public sealed partial class HeuristicViewModel : ObservableObject
     partial void OnEnableAdaptiveRoutineLearningChanged(bool value) => Persist();
     partial void OnEnableGameDetectionChanged(bool value) => Persist();
     partial void OnUnattendedGameFallbackMinutesChanged(int value) => Persist();
+    partial void OnEndMediaLeftPlayingChanged(bool value) => Persist();
+    partial void OnMediaLeftPlayingMinutesChanged(int value) => Persist();
     partial void OnGameAltTabGraceSecondsChanged(int value) => Persist();
     partial void OnRespectActiveRdpSessionChanged(bool value) => Persist();
     partial void OnRdpIdleFallbackMinutesChanged(int value) => Persist();
@@ -479,6 +483,8 @@ public sealed partial class HeuristicViewModel : ObservableObject
             EnableAdaptiveRoutineLearning = h.EnableAdaptiveRoutineLearning;
             EnableGameDetection = h.EnableGameDetection;
             UnattendedGameFallbackMinutes = Math.Clamp(h.UnattendedGameFallbackMinutes, 0, 480);
+            EndMediaLeftPlaying = h.EndMediaLeftPlaying;
+            MediaLeftPlayingMinutes = Math.Clamp(h.MediaLeftPlayingMinutes, 30, 480);
             GameAltTabGraceSeconds = Math.Clamp(h.GameAltTabGraceSeconds, 0, 300);
             RespectActiveRdpSession = h.RespectActiveRdpSession;
             RdpIdleFallbackMinutes = Math.Clamp(h.RdpIdleFallbackMinutes, 0, 480);
@@ -527,6 +533,8 @@ public sealed partial class HeuristicViewModel : ObservableObject
             h.EnableAdaptiveRoutineLearning = EnableAdaptiveRoutineLearning;
             h.EnableGameDetection = EnableGameDetection;
             h.UnattendedGameFallbackMinutes = Math.Clamp(UnattendedGameFallbackMinutes, 0, 480);
+            h.EndMediaLeftPlaying = EndMediaLeftPlaying;
+            h.MediaLeftPlayingMinutes = Math.Clamp(MediaLeftPlayingMinutes, 30, 480);
             h.GameAltTabGraceSeconds = Math.Clamp(GameAltTabGraceSeconds, 0, 300);
             h.RespectActiveRdpSession = RespectActiveRdpSession;
             h.RdpIdleFallbackMinutes = Math.Clamp(RdpIdleFallbackMinutes, 0, 480);

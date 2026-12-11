@@ -152,6 +152,13 @@ public sealed class HeuristicAutoSleepEvaluator
     private const double SignalActiveForFeedback = 0.2;
     private TimeSpan _backgroundAppHoldElapsed = TimeSpan.Zero;
     private readonly List<string> _deferredAdaptationEvents = [];
+
+    private bool _mediaCutoffAnnounced;
+    private bool _mediaLeftPlayingNow;
+    private bool _mediaCutoffAtSleep;
+    private const double MinMediaCutoffMinutes = 45.0;
+    // Up to a 4K stream (~25 Mbit/s): heavier traffic is a real download and still holds
+    private const double MaxMediaStreamKBps = 3500.0;
     private TimeSpan _nonGameFullscreenQuietElapsed = TimeSpan.Zero;
     private TimeSpan _silentCaptureQuietElapsed = TimeSpan.Zero;
     private PostWakeObservationWindow? _postWakeObs;
@@ -253,6 +260,10 @@ public sealed class HeuristicAutoSleepEvaluator
             CreditSignals(_signalsActiveAtSleep, cared: false, resumedUtc, _deferredAdaptationEvents);
             _signalsActiveAtSleep = [];
         }
+        if (_lastSleepExecutedUtc is { } mediaSleptAt && resumedUtc - mediaSleptAt > PrematureSleepWindow)
+        {
+            _mediaCutoffAtSleep = false;
+        }
         _lastSleepExecutedUtc = null;
     }
 
@@ -262,6 +273,13 @@ public sealed class HeuristicAutoSleepEvaluator
         _lastSleepExecutedUtc = nowUtc;
         _appsBusyAtSleep = RecentBusyApps(nowUtc);
         _signalsActiveAtSleep = RecentActiveSignals();
+        _mediaCutoffAtSleep = _mediaLeftPlayingNow;
+    }
+
+    private void ObjectToMediaCutoff(DateTimeOffset nowUtc, List<string> events)
+    {
+        var extra = _tracker.AddMediaPatience(nowUtc);
+        events.Add($"You objected to sleeping with media left playing (a long movie or playlist?): waiting +{extra:0}m longer before media stops holding the PC awake.");
     }
 
     private List<string> RecentActiveSignals() =>
@@ -410,6 +428,11 @@ public sealed class HeuristicAutoSleepEvaluator
         _tracker.RecordRoutineCancelOrDelay(nowUtc);
         CreditApps(RecentBusyApps(nowUtc), cared: true, nowUtc, _deferredAdaptationEvents);
         CreditSignals(RecentActiveSignals(), cared: true, nowUtc, _deferredAdaptationEvents);
+        if (_mediaLeftPlayingNow)
+        {
+            ObjectToMediaCutoff(nowUtc, _deferredAdaptationEvents);
+            _mediaLeftPlayingNow = false;
+        }
     }
 
     public void RecordDisplayOnlyActionCompleted(TimeSpan cooldown, DateTimeOffset nowUtc)
@@ -703,6 +726,51 @@ public sealed class HeuristicAutoSleepEvaluator
                     : $"Active gameplay — holding sleep ({procLabel}, {layerLabel})";
         }
 
+        // Media left playing (opt-in): audio / video that has played this long with nobody at the PC stops holding it
+        // awake. The cutoff is your configured minutes, or the learned length of such breaks once that is well known
+        // (movies you sit through without touching anything teach it to wait longer). Calls, remote sessions and
+        // Allowed callers still hold.
+        double mediaCutoffMinutes = Math.Clamp(config.MediaLeftPlayingMinutes, 30, 480);
+        LearnedAwayTarget? learnedMediaBreak = null;
+        if (config.EndMediaLeftPlaying && hasNonGameAudio && config.EnableAdaptiveRoutineLearning && !lowBatteryOverride)
+        {
+            learnedMediaBreak = _tracker.EstimateAwayTarget(
+                absenceStartUtc, AwayContext.Media, lookAheadMinutes: 30, returnProbability: 0.15,
+                Math.Max(MinMediaCutoffMinutes, mediaCutoffMinutes * 0.5), Math.Max(60.0, mediaCutoffMinutes * 2.0));
+            if (learnedMediaBreak is { Confidence: >= 0.7 } lm)
+            {
+                mediaCutoffMinutes = lm.Confidence * lm.TargetMinutes + (1.0 - lm.Confidence) * mediaCutoffMinutes;
+            }
+        }
+        // Each time you objected (a movie longer than the cutoff, a long playlist) it waits longer
+        var mediaPatience = _tracker.GetMediaPatienceMinutes(nowUtc);
+        mediaCutoffMinutes += mediaPatience;
+        var mediaLeftPlaying = config.EndMediaLeftPlaying
+            && hasNonGameAudio
+            && !rdpWithinHold
+            && (telemetry.ActiveMicCaptureApps?.Count ?? 0) == 0
+            && (telemetry.ActiveWebcamApps?.Count ?? 0) == 0
+            && allowedRequests.Count == 0
+            && combinedInputIdle >= TimeSpan.FromMinutes(mediaCutoffMinutes);
+        _mediaLeftPlayingNow = mediaLeftPlaying;
+        if (mediaLeftPlaying)
+        {
+            var mediaApps = string.Join(", ", telemetry.ActiveAudioPlaybackApps.Where(a => !MatchesGameProcess(a, game?.ProcessName)).Take(2));
+            var mediaNote = $"Media left playing ({mediaApps}) with no input for {(int)combinedInputIdle.TotalMinutes}m — no longer holding awake"
+                + (learnedMediaBreak is { Confidence: >= 0.7 } lmb ? $" (learned: you're usually back within {lmb.TargetMinutes:0}m around {lmb.ContextLabel})" : string.Empty)
+                + (mediaPatience >= 1.0 ? $" (+{mediaPatience:0}m after past objections)" : string.Empty);
+            gameStatusNote = gameStatusNote is null ? mediaNote : $"{gameStatusNote} · {mediaNote}";
+            if (!_mediaCutoffAnnounced)
+            {
+                _mediaCutoffAnnounced = true;
+                adaptationEvents.Add($"Media left playing ({mediaApps}) for {(int)combinedInputIdle.TotalMinutes}m with nobody around: no longer holding the PC awake.");
+            }
+        }
+        else
+        {
+            _mediaCutoffAnnounced = false;
+        }
+
         // In unattended game menu fallback, suppress the game's render-loop GPU score (and moderate render CPU loop)
         // so static high-GPU title/pause screens don't keep the PC awake indefinitely overnight.
         if (isUnattendedGameFallback && cpuScore.ActivityScore > 0 && cpuScore.ActivityScore < 2.2)
@@ -735,6 +803,25 @@ public sealed class HeuristicAutoSleepEvaluator
                 IsRelativeSurge = false,
                 ReasonText = $"Ignored during unattended game menu fallback ({game!.ProcessName} idle {(int)combinedInputIdle.TotalMinutes}m)"
             };
+        }
+
+        // Media left playing: the player's own decode CPU/GPU and a stream-sized download are the media itself, not
+        // other work. Heavier load (a real job, a big download) still holds.
+        if (mediaLeftPlaying)
+        {
+            const string mediaLoad = "Playback load ignored: media left playing with nobody around";
+            if (cpuScore.ActivityScore > 0 && cpuScore.ActivityScore < 2.2)
+            {
+                cpuScore = cpuScore with { ActivityScore = 0, EffectiveContribution = 0, ReasonText = mediaLoad };
+            }
+            if (gpuScore.Status != SignalReliabilityStatus.Unavailable && gpuScore.ActivityScore < 2.2)
+            {
+                gpuScore = gpuScore with { ActivityScore = 0, EffectiveContribution = 0, IsRelativeSurge = false, ReasonText = mediaLoad };
+            }
+            if (networkScore.Status != SignalReliabilityStatus.Unavailable && netSmoothed <= MaxMediaStreamKBps)
+            {
+                networkScore = networkScore with { ActivityScore = 0, EffectiveContribution = 0, IsRelativeSurge = false, ReasonText = mediaLoad };
+            }
         }
 
         // OS Idle-Maintenance Fingerprinting: Windows maintenance tasks run deliberately when idle; cap hold to 10m while away.
@@ -831,15 +918,20 @@ public sealed class HeuristicAutoSleepEvaluator
         signalScores.Add(networkScore);
         signalScores.Add(diskScore);
 
+        // A player left running holds its own requests (keep display on / system awake); past the cutoff those go too
+        bool IsLeftPlayingMedia(ExternalRequestInfo r) =>
+            mediaLeftPlaying && telemetry.ActiveAudioPlaybackApps.Any(a => MatchesGameProcess(r.CallerName, a));
         var nonAllowedDisplayRequests = extRequests
             .Where(r => !IsRequestExplicitlyAllowed(r)
                         && (r.RequestFlags & PowerRequestTypeFlags.Display) != 0
-                        && (!isUnattendedGameFallback || !MatchesGameProcess(r.CallerName, game?.ProcessName)))
+                        && (!isUnattendedGameFallback || !MatchesGameProcess(r.CallerName, game?.ProcessName))
+                        && !IsLeftPlayingMedia(r))
             .ToList();
         var nonAllowedSystemRequests = extRequests
             .Where(r => !IsRequestExplicitlyAllowed(r)
                         && (r.RequestFlags & (PowerRequestTypeFlags.System | PowerRequestTypeFlags.Execution | PowerRequestTypeFlags.AwayMode)) != 0
-                        && (!isUnattendedGameFallback || !MatchesGameProcess(r.CallerName, game?.ProcessName)))
+                        && (!isUnattendedGameFallback || !MatchesGameProcess(r.CallerName, game?.ProcessName))
+                        && !IsLeftPlayingMedia(r))
             .ToList();
 
         string? allowedNote = allowedRequests.Count > 0
@@ -875,7 +967,7 @@ public sealed class HeuristicAutoSleepEvaluator
         // while diskOrNetActive guarantees BackgroundWork holds the PC awake (and lets displays dim).
         var nonDisplayVeto = DetectNonDisplayTier1Veto(
             telemetry, allowedRequests, rdpWithinHold, remoteLabel,
-            game, gamePastFallbackTimeout, config.StuckDisplayRequestThresholdMinutes, anyNonExtWork, elapsedSec, nowUtc);
+            game, gamePastFallbackTimeout, config.StuckDisplayRequestThresholdMinutes, anyNonExtWork, elapsedSec, nowUtc, mediaLeftPlaying);
 
         // Low-battery safety sleeps an unattended PC early, but never through something clearly in use (sound, a
         // call, a game, a remote session): those are left to Windows' own critical-battery action.
@@ -1914,7 +2006,8 @@ public sealed class HeuristicAutoSleepEvaluator
         int stuckDisplayThresholdMinutes,
         bool anyNonExtWork,
         double elapsedSec,
-        DateTimeOffset nowUtc)
+        DateTimeOffset nowUtc,
+        bool mediaLeftPlaying = false)
     {
         var inputIdle = t.KeyboardIdle < t.MouseIdle ? t.KeyboardIdle : t.MouseIdle;
         if (inputIdle < TimeSpan.FromSeconds(15))
@@ -1948,9 +2041,11 @@ public sealed class HeuristicAutoSleepEvaluator
                 : $"active game ({game.ProcessName}, {layerText})";
         }
 
-        var audibleApps = isUnattendedGameFallback
-            ? t.ActiveAudioPlaybackApps.Where(a => !MatchesGameProcess(a, game?.ProcessName)).ToList()
-            : t.ActiveAudioPlaybackApps;
+        IReadOnlyList<string> audibleApps = mediaLeftPlaying
+            ? []
+            : isUnattendedGameFallback
+                ? t.ActiveAudioPlaybackApps.Where(a => !MatchesGameProcess(a, game?.ProcessName)).ToList()
+                : t.ActiveAudioPlaybackApps;
         if (audibleApps.Count > 0)
         {
             _nonGameFullscreenQuietElapsed = TimeSpan.Zero;
@@ -1963,6 +2058,7 @@ public sealed class HeuristicAutoSleepEvaluator
 
         if (_lastAudioStoppedUtc.HasValue
             && nowUtc - _lastAudioStoppedUtc.Value < TimeSpan.FromSeconds(15)
+            && !mediaLeftPlaying
             && (!isUnattendedGameFallback || !_lastAudioWasGameOnly))
         {
             _nonGameFullscreenQuietElapsed = TimeSpan.Zero;
@@ -2011,10 +2107,11 @@ public sealed class HeuristicAutoSleepEvaluator
         var allowVisualVetoes = !t.IsSessionLocked && t.DisplayPowerState != DisplayState.Off;
         var fullscreenIsOnlyGame = isUnattendedGameFallback
             && (string.IsNullOrWhiteSpace(t.FullscreenAppName) || MatchesGameProcess(t.FullscreenAppName, game?.ProcessName));
-        var hasFullscreenVisual = allowVisualVetoes && t.IsFullscreenAppActive && !fullscreenIsOnlyGame;
+        var hasFullscreenVisual = allowVisualVetoes && t.IsFullscreenAppActive && !fullscreenIsOnlyGame && !mediaLeftPlaying;
         var isForegroundVideoApp = !string.IsNullOrWhiteSpace(t.ForegroundAppName)
             && VideoPlayerOrBrowserProcesses.Contains(t.ForegroundAppName);
         var hasWindowedVideoDecode = allowVisualVetoes
+            && !mediaLeftPlaying
             && !hasFullscreenVisual
             && t.GpuVideoDecodePercent >= 12.0
             && isForegroundVideoApp;
@@ -2300,6 +2397,7 @@ public sealed class HeuristicAutoSleepEvaluator
                 _appsBusyAtSleep = [];
                 CreditSignals(_signalsActiveAtSleep, cared: false, nowUtc, adaptationEvents);
                 _signalsActiveAtSleep = [];
+                _mediaCutoffAtSleep = false;
             }
             else if (hasInput && lastInputUtc >= _prematureSleepResumedUtc + WakeInputGrace)
             {
@@ -2308,6 +2406,11 @@ public sealed class HeuristicAutoSleepEvaluator
                 _appsBusyAtSleep = [];
                 CreditSignals(_signalsActiveAtSleep, cared: true, nowUtc, adaptationEvents);
                 _signalsActiveAtSleep = [];
+                if (_mediaCutoffAtSleep)
+                {
+                    ObjectToMediaCutoff(nowUtc, adaptationEvents);
+                    _mediaCutoffAtSleep = false;
+                }
                 var asleepFor = _prematureSleepResumedUtc - _prematureSleepAtUtc;
                 _sessionExtraPatienceMinutes = Math.Min(MaxSessionPatienceMinutes, _sessionExtraPatienceMinutes + PrematureSleepPatienceMinutes);
                 _tracker.RecordRoutineCancelOrDelay(_prematureSleepAtUtc);

@@ -273,6 +273,10 @@ public sealed class HeuristicBaselineState
 
     public PendingAwayEpisode? PendingAway { get; set; }
 
+    /// <summary>Extra minutes before "media left playing" counts, earned by objecting to such a sleep (fades).</summary>
+    public double MediaPatienceMinutes { get; set; }
+    public DateTimeOffset MediaPatienceUpdatedUtc { get; set; }
+
     /// <summary>Per app (normalized process name): evidence that you care, or don't, when it works while you're away.</summary>
     public Dictionary<string, AppCareRecord> AppCare { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
@@ -1470,6 +1474,34 @@ public sealed class HeuristicBaselineTracker
     }
 
     // ------------------------------------------------------------------------------------------------------------
+    // Media left playing: patience earned from objections
+    // ------------------------------------------------------------------------------------------------------------
+
+    public const double MediaPatienceStepMinutes = 30.0;
+    public const double MaxMediaPatienceMinutes = 180.0;
+    private const double MediaPatienceMemoryDays = 30.0;
+
+    /// <summary>Current extra wait before media left playing stops holding the PC awake (fades over ~a month).</summary>
+    public double GetMediaPatienceMinutes(DateTimeOffset nowUtc)
+    {
+        if (_state.MediaPatienceMinutes <= 0 || _state.MediaPatienceUpdatedUtc == default)
+        {
+            return 0.0;
+        }
+        var days = Math.Max(0.0, (nowUtc - _state.MediaPatienceUpdatedUtc).TotalDays);
+        return _state.MediaPatienceMinutes * Math.Exp(-days / MediaPatienceMemoryDays);
+    }
+
+    /// <summary>You objected to a media cutoff (a long movie, a long playlist): wait longer from now on. Returns the new extra wait.</summary>
+    public double AddMediaPatience(DateTimeOffset nowUtc)
+    {
+        _state.MediaPatienceMinutes = Math.Min(MaxMediaPatienceMinutes, GetMediaPatienceMinutes(nowUtc) + MediaPatienceStepMinutes);
+        _state.MediaPatienceUpdatedUtc = nowUtc;
+        _state.LastSavedUtc = nowUtc;
+        return _state.MediaPatienceMinutes;
+    }
+
+    // ------------------------------------------------------------------------------------------------------------
     // Signal trust learned from feedback
     // ------------------------------------------------------------------------------------------------------------
 
@@ -1682,6 +1714,11 @@ public sealed class HeuristicBaselineTracker
             .OrderBy(x => x.App, StringComparer.OrdinalIgnoreCase)
             .ToList();
         sb.AppendLine($"  Signal trust learned from your reactions (1.00 = neutral; drifts back over ~2 months): {string.Join(" · ", BoundsByKey.Keys.Select(k => $"{k} ×{GetRecord(k).FeedbackMultiplier:0.00}"))}");
+        var mediaPatience = GetMediaPatienceMinutes(DateTimeOffset.UtcNow);
+        if (mediaPatience >= 1.0)
+        {
+            sb.AppendLine($"  Media left playing: waiting +{mediaPatience:0}m longer than usual (you objected to such sleeps; fades over ~a month)");
+        }
         sb.AppendLine("  Apps working while you're away (evidence fades over ~30 days):");
         if (apps.Count == 0)
         {

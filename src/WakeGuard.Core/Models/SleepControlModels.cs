@@ -354,6 +354,13 @@ public sealed class HeuristicConfig
     public int PostGhostWakeFastSleepMinutes { get; set; } = 2;
     public int LowBatteryForceSleepPercent { get; set; } = 12;
     public bool EnableAdaptiveRoutineLearning { get; set; } = true;
+
+    /// <summary>
+    /// Opt-in: stop letting audio / video hold the PC awake once it has played this long with nobody touching the PC
+    /// (the learned length of your "media left playing" breaks once that is well known).
+    /// </summary>
+    public bool EndMediaLeftPlaying { get; set; } = false;
+    public int MediaLeftPlayingMinutes { get; set; } = 120;
 }
 
 public sealed class SleepControlSettings
