@@ -694,7 +694,9 @@ public sealed class HeuristicAutoSleepEvaluator
             totalContrib += s.EffectiveContribution;
         }
         var otherContrib = Math.Max(0.0, totalContrib - maxPrimaryContrib);
-        var compositeScore = Math.Clamp(maxPrimaryContrib * 0.85 + otherContrib * 0.35, 0.0, 1.5);
+        // Not capped above: every decision compares against thresholds well below 1, and the dashboard chart
+        // compresses large values, so the true magnitude of a work spike stays visible there.
+        var compositeScore = Math.Max(0.0, maxPrimaryContrib * 0.85 + otherContrib * 0.35);
         var anyPrimaryWork = maxPrimaryContrib * 0.85 >= profile.HoldThreshold;
         var anyNonExtWork = compositeScore >= profile.HoldThreshold;
         var isMultiPrimaryWork = activePrimarySignals >= 2;

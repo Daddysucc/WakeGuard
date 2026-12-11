@@ -119,8 +119,8 @@ public sealed class AwakeHistoryChart : Control
         double X(DateTimeOffset t) => left + (right - left) * Math.Clamp((t - data.StartUtc).TotalSeconds / span, 0, 1);
         DateTimeOffset T(double x) => data.StartUtc + TimeSpan.FromSeconds(span * Math.Clamp((x - left) / (right - left), 0, 1));
 
-        var maxScore = Math.Max(1.0, Math.Max(data.HoldThreshold * 1.35, data.Points.Count == 0 ? 0 : data.Points.Max(p => p.Score) * 1.1));
-        double Y(double score) => plotBottom - (plotBottom - plotTop) * Math.Clamp(score / maxScore, 0, 1);
+        var peakScore = data.Points.Count == 0 ? 0 : data.Points.Max(p => p.Score);
+        double Y(double score) => plotBottom - (plotBottom - plotTop) * ChartScoreScale.Fraction(score, data.HoldThreshold, peakScore);
 
         var accent = Color("AccentColor", Avalonia.Media.Color.FromRgb(0x7A, 0x9C, 0xF0));
         var warn = BrushColor("StatusWarnBrush", Avalonia.Media.Color.FromRgb(0xE0, 0xA0, 0x50));
@@ -165,6 +165,18 @@ public sealed class AwakeHistoryChart : Control
                 var lx = Math.Clamp(x - ft.Width / 2, 0, w - ft.Width);
                 ctx.DrawText(ft, new Point(lx, axisTop + 6));
             }
+        }
+
+        // Compressed (logarithmic) band above the knee: faint reference lines so its scale is readable
+        var knee = ChartScoreScale.Knee(data.HoldThreshold);
+        var faint = new Pen(new ImmutableSolidColorBrush(BrushColor("ChartGuideBrush", Colors.Gray), 0.35), 1, new DashStyle([1, 4], 0));
+        foreach (var gridScore in ChartScoreScale.GridLines)
+        {
+            if (gridScore <= knee * 1.15) continue;
+            var gy = Math.Round(Y(gridScore)) + 0.5;
+            ctx.DrawLine(faint, new Point(left, gy), new Point(right, gy));
+            var gl = Text(gridScore.ToString("0.0", CultureInfo.InvariantCulture), 10, textMuted);
+            ctx.DrawText(gl, new Point(left + 2, gy - gl.Height));
         }
 
         // Thresholds
@@ -426,4 +438,40 @@ public sealed class AwakeHistoryChart : Control
                 new GradientStop(Avalonia.Media.Color.FromArgb(bottomAlpha, c.R, c.G, c.B), 1)
             }
         };
+}
+
+/// <summary>
+/// Vertical scale for the work score: linear from 0 up to a knee just above the hold threshold (the bottom
+/// <see cref="LinearShare"/> of the plot), then logarithmic up to a ceiling. The hold and release lines stay put
+/// and prominent however high the score spikes, while excursions above them remain visible, just compressed.
+/// </summary>
+public static class ChartScoreScale
+{
+    public const double LinearShare = 0.65;
+
+    /// <summary>Lowest top-of-chart score; the composite score's natural range tops out a little below it.</summary>
+    public const double MinCeiling = 5.0;
+
+    public static IReadOnlyList<double> GridLines { get; } = [1.0, 2.0, 4.0];
+
+    public static double Knee(double holdThreshold) => Math.Max(0.5, holdThreshold * 1.15);
+
+    /// <summary>Height fraction (0 = bottom, 1 = top) for <paramref name="score"/>.</summary>
+    public static double Fraction(double score, double holdThreshold, double peakScore = 0)
+    {
+        if (!(score > 0))
+        {
+            return 0; // also catches NaN
+        }
+
+        var knee = Knee(holdThreshold);
+        if (score <= knee)
+        {
+            return LinearShare * score / knee;
+        }
+
+        var ceiling = Math.Max(Math.Max(MinCeiling, knee * 2), double.IsFinite(peakScore) ? peakScore : 0);
+        var logPart = Math.Log(score / knee) / Math.Log(ceiling / knee);
+        return Math.Min(1.0, LinearShare + (1 - LinearShare) * logPart);
+    }
 }
