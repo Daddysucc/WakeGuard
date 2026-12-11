@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.5
+
+- Apps now show by the name they give themselves, read from the program's own file: for example "Microsoft Edge" instead of "msedge", and "Visual Studio Code" instead of "Code". This works for any app on any PC. Before, names came from a short built-in list, and every other app showed by its program name.
+- When an app keeps the PC awake without saying why, WakeGuard now also guesses what kind of program it is from its description: a media player, browser, backup or file sync tool, downloader, installer or updater, encoder, recorder, security scan, script, chat app or background service.
+- Video playing in a window now counts for any player or browser whose description says that's what it is, not only ones on the built-in list.
+- The awake-history chart is smoothed. Its line shows the trend instead of every minute's ups and downs, and a faint band behind it shows the real highs and lows, so short spikes still show. Hovering shows the exact score at that minute and the average around it. Smoothing never runs across a sleep or a gap.
+
 ## 1.0.4
 
 WakeGuard now tells you plainly what's keeping your PC awake, why, and when it will sleep. You can see it on the dashboard, in the window title and in the tray tooltip, without opening Heuristic's details.
