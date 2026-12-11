@@ -93,7 +93,18 @@ public sealed record RemoteSessionSnapshot(
     bool IsRdpSessionActive,
     string? SessionProtocol,
     string? ClientName,
-    int ActiveRdpSessionCount = 0);
+    int ActiveRdpSessionCount = 0,
+    string? StreamingHost = null)
+{
+    /// <summary>An RDP session or a live remote streaming / remote control session (Sunshine, Parsec, ...).</summary>
+    public bool IsRemoteActive => IsRdpSessionActive || !string.IsNullOrWhiteSpace(StreamingHost);
+
+    /// <summary>Readable name of the remote session, e.g. "Remote Desktop (RDP) session (LAPTOP)" or "remote streaming session (Sunshine)".</summary>
+    public static string Describe(RemoteSessionSnapshot? s) =>
+        s is { IsRdpSessionActive: false, StreamingHost: { Length: > 0 } host }
+            ? $"remote streaming session ({host})"
+            : $"Remote Desktop (RDP) session{(string.IsNullOrWhiteSpace(s?.ClientName) ? string.Empty : $" ({s!.ClientName})")}";
+}
 
 public sealed class GameFilterLists
 {

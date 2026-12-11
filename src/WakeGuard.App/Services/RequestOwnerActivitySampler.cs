@@ -144,7 +144,7 @@ internal sealed partial class RequestOwnerActivitySampler
         return map;
     }
 
-    private static bool TryReadCounters(int pid, out string name, out double cpuMs, out ulong ioBytes)
+    internal static bool TryReadCounters(int pid, out string name, out double cpuMs, out ulong ioBytes)
     {
         name = string.Empty;
         cpuMs = 0;

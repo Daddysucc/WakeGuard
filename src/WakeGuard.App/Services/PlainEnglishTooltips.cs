@@ -305,7 +305,7 @@ public static class PlainEnglishTooltips
         "Optional comma- or line-separated process names or window-title keywords to exclude from game detection if an app triggers a false positive. Overrides all automatic detection layers and the Allowlist.";
 
     public const string RdpAwarenessTooltip =
-        "Uses native Windows Terminal Services session queries to keep your PC awake while an active Remote Desktop (RDP) session is connected, without port scanning or probing third-party streaming tools.";
+        "Keeps your PC awake while you use it from elsewhere: an active Remote Desktop (RDP) session (native Windows session queries), or a live remote streaming / remote control session from hosts such as Sunshine, Parsec, RustDesk, AnyDesk, TeamViewer or Chrome Remote Desktop (detected by the host actually streaming traffic, not just running). No port scanning or network probing.";
 
     public const string RdpIdleFallbackTooltip =
         "Optional safety timeout while connected over RDP: set to 0 to hold indefinitely while any RDP session stays active, or enter minutes of zero input before allowing sleep even during an active RDP connection.";

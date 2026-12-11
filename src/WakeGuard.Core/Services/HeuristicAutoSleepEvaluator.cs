@@ -596,17 +596,15 @@ public sealed class HeuristicAutoSleepEvaluator
         var allowedRequests = extRequests.Where(IsRequestExplicitlyAllowed).ToList();
 
         // Compute RDP session status and game detection context
-        var rdpActive = config.RespectActiveRdpSession && telemetry.RemoteSession is { IsRdpSessionActive: true };
+        var rdpActive = config.RespectActiveRdpSession && telemetry.RemoteSession is { IsRemoteActive: true };
         var rdpWithinHold = rdpActive
             && (config.RdpIdleFallbackMinutes <= 0
                 || combinedInputIdle < TimeSpan.FromMinutes(Math.Clamp(config.RdpIdleFallbackMinutes, 0, 480)));
-        var rdpClientSuffix = !string.IsNullOrWhiteSpace(telemetry.RemoteSession?.ClientName)
-            ? $" ({telemetry.RemoteSession!.ClientName})"
-            : string.Empty;
+        var remoteLabel = RemoteSessionSnapshot.Describe(telemetry.RemoteSession);
         string? rdpStatusNote = rdpWithinHold
-            ? $"Active Remote Desktop (RDP) session{rdpClientSuffix} — holding sleep"
+            ? $"Active {remoteLabel} — holding sleep"
             : rdpActive
-                ? $"Remote Desktop (RDP) session{rdpClientSuffix} idle past {config.RdpIdleFallbackMinutes}m fallback — sleep allowed"
+                ? $"{char.ToUpperInvariant(remoteLabel[0])}{remoteLabel[1..]} idle past {config.RdpIdleFallbackMinutes}m fallback — sleep allowed"
                 : null;
 
         var game = config.EnableGameDetection && telemetry.GameDetection is { IsGameDetected: true }
@@ -875,7 +873,7 @@ public sealed class HeuristicAutoSleepEvaluator
         // Passing gamePastFallbackTimeout lets an idle patching game drop its display/game Tier-1 lock
         // while diskOrNetActive guarantees BackgroundWork holds the PC awake (and lets displays dim).
         var nonDisplayVeto = DetectNonDisplayTier1Veto(
-            telemetry, allowedRequests, rdpWithinHold, rdpClientSuffix,
+            telemetry, allowedRequests, rdpWithinHold, remoteLabel,
             game, gamePastFallbackTimeout, config.StuckDisplayRequestThresholdMinutes, anyNonExtWork, elapsedSec, nowUtc);
 
         // Low-battery safety sleeps an unattended PC early, but never through something clearly in use (sound, a
@@ -920,7 +918,8 @@ public sealed class HeuristicAutoSleepEvaluator
             isUserActive: isUserActiveNow,
             elapsedMin,
             isGaming: game is not null && combinedInputIdle < TimeSpan.FromMinutes(2),
-            isMediaPlaying: hasNonGameAudio);
+            isMediaPlaying: hasNonGameAudio,
+            isRemote: rdpWithinHold);
 
         // Follow the current break (if any) so its length is learned once you're back. A call or a remote session means
         // you may be there without touching anything, so such a break is not learned from.
@@ -1908,7 +1907,7 @@ public sealed class HeuristicAutoSleepEvaluator
         SystemTelemetrySnapshot t,
         IReadOnlyList<ExternalRequestInfo> allowedRequests,
         bool rdpWithinHold,
-        string rdpClientSuffix,
+        string remoteLabel,
         GameDetectionSnapshot? game,
         bool isUnattendedGameFallback,
         int stuckDisplayThresholdMinutes,
@@ -1935,7 +1934,7 @@ public sealed class HeuristicAutoSleepEvaluator
         {
             _nonGameFullscreenQuietElapsed = TimeSpan.Zero;
             _silentCaptureQuietElapsed = TimeSpan.Zero;
-            return $"active Remote Desktop (RDP) session{rdpClientSuffix}";
+            return $"active {remoteLabel}";
         }
 
         if (game is not null && !isUnattendedGameFallback)

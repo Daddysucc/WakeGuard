@@ -527,6 +527,52 @@ public sealed class GameDetectionAndRdpTests
     }
 
     [Fact]
+    public void RemoteStreamingSession_HoldsLikeRdp_AndIsNamedAsStreaming()
+    {
+        var streaming = new RemoteSessionSnapshot(false, null, null, 0, StreamingHost: "Sunshine");
+        var hEval = new HeuristicAutoSleepEvaluator(new HeuristicBaselineTracker(null, T0));
+        hEval.Reset(T0);
+        var hCfg = new HeuristicConfig { Sensitivity = HeuristicSensitivity.Balanced, RespectActiveRdpSession = true, RdpIdleFallbackMinutes = 0 };
+
+        var hold = hEval.Evaluate(hCfg, MakeTelemetry(inputIdle: TimeSpan.FromMinutes(30), rdp: streaming), T0.AddMinutes(30));
+        Assert.Equal(HeuristicPhase.ActiveUse, hold.Phase);
+        Assert.Contains("remote streaming session (Sunshine)", hold.PlainEnglishSummary, StringComparison.OrdinalIgnoreCase);
+
+        var asEval = new AutoSleepEvaluator();
+        asEval.Reset(T0);
+        var asCfg = new AutoSleepConfig { SleepIdleMinutes = 15, RespectActiveRdpSession = true, RdpIdleFallbackMinutes = 0 };
+        var paused = asEval.Evaluate(asCfg, MakeTelemetry(inputIdle: TimeSpan.FromMinutes(25), rdp: streaming), T0.AddMinutes(25));
+        Assert.False(paused.ShouldTriggerSleepWarning);
+        Assert.Contains("Sunshine", paused.SuppressedByReason, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void StreamingHostDetector_NeedsSustainedTraffic_AndRidesOutAStillScreen()
+    {
+        var d = new StreamingHostDetector();
+        var t = T0;
+        Dictionary<string, double> Rate(double kbps) => new() { ["Sunshine"] = kbps };
+
+        Assert.Null(d.Update(Rate(2), t));                        // idle host: keep-alives only
+        Assert.Null(d.Update(Rate(900), t = t.AddSeconds(5)));    // one burst is not a session
+        Assert.Null(d.Update(Rate(3), t = t.AddSeconds(5)));
+        Assert.Null(d.Update(Rate(900), t = t.AddSeconds(5)));
+        Assert.Equal("Sunshine", d.Update(Rate(1200), t = t.AddSeconds(5)));
+
+        // A still screen sends little; the session survives under a minute of quiet
+        Assert.Equal("Sunshine", d.Update(Rate(10), t = t.AddSeconds(5)));
+        Assert.Equal("Sunshine", d.Update(Rate(10), t = t.AddSeconds(40)));
+        Assert.Equal("Sunshine", d.Update(Rate(80), t = t.AddSeconds(5)));
+        Assert.Equal("Sunshine", d.Update(Rate(10), t = t.AddSeconds(5)));
+        Assert.Null(d.Update(Rate(10), t = t.AddSeconds(61)));
+
+        // Host process gone ends the session at once
+        d.Update(Rate(900), t = t.AddSeconds(5));
+        Assert.Equal("Sunshine", d.Update(Rate(900), t = t.AddSeconds(5)));
+        Assert.Null(d.Update(new Dictionary<string, double>(), t.AddSeconds(5)));
+    }
+
+    [Fact]
     public async Task OverrideManagementService_TwoWaySync_RemovesAlwaysAllowedKeysWhenEntityLeavesAllowed()
     {
         using var db = new TempDatabaseFixture();

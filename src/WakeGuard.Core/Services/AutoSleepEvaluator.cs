@@ -62,17 +62,15 @@ public sealed class AutoSleepEvaluator
         }
 
         // Native Windows Remote Desktop (RDP) session awareness
-        var rdpActive = config.RespectActiveRdpSession && telemetry.RemoteSession is { IsRdpSessionActive: true };
+        var rdpActive = config.RespectActiveRdpSession && telemetry.RemoteSession is { IsRemoteActive: true };
         var rdpWithinHold = rdpActive
             && (config.RdpIdleFallbackMinutes <= 0
                 || combinedInputIdle < TimeSpan.FromMinutes(Math.Clamp(config.RdpIdleFallbackMinutes, 0, 480)));
-        var rdpClientSuffix = !string.IsNullOrWhiteSpace(telemetry.RemoteSession?.ClientName)
-            ? $" ({telemetry.RemoteSession!.ClientName})"
-            : string.Empty;
+        var remoteLabel = RemoteSessionSnapshot.Describe(telemetry.RemoteSession);
         string? rdpStatusNote = rdpWithinHold
-            ? $"Active Remote Desktop (RDP) session{rdpClientSuffix} — holding sleep"
+            ? $"Active {remoteLabel} — holding sleep"
             : rdpActive
-                ? $"Remote Desktop (RDP) session{rdpClientSuffix} idle past {config.RdpIdleFallbackMinutes}m fallback — sleep allowed"
+                ? $"{char.ToUpperInvariant(remoteLabel[0])}{remoteLabel[1..]} idle past {config.RdpIdleFallbackMinutes}m fallback — sleep allowed"
                 : null;
 
         // Layered Game Detection + Unattended Game Menu Fallback
@@ -142,7 +140,7 @@ public sealed class AutoSleepEvaluator
 
         if (rdpWithinHold)
         {
-            activeMediaSuppression = $"Paused: active Remote Desktop (RDP) session{rdpClientSuffix}";
+            activeMediaSuppression = $"Paused: active {remoteLabel}";
             _lastMediaActivityUtc = nowUtc;
         }
         else if (game is not null && !isUnattendedGameFallback)

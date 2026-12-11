@@ -210,9 +210,14 @@ public static class SleepControlTechnicalDetailsFormatter
         }
 
         var fbText = idleFallbackMinutes > 0 ? $"{idleFallbackMinutes}m idle fallback" : "Indefinite hold";
-        if (rdp is null || !rdp.IsRdpSessionActive)
+        if (rdp is null || !rdp.IsRemoteActive)
         {
-            return $"Local console / No active RDP ({fbText})";
+            return $"Local console / No active RDP or remote streaming ({fbText})";
+        }
+
+        if (!rdp.IsRdpSessionActive)
+        {
+            return $"Active remote streaming ({rdp.StreamingHost}, {fbText})";
         }
 
         var client = string.IsNullOrWhiteSpace(rdp.ClientName) ? "unknown client" : rdp.ClientName;

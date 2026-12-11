@@ -64,6 +64,9 @@ public sealed class HourlyUsageProfile
 
     /// <summary>Minutes per hour spent actively playing (a game open and recent input).</summary>
     public double[] HourlyGamingMinutes { get; set; } = new double[24];
+
+    /// <summary>Minutes per hour used from elsewhere: an RDP or remote streaming session holding the PC.</summary>
+    public double[] HourlyRemoteMinutes { get; set; } = new double[24];
     public DateTimeOffset LastDecayUtc { get; set; }
 
     /// <summary>
@@ -95,6 +98,8 @@ public sealed class HourlyUsageProfile
             MediaAwayCounts = new double[24 * AwayBuckets.Count];
         if (HourlyMediaMinutes is null || HourlyMediaMinutes.Length != 24)
             HourlyMediaMinutes = Resize24(HourlyMediaMinutes);
+        if (HourlyRemoteMinutes is null || HourlyRemoteMinutes.Length != 24)
+            HourlyRemoteMinutes = Resize24(HourlyRemoteMinutes);
     }
 
     public double[] AwayCountsFor(AwayContext context) => context switch
@@ -650,7 +655,8 @@ public sealed class HeuristicBaselineTracker
         bool isUserActive,
         double elapsedMinutes,
         bool isGaming = false,
-        bool isMediaPlaying = false)
+        bool isMediaPlaying = false,
+        bool isRemote = false)
     {
         if (elapsedMinutes <= 0)
         {
@@ -675,6 +681,10 @@ public sealed class HeuristicBaselineTracker
             if (isMediaPlaying)
             {
                 routine.HourlyMediaMinutes[localHour] += dt;
+            }
+            if (isRemote)
+            {
+                routine.HourlyRemoteMinutes[localHour] += dt;
             }
         }
 
@@ -751,6 +761,7 @@ public sealed class HeuristicBaselineTracker
             routine.HourlyCancelWeight[h] *= decay;
             routine.HourlyGamingMinutes[h] *= decay;
             routine.HourlyMediaMinutes[h] *= decay;
+            routine.HourlyRemoteMinutes[h] *= decay;
         }
         for (var i = 0; i < routine.AwayCounts.Length; i++)
         {
@@ -808,7 +819,7 @@ public sealed class HeuristicBaselineTracker
         ];
     }
 
-    private enum ActivityKind { AtThePc, Gaming, Media }
+    private enum ActivityKind { AtThePc, Gaming, Media, Remote }
 
     private static RoutineHourAssessment AssessHour(
         int h,
@@ -852,6 +863,7 @@ public sealed class HeuristicBaselineTracker
         {
             ActivityKind.Gaming => ShareOfObserved(p, p.HourlyGamingMinutes, hour),
             ActivityKind.Media => ShareOfObserved(p, p.HourlyMediaMinutes, hour),
+            ActivityKind.Remote => ShareOfObserved(p, p.HourlyRemoteMinutes, hour),
             _ => HourActiveRatio(p, hour)
         });
 
@@ -874,7 +886,12 @@ public sealed class HeuristicBaselineTracker
 
         if (kind != ActivityKind.AtThePc)
         {
-            var activity = kind == ActivityKind.Gaming ? "gaming" : "watching / listening";
+            var activity = kind switch
+            {
+                ActivityKind.Gaming => "gaming",
+                ActivityKind.Remote => "connected remotely",
+                _ => "watching / listening"
+            };
             return new RoutineHourAssessment(
                 LearnedRoutineBand.Neutral,
                 1.0,
@@ -1240,10 +1257,20 @@ public sealed class HeuristicBaselineTracker
         return ActivityLikelihood(local.DayOfWeek, local.Hour, gaming);
     }
 
-    private (double Likelihood, string Label) ActivityLikelihood(DayOfWeek day, int hour, bool gaming)
+    private (double Likelihood, string Label) ActivityLikelihood(DayOfWeek day, int hour, bool gaming) =>
+        ActivityLikelihood(day, hour, gaming ? ActivityKind.Gaming : ActivityKind.Media);
+
+    private (double Likelihood, string Label) ActivityLikelihood(DayOfWeek day, int hour, ActivityKind kind)
     {
-        var assessment = AssessHour(hour, CombinedRoutine, RoutineLayers(day), gaming ? ActivityKind.Gaming : ActivityKind.Media);
+        var assessment = AssessHour(hour, CombinedRoutine, RoutineLayers(day), kind);
         return (assessment.ActiveRatio, assessment.Summary);
+    }
+
+    /// <summary>Blended share (0..1) of observed time around now spent connected over RDP or remote streaming.</summary>
+    public (double Likelihood, string Label) EvaluateRemoteLikelihood(DateTimeOffset nowUtc)
+    {
+        var local = nowUtc.ToLocalTime();
+        return ActivityLikelihood(local.DayOfWeek, local.Hour, ActivityKind.Remote);
     }
 
     // ------------------------------------------------------------------------------------------------------------
@@ -1408,6 +1435,7 @@ public sealed class HeuristicBaselineTracker
             Section("Usually away / asleep (sleeps sooner)", (d, h) => AssessHour(h, CombinedRoutine, RoutineLayers(d)).Band == LearnedRoutineBand.QuietOffHours);
             Section("Usually gaming", (d, h) => ActivityLikelihood(d, h, gaming: true).Likelihood >= 0.35);
             Section("Usually watching / listening", (d, h) => ActivityLikelihood(d, h, gaming: false).Likelihood >= 0.35);
+            Section("Usually connected remotely (RDP / streaming)", (d, h) => ActivityLikelihood(d, h, ActivityKind.Remote).Likelihood >= 0.35);
         }
 
         sb.AppendLine("  Breaks (how long you're usually away; half back within / most (80%) back within):");

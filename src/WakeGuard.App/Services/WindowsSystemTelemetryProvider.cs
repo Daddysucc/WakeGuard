@@ -77,6 +77,9 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
     private readonly BackgroundRefresher _audioRefresher = new("Audio/mic/webcam");
     private readonly BackgroundRefresher _resourceRefresher = new("GPU/disk counters");
     private readonly BackgroundRefresher _topCpuRefresher = new("Top CPU process");
+    private readonly BackgroundRefresher _streamingRefresher = new("Streaming hosts");
+    private readonly StreamingHostSampler _streamingSampler = new();
+    private DateTimeOffset _lastStreamingSampleUtc = DateTimeOffset.MinValue;
 
     private DateTimeOffset _lastAudioSampleUtc = DateTimeOffset.MinValue;
     private volatile AudioCache _audioCache = new([], 0, [], []);
@@ -265,9 +268,17 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
         GameDetectionSnapshot? gameDetection = pollGameDetection
             ? _gameDetectionProvider.Sample(gameFilters ?? new GameFilterLists(), minInputIdle, gameAltTabGraceSeconds, nowUtc)
             : null;
-        RemoteSessionSnapshot? remoteSession = pollRemoteSession
-            ? _remoteSessionProvider.Sample()
-            : null;
+        RemoteSessionSnapshot? remoteSession = null;
+        if (pollRemoteSession)
+        {
+            // Remote streaming hosts run all the time; a background sample measures whether one is actually streaming
+            if (nowUtc - _lastStreamingSampleUtc >= TimeSpan.FromSeconds(5)
+                && _streamingRefresher.TryStart(() => _streamingSampler.Sample(nowUtc)))
+            {
+                _lastStreamingSampleUtc = nowUtc;
+            }
+            remoteSession = _remoteSessionProvider.Sample() with { StreamingHost = _streamingSampler.ActiveHost };
+        }
 
         return new SystemTelemetrySnapshot(
             SampledUtc: nowUtc,
