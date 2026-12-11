@@ -63,6 +63,23 @@ public sealed class AwakeHistoryChart : Control
 
     private double? _hoverX;
 
+    // The smoothed runs for the current data and width (hovering redraws often; the data changes about once a minute)
+    private (AwakeHistoryData Data, double Width, List<IReadOnlyList<SmoothedPoint>> Runs)? _smoothed;
+
+    private List<IReadOnlyList<SmoothedPoint>> SmoothedRuns(AwakeHistoryData data, double plotWidth)
+    {
+        if (_smoothed is { } c && ReferenceEquals(c.Data, data) && Math.Abs(c.Width - plotWidth) < 0.5)
+        {
+            return c.Runs;
+        }
+        var span = data.EndUtc - data.StartUtc;
+        var bucket = TimeSpan.FromSeconds(span.TotalSeconds / Math.Max(40, plotWidth / 2));
+        var sigma = ChartSmoothing.SigmaFor(span);
+        var runs = SplitRuns(data.Points).Where(r => r.Count > 0).Select(r => ChartSmoothing.Smooth(r, bucket, sigma)).ToList();
+        _smoothed = (data, plotWidth, runs);
+        return runs;
+    }
+
     static AwakeHistoryChart()
     {
         AffectsRender<AwakeHistoryChart>(DataProperty);
@@ -119,7 +136,9 @@ public sealed class AwakeHistoryChart : Control
         double X(DateTimeOffset t) => left + (right - left) * Math.Clamp((t - data.StartUtc).TotalSeconds / span, 0, 1);
         DateTimeOffset T(double x) => data.StartUtc + TimeSpan.FromSeconds(span * Math.Clamp((x - left) / (right - left), 0, 1));
 
-        var peakScore = data.Points.Count == 0 ? 0 : data.Points.Max(p => p.Score);
+        var smoothed = SmoothedRuns(data, right - left);
+        // Scale to the band's top, not the raw peak, so one spike doesn't squash the rest of the chart
+        var peakScore = smoothed.Count == 0 ? 0 : smoothed.SelectMany(r => r).Max(p => p.High);
         double Y(double score) => plotBottom - (plotBottom - plotTop) * ChartScoreScale.Fraction(score, data.HoldThreshold, peakScore);
 
         var accent = Color("AccentColor", Avalonia.Media.Color.FromRgb(0x7A, 0x9C, 0xF0));
@@ -199,38 +218,59 @@ public sealed class AwakeHistoryChart : Control
             lastLabelRight = bx + bw;
         }
 
-        // Score line: soft fill, glow, then the line itself; gaps where there is no data
-        var runs = SplitRuns(data.Points);
-        foreach (var run in runs)
+        // Score: a faint band for the range the raw score covered, then the smoothed trend as a soft fill, glow and
+        // line; gaps where there is no data, and never smoothed across a sleep
+        foreach (var run in smoothed)
         {
-            if (run.Count == 0) continue;
+            var pts = run.Select(p => new Point(X(p.TimeUtc), Y(p.Score))).ToList();
+            var highs = run.Select(p => new Point(X(p.TimeUtc), Y(p.High))).ToList();
+            var lows = run.Select(p => new Point(X(p.TimeUtc), Y(p.Low))).ToList();
+            if (pts.Count == 1)
+            {
+                pts.Add(new Point(pts[0].X + 1, pts[0].Y));
+                highs.Add(new Point(highs[0].X + 1, highs[0].Y));
+                lows.Add(new Point(lows[0].X + 1, lows[0].Y));
+            }
+
+            var band = new StreamGeometry();
+            using (var g = band.Open())
+            {
+                g.BeginFigure(highs[0], true);
+                Curve(g, highs);
+                g.LineTo(lows[^1]);
+                lows.Reverse();
+                Curve(g, lows);
+                g.EndFigure(true);
+            }
+
             var line = new StreamGeometry();
             using (var g = line.Open())
             {
-                g.BeginFigure(new Point(X(run[0].TimeUtc), Y(run[0].Score)), false);
-                foreach (var p in run.Skip(1)) g.LineTo(new Point(X(p.TimeUtc), Y(p.Score)));
-                if (run.Count == 1) g.LineTo(new Point(X(run[0].TimeUtc) + 1, Y(run[0].Score)));
+                g.BeginFigure(pts[0], false);
+                Curve(g, pts);
                 g.EndFigure(false);
             }
 
             var fill = new StreamGeometry();
             using (var g = fill.Open())
             {
-                g.BeginFigure(new Point(X(run[0].TimeUtc), plotBottom), true);
-                foreach (var p in run) g.LineTo(new Point(X(p.TimeUtc), Y(p.Score)));
-                g.LineTo(new Point(X(run[^1].TimeUtc), plotBottom));
+                g.BeginFigure(new Point(pts[0].X, plotBottom), true);
+                g.LineTo(pts[0]);
+                Curve(g, pts);
+                g.LineTo(new Point(pts[^1].X, plotBottom));
                 g.EndFigure(true);
             }
 
-            ctx.DrawGeometry(VerticalFade(accent, 90, 0, plotTop, plotBottom), null, fill);
+            ctx.DrawGeometry(new ImmutableSolidColorBrush(accent, IsLight ? 0.10 : 0.13), null, band);
+            ctx.DrawGeometry(VerticalFade(accent, 80, 0, plotTop, plotBottom), null, fill);
             ctx.DrawGeometry(null, new Pen(new ImmutableSolidColorBrush(accent, 0.22), 6, lineCap: PenLineCap.Round, lineJoin: PenLineJoin.Round), line);
             ctx.DrawGeometry(null, new Pen(new ImmutableSolidColorBrush(accent), 2, lineCap: PenLineCap.Round, lineJoin: PenLineJoin.Round), line);
         }
 
-        // "Now" dot at the live end, with a glow (as Afterglow marks the current time)
-        if (data.Points.Count > 0 && data.EndUtc - data.Points[^1].TimeUtc <= MaxGap)
+        // "Now" dot at the live end of the line, with a glow (as Afterglow marks the current time)
+        if (data.Points.Count > 0 && data.EndUtc - data.Points[^1].TimeUtc <= MaxGap && smoothed.Count > 0)
         {
-            var last = data.Points[^1];
+            var last = smoothed[^1][^1];
             var c = new Point(X(last.TimeUtc), Y(last.Score));
             ctx.DrawEllipse(new ImmutableSolidColorBrush(accent, 0.18), null, c, 11, 11);
             ctx.DrawEllipse(new ImmutableSolidColorBrush(accent, 0.35), null, c, 7, 7);
@@ -286,11 +326,18 @@ public sealed class AwakeHistoryChart : Control
             var point = NearestPoint(data.Points, t);
             if (point is not null)
             {
+                // The exact score at that minute (what the decision used), and the trend the line shows
                 var verdict = point.Score >= data.HoldThreshold ? "holding awake" : point.Score <= data.ReleaseThreshold ? "quiet enough to sleep" : "in between";
                 lines.Add(($"Work score {point.Score:0.00} ({verdict})", textPrimary, 11.5));
+                var trend = NearestSmoothed(smoothed, point.TimeUtc);
+                if (trend is { } tr)
+                {
+                    var reach = (int)Math.Round(ChartSmoothing.SigmaFor(data.EndUtc - data.StartUtc).TotalMinutes * 2);
+                    lines.Add(($"Around then: {tr.Score:0.00} on average (ranged {tr.Low:0.00}–{tr.High:0.00} over ~{reach} min)", textMuted, 11.5));
+                    var dot = new Point(X(tr.TimeUtc), Y(tr.Score));
+                    ctx.DrawEllipse(new ImmutableSolidColorBrush(accent), new Pen(Brush("CardBrush", Brushes.Black), 2), dot, 4.5, 4.5);
+                }
                 if (!string.IsNullOrWhiteSpace(point.Label)) lines.Add((point.Label!, textMuted, 11.5));
-                var dot = new Point(X(point.TimeUtc), Y(point.Score));
-                ctx.DrawEllipse(new ImmutableSolidColorBrush(accent), new Pen(Brush("CardBrush", Brushes.Black), 2), dot, 4.5, 4.5);
             }
 
             var state = data.States.FirstOrDefault(s => s.StartUtc <= t && t < s.EndUtc);
@@ -357,6 +404,36 @@ public sealed class AwakeHistoryChart : Control
         }
 
         return runs;
+    }
+
+    /// <summary>Continues a figure through <paramref name="pts"/> (already at pts[0]) as a smooth, non-overshooting curve.</summary>
+    private static void Curve(StreamGeometryContext g, IReadOnlyList<Point> pts)
+    {
+        var controls = ChartSmoothing.MonotoneControls(pts);
+        for (var i = 0; i < controls.Count; i++)
+        {
+            g.CubicBezierTo(controls[i].C1, controls[i].C2, pts[i + 1]);
+        }
+    }
+
+    private static SmoothedPoint? NearestSmoothed(List<IReadOnlyList<SmoothedPoint>> runs, DateTimeOffset t)
+    {
+        SmoothedPoint? best = null;
+        var bestDelta = MaxGap;
+        foreach (var run in runs)
+        {
+            if (run.Count == 0 || run[0].TimeUtc - t > MaxGap || t - run[^1].TimeUtc > MaxGap) continue;
+            foreach (var p in run)
+            {
+                var d = (p.TimeUtc - t).Duration();
+                if (d <= bestDelta)
+                {
+                    best = p;
+                    bestDelta = d;
+                }
+            }
+        }
+        return best;
     }
 
     private static ChartScorePoint? NearestPoint(IReadOnlyList<ChartScorePoint> points, DateTimeOffset t)
