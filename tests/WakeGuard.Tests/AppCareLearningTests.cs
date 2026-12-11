@@ -7,11 +7,11 @@ public sealed class AppCareLearningTests
 {
     private static readonly DateTimeOffset T0 = new(2026, 3, 4, 14, 0, 0, TimeSpan.Zero);
 
-    private static SystemTelemetrySnapshot Snap(TimeSpan inputIdle, double cpu = 1.5, string? topCpu = null, IReadOnlyList<ExternalRequestInfo>? reqs = null)
+    private static SystemTelemetrySnapshot Snap(TimeSpan inputIdle, double cpu = 1.5, string? topCpu = null, IReadOnlyList<ExternalRequestInfo>? reqs = null, double net = 8.0, string? topIo = null)
     {
         var r = reqs ?? [];
         return new SystemTelemetrySnapshot(
-            SampledUtc: T0, CpuUsagePercent: cpu, TotalNetworkKBps: 8.0, AdapterNetworkKBps: new Dictionary<string, double>(),
+            SampledUtc: T0, CpuUsagePercent: cpu, TotalNetworkKBps: net, AdapterNetworkKBps: new Dictionary<string, double>(),
             HasBattery: false, IsOnBattery: false, BatteryPercent: 80, RunningProcessNames: new HashSet<string>(),
             RawLastInputIdle: inputIdle, KeyboardIdle: inputIdle, MouseIdle: inputIdle, ControllerIdle: TimeSpan.MaxValue,
             HasConnectedController: false, CursorX: 0, CursorY: 0, LastCursorDeltaPx: 0, LastMouseMoveIgnoredAsJitter: false,
@@ -19,7 +19,7 @@ public sealed class AppCareLearningTests
             UserNotificationStateText: "AcceptsNotifications", HasActiveExternalBlockingRequests: r.Count > 0,
             ActiveExternalRequestCallers: r.Select(x => x.CallerName).ToList(), ActivePowerPlanGuid: null, ActivePowerPlanName: "Balanced",
             GpuUsagePercent: 1.0, IsGpuTelemetryAvailable: true, DiskIoMBps: 0.2, IsDiskTelemetryAvailable: true,
-            ExternalRequests: r, TopCpuProcessName: topCpu);
+            ExternalRequests: r, TopCpuProcessName: topCpu, TopIoProcessName: topIo, TopIoKBps: topIo is null ? 0 : net);
     }
 
     [Theory]
@@ -74,6 +74,40 @@ public sealed class AppCareLearningTests
         HeuristicEvaluationResult? last = null;
         for (var s = 0; s < 90; s++) last = eval.Evaluate(cfg, Snap(TimeSpan.FromMinutes(20), cpu: 12, topCpu: "HandBrake"), now.AddSeconds(s));
         Assert.True(last!.CompositeWorkScore >= last.HoldThreshold, $"score {last.CompositeWorkScore} vs hold {last.HoldThreshold}");
+    }
+
+    [Fact]
+    public void ADownloadThatUsesLittleCpu_IsAttributedToItsApp_AndLearned()
+    {
+        var cfg = new HeuristicConfig { Sensitivity = HeuristicSensitivity.Balanced };
+        var eval = new HeuristicAutoSleepEvaluator(new HeuristicBaselineTracker(null, T0));
+        var now = T0;
+        eval.Reset(now);
+
+        for (var round = 0; round < 2; round++)
+        {
+            // qBittorrent moving data (low CPU) while you're away; Heuristic sleeps, you're back within minutes
+            for (var s = 0; s < 20; s++) eval.Evaluate(cfg, Snap(TimeSpan.FromMinutes(20), net: 2500, topIo: "qbittorrent"), now.AddSeconds(s));
+            eval.NoteSleepExecuted(now.AddSeconds(20));
+            var resumed = now.AddMinutes(2);
+            eval.Reset(resumed);
+            eval.BeginPostWakeObservation(new LastWakeInfo(resumed, "HID Keyboard Device", "", "EventLog"), resumed, cfg);
+            eval.Evaluate(cfg, Snap(TimeSpan.FromSeconds(2)), resumed.AddSeconds(40));
+            now = resumed.AddHours(3);
+            eval.Reset(now);
+        }
+
+        Assert.Equal(AppCareVerdict.Protected, eval.Tracker.GetAppCare("qbittorrent"));
+        HeuristicEvaluationResult? last = null;
+        for (var s = 0; s < 90; s++) last = eval.Evaluate(cfg, Snap(TimeSpan.FromMinutes(20), net: 100, topIo: "qbittorrent"), now.AddSeconds(s));
+        Assert.True(last!.CompositeWorkScore >= last.HoldThreshold, $"score {last.CompositeWorkScore} vs hold {last.HoldThreshold}");
+
+        // Without what was learned, the same trickle doesn't count as work
+        var fresh = new HeuristicAutoSleepEvaluator(new HeuristicBaselineTracker(null, T0));
+        fresh.Reset(now);
+        HeuristicEvaluationResult? baseline = null;
+        for (var s = 0; s < 90; s++) baseline = fresh.Evaluate(cfg, Snap(TimeSpan.FromMinutes(20), net: 100, topIo: "qbittorrent"), now.AddSeconds(s));
+        Assert.True(baseline!.CompositeWorkScore < baseline.HoldThreshold, $"unlearned score {baseline.CompositeWorkScore}");
     }
 
     [Fact]

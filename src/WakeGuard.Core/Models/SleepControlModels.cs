@@ -423,7 +423,11 @@ public sealed record SystemTelemetrySnapshot(
     double GpuVideoDecodePercent = 0,
     string? ForegroundAppName = null,
     DisplayState DisplayPowerState = DisplayState.On,
-    IReadOnlyDictionary<string, RequestOwnerActivity>? RequestOwnerActivity = null);
+    IReadOnlyDictionary<string, RequestOwnerActivity>? RequestOwnerActivity = null,
+    string? TopIoProcessName = null,
+    double TopIoKBps = 0,
+    double NetworkUploadKBps = 0,
+    double NetworkDownloadKBps = 0);
 
 /// <summary>
 /// Recent activity of the process(es) behind one power request (keyed by the request's caller key), used to

@@ -78,6 +78,12 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
     private readonly BackgroundRefresher _resourceRefresher = new("GPU/disk counters");
     private readonly BackgroundRefresher _topCpuRefresher = new("Top CPU process");
     private readonly BackgroundRefresher _streamingRefresher = new("Streaming hosts");
+    private readonly BackgroundRefresher _topIoRefresher = new("Top I/O process");
+    private readonly TopIoProcessSampler _topIoSampler = new();
+    private DateTimeOffset _lastTopIoSampleUtc = DateTimeOffset.MinValue;
+    private Dictionary<string, (long Sent, long Received)> _prevAdapterSplit = new(StringComparer.OrdinalIgnoreCase);
+    private double _lastUploadKBps;
+    private double _lastDownloadKBps;
     private readonly StreamingHostSampler _streamingSampler = new();
     private DateTimeOffset _lastStreamingSampleUtc = DateTimeOffset.MinValue;
 
@@ -148,6 +154,7 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
             _hasNetBaseline = false;
             _hasCursorBaseline = false;
             _prevAdapterBytes.Clear();
+            _prevAdapterSplit = new(StringComparer.OrdinalIgnoreCase);
             _prevProcCpuMs = new(); // replaced, not cleared: a background top-CPU sample may be reading it
             _cachedTopCpuProcessName = null;
             _lastTopCpuSampleUtc = DateTimeOffset.MinValue;
@@ -238,6 +245,20 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
             diskMBps = _cachedDiskMBps;
             diskAvail = _cachedDiskAvailable;
             topCpuProc = _cachedTopCpuProcessName;
+
+            // Which app is moving the data, while disk or network is busy (downloads, uploads, sync, backups)
+            if (totalNetKBps >= 100.0 || diskMBps >= 1.0)
+            {
+                if (nowUtc - _lastTopIoSampleUtc >= TimeSpan.FromSeconds(10)
+                    && _topIoRefresher.TryStart(() => _topIoSampler.Sample(nowUtc)))
+                {
+                    _lastTopIoSampleUtc = nowUtc;
+                }
+            }
+            else if (totalNetKBps < 50.0 && diskMBps < 0.5)
+            {
+                _topIoSampler.Clear();
+            }
         }
 
         var extList = activeExternalRequests ?? [];
@@ -323,7 +344,11 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
             GpuVideoDecodePercent: gpuVideoDecodePct,
             ForegroundAppName: foregroundApp,
             DisplayPowerState: displayPowerState,
-            RequestOwnerActivity: requestOwnerActivity);
+            RequestOwnerActivity: requestOwnerActivity,
+            TopIoProcessName: pollSystemResources ? _topIoSampler.TopName : null,
+            TopIoKBps: pollSystemResources ? _topIoSampler.TopKBps : 0,
+            NetworkUploadKBps: _lastUploadKBps,
+            NetworkDownloadKBps: _lastDownloadKBps);
     }
 
     public IReadOnlyList<string> GetNetworkAdapterNames()
@@ -418,6 +443,7 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
     private (double TotalKBps, IReadOnlyDictionary<string, double> PerAdapterKBps) SampleNetworkKBps(DateTimeOffset nowUtc)
     {
         var physicalOrVirtualNics = new List<(string Name, long Bytes, bool IsVirtual)>();
+        var splitBytes = new Dictionary<string, (long Sent, long Received, bool IsVirtual)>(StringComparer.OrdinalIgnoreCase);
         var currentBytes = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
         try
         {
@@ -433,6 +459,7 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
                 {
                     var stats = nic.GetIPStatistics();
                     var bytes = Math.Max(0, stats.BytesReceived) + Math.Max(0, stats.BytesSent);
+                    splitBytes[nic.Name] = (Math.Max(0, stats.BytesSent), Math.Max(0, stats.BytesReceived), IsVirtualAdapter(nic));
                     currentBytes[nic.Name] = bytes;
                     physicalOrVirtualNics.Add((nic.Name, bytes, IsVirtualAdapter(nic)));
                 }
@@ -476,6 +503,24 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
                 }
             }
         }
+
+        // Upload vs download, from the same adapters the total counts
+        if (elapsedSec > 0.05)
+        {
+            double up = 0, down = 0;
+            foreach (var (name, (sent, received, isVirtual)) in splitBytes)
+            {
+                if (hasAnyPhysical && isVirtual) continue;
+                if (_prevAdapterSplit.TryGetValue(name, out var prev))
+                {
+                    up += Math.Max(0, sent - prev.Sent) / elapsedSec / 1024.0;
+                    down += Math.Max(0, received - prev.Received) / elapsedSec / 1024.0;
+                }
+            }
+            _lastUploadKBps = Math.Round(up, 1);
+            _lastDownloadKBps = Math.Round(down, 1);
+        }
+        _prevAdapterSplit = splitBytes.ToDictionary(kv => kv.Key, kv => (kv.Value.Sent, kv.Value.Received), StringComparer.OrdinalIgnoreCase);
 
         _prevAdapterBytes = currentBytes;
         _prevNetSampleUtc = nowUtc;

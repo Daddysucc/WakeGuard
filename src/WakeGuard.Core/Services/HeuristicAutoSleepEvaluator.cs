@@ -156,6 +156,7 @@ public sealed class HeuristicAutoSleepEvaluator
     private readonly List<string> _deferredAdaptationEvents = [];
 
     private bool _mediaCutoffAnnounced;
+    private TimeSpan _backgroundIoHoldElapsed;
     private bool _mediaLeftPlayingNow;
     private bool _mediaCutoffAtSleep;
     private string? _departureApp;
@@ -993,6 +994,50 @@ public sealed class HeuristicAutoSleepEvaluator
         else
         {
             _backgroundAppHoldElapsed = TimeSpan.Zero;
+        }
+
+        // The same for the app moving data (downloads, uploads, cloud sync, backups), which may use little CPU
+        var ioApp = HeuristicBaselineTracker.AppKey(telemetry.TopIoProcessName);
+        var ioBusy = networkScore.ActivityScore > 0 || diskScore.ActivityScore > 0;
+        if (ioApp.Length > 0 && ioBusy)
+        {
+            _recentBusyApps[ioApp] = nowUtc;
+        }
+        var ioAppCare = config.EnableAdaptiveRoutineLearning && ioApp.Length > 0 && ioBusy && !isOsMaintenanceDampened
+            ? _tracker.GetAppCare(ioApp)
+            : AppCareVerdict.Unknown;
+        if (ioAppCare == AppCareVerdict.Protected)
+        {
+            var careLabel = $"{telemetry.TopIoProcessName} moving data (learned: you care when it works)";
+            var floor = Math.Round(profile.HoldThreshold / 0.85 + 0.05, 2);
+            if (networkScore.ActivityScore > 0)
+            {
+                networkScore = networkScore with { EffectiveContribution = Math.Max(networkScore.EffectiveContribution, floor), ReasonText = $"{networkScore.ReasonText} · {careLabel}" };
+            }
+            if (diskScore.ActivityScore > 0)
+            {
+                diskScore = diskScore with { EffectiveContribution = Math.Max(diskScore.EffectiveContribution, floor), ReasonText = $"{diskScore.ReasonText} · {careLabel}" };
+            }
+        }
+        if (ioAppCare == AppCareVerdict.Background && combinedInputIdle >= TimeSpan.FromMinutes(5))
+        {
+            _backgroundIoHoldElapsed += TimeSpan.FromSeconds(elapsedSec);
+            if (_backgroundIoHoldElapsed >= BackgroundAppGrace)
+            {
+                var bgLabel = $"{telemetry.TopIoProcessName} moving data in the background (learned: doesn't matter while you're away)";
+                if (networkScore.Status != SignalReliabilityStatus.Unavailable)
+                {
+                    networkScore = networkScore with { ActivityScore = 0, EffectiveContribution = 0, IsRelativeSurge = false, ReasonText = bgLabel };
+                }
+                if (diskScore.Status != SignalReliabilityStatus.Unavailable)
+                {
+                    diskScore = diskScore with { ActivityScore = 0, EffectiveContribution = 0, IsRelativeSurge = false, ReasonText = bgLabel };
+                }
+            }
+        }
+        else
+        {
+            _backgroundIoHoldElapsed = TimeSpan.Zero;
         }
 
         // Remember each signal's recent activity (peak decaying over ~10 min) for feedback around sleep decisions
