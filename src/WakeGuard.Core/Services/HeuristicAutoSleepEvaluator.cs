@@ -1379,7 +1379,12 @@ public sealed class HeuristicAutoSleepEvaluator
 
             if (nonAllowedSystemRequests.Count > 0)
             {
-                signalScores.Add(MakeExternalSystemSignalRow(nonAllowedSystemRequests, 0, config.StuckRequestThresholdMinutes, isDownWeighted: false, telemetry.HasActiveExternalBlockingRequests));
+                signalScores.Add(MakeExternalSystemSignalRow(
+                    nonAllowedSystemRequests, config.StuckRequestThresholdMinutes, isDownWeighted: false,
+                    telemetry.HasActiveExternalBlockingRequests, telemetry, config,
+                    states: null, defaultState: isKeyboardMouseVeto
+                        ? "not judged while you're using the PC"
+                        : $"not judged while something else keeps the PC awake ({tier1VetoReason})"));
             }
 
             var activeContextLabel = ClassifyActiveContext(tier1VetoReason, telemetry.IsSessionLocked, anyNonExtWork, isOsMaintenanceDampened);
@@ -1436,6 +1441,8 @@ public sealed class HeuristicAutoSleepEvaluator
         var pendingSysRemaining = TimeSpan.Zero;
         var busyOwnerCallers = new List<string>();
         double maxQuietMinutes = 0;
+        // What's happening to each wakelock right now, for the Signal Health row
+        var requestStates = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
         var currentSysKeys = new HashSet<string>(nonAllowedSystemRequests.Select(GetCallerKey), StringComparer.OrdinalIgnoreCase);
 
@@ -1467,6 +1474,8 @@ public sealed class HeuristicAutoSleepEvaluator
                     _perCallerOwnerBusyElapsed[key] = busyFor;
                     if (busyFor < OwnerBusyMaxHold)
                     {
+                        var own = telemetry.RequestOwnerActivity![key];
+                        requestStates[key] = $"working ({own.CpuPercent:0.#}% CPU, {own.IoKBps:0} KB/s disk and network of its own), so it keeps the PC awake (for up to {OwnerBusyMaxHold.TotalHours:0}h while you're away)";
                         _perCallerQuietElapsed[key] = TimeSpan.Zero;
                         anyNonMitigatedSysReq = true;
                         busyRequestHold = true;
@@ -1479,6 +1488,7 @@ public sealed class HeuristicAutoSleepEvaluator
 
                 if (ownerBusy is null && anyNonExtWork)
                 {
+                    requestStates[key] = "its own activity can't be measured, and the PC is busy with other work, so it isn't judged yet";
                     _perCallerQuietElapsed[key] = TimeSpan.Zero;
                     anyNonMitigatedSysReq = true;
                     busyRequestHold = true;
@@ -1507,6 +1517,7 @@ public sealed class HeuristicAutoSleepEvaluator
                 if (existingMitigation is { State: MitigationState.Probing })
                 {
                     // During probe: let it be observed cleanly; if it stays holding quietly >= 2m, Probe check re-mitigates on next pass
+                    requestStates[key] = "judged stuck before; its temporary fix has ended and it's being watched to see whether it's still stuck";
                     anyNonMitigatedSysReq = true;
                     pendingSysCallers.Add(sr.CallerName);
                     if (existingMitigation.ProbeEndsUtc is { } probeEnd && probeEnd > nowUtc && probeEnd - nowUtc > pendingSysRemaining)
@@ -1517,6 +1528,7 @@ public sealed class HeuristicAutoSleepEvaluator
                 else if (existingMitigation is { State: MitigationState.Active })
                 {
                     // Active soft/system mitigation in place -> down-weighted
+                    requestStates[key] = "judged stuck: ignored for now, so it doesn't keep the PC awake (temporary; it ends on its own)";
                 }
                 else
                 {
@@ -1539,11 +1551,16 @@ public sealed class HeuristicAutoSleepEvaluator
                                 ? $"repeatedly renewed hold {renewals}x across {cumQuiet.TotalMinutes:F0}m of quiet idle"
                                 : $"{quiet.TotalMinutes:F0}m+ of complete system quiet";
                         EnsureStuckRequestMitigation(sr, sr.RequestFlags, quiet, reasonLabel, config, nowUtc, adaptationEvents, mitigationEvents);
+                        requestStates[key] = $"judged stuck just now ({reasonLabel}): ignored for now, so it doesn't keep the PC awake";
                     }
                     else
                     {
                         anyNonMitigatedSysReq = true;
                         pendingSysCallers.Add(sr.CallerName);
+                        requestStates[key] = !config.DownWeightStuckNonAllowedRequests
+                            ? $"idle for {quiet.TotalMinutes:F0} min; stuck wakelocks aren't being judged (off in settings), so it keeps the PC awake for as long as it's held"
+                            : $"idle for {quiet.TotalMinutes:F0} of {perCallerCutoff.TotalMinutes:F0} min: sleep waits, and it's judged stuck at {perCallerCutoff.TotalMinutes:F0} min unless it does something"
+                              + (isConfirmedSilentAudio ? " (a silent audio stream gets a shorter limit)" : "");
                         if (!config.DownWeightStuckNonAllowedRequests)
                         {
                             // Never judged stuck: it holds for as long as it's held
@@ -1581,10 +1598,13 @@ public sealed class HeuristicAutoSleepEvaluator
 
             signalScores.Add(MakeExternalSystemSignalRow(
                 nonAllowedSystemRequests,
-                maxQuietMinutes,
                 (int)Math.Round(activeCutoffMinutes),
                 isDownWeighted: !anyNonMitigatedSysReq,
-                isActive: true));
+                isActive: true,
+                telemetry,
+                config,
+                requestStates,
+                defaultState: "keeping the PC awake"));
         }
         else
         {
@@ -2784,26 +2804,120 @@ public sealed class HeuristicAutoSleepEvaluator
         return trimmed;
     }
 
+    private const string LegacyKernelCaller = "Legacy Kernel Caller";
+
+    private static bool IsAudioDriverRequest(ExternalRequestInfo r) =>
+        r.CallerType == CallerType.Driver
+        && (r.IsSilentAudioDriverRequest
+            || (r.Reason?.Contains("audio", StringComparison.OrdinalIgnoreCase) ?? false)
+            || r.CallerName.Contains("audio", StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>A short, readable name for whoever holds a wakelock: the app's name, or what a driver is for.</summary>
+    internal static string FriendlyRequestName(ExternalRequestInfo r)
+    {
+        var isUnnamedDriver = r.CallerType == CallerType.Driver
+            && string.Equals(r.CallerName.Trim(), LegacyKernelCaller, StringComparison.OrdinalIgnoreCase);
+        if (IsAudioDriverRequest(r))
+        {
+            return isUnnamedDriver ? "Audio output" : r.CallerName.Trim();
+        }
+        if (isUnnamedDriver)
+        {
+            return "Unnamed driver";
+        }
+        if (r.CallerType == CallerType.Process)
+        {
+            var name = Path.GetFileNameWithoutExtension(r.CallerName.Trim());
+            return name.Length > 0 ? name : r.CallerName;
+        }
+        return r.CallerName.Trim();
+    }
+
+    /// <summary>One plain-English line about a wakelock: what holds it, what it keeps on, why, and what's happening.</summary>
+    internal static string DescribeRequest(ExternalRequestInfo r, SystemTelemetrySnapshot telemetry, string state)
+    {
+        var kind = r.CallerType switch
+        {
+            CallerType.Process => $"app ({Path.GetFileName(r.CallerName.Trim())})",
+            CallerType.Service => "Windows service",
+            _ when string.Equals(r.CallerName.Trim(), LegacyKernelCaller, StringComparison.OrdinalIgnoreCase)
+                => $"a driver that doesn't give its name (Windows lists it as \"{LegacyKernelCaller}\")",
+            _ => "device driver",
+        };
+
+        var keeps = new List<string>();
+        if (r.RequestFlags.HasFlag(PowerRequestTypeFlags.System)) keeps.Add("the PC awake");
+        if (r.RequestFlags.HasFlag(PowerRequestTypeFlags.Display)) keeps.Add("the screen on");
+        if (r.RequestFlags.HasFlag(PowerRequestTypeFlags.AwayMode)) keeps.Add("the PC running in away mode");
+        if (r.RequestFlags.HasFlag(PowerRequestTypeFlags.Execution)) keeps.Add("its program running");
+        if (keeps.Count == 0) keeps.Add("the PC awake");
+
+        var parts = new List<string> { $"{FriendlyRequestName(r)}: {kind}, asking Windows to keep {string.Join(" and ", keeps)}" };
+        if (IsAudioDriverRequest(r))
+        {
+            parts.Add(telemetry.ActiveAudioPlaybackApps.Count > 0
+                ? $"sound is playing from {string.Join(", ", telemetry.ActiveAudioPlaybackApps.Take(3))}"
+                : r.IsSilentAudioDriverRequest ? "its audio stream is silent" : "an audio stream is open");
+        }
+        if (!string.IsNullOrWhiteSpace(r.Reason))
+        {
+            var reason = r.Reason.Trim();
+            parts.Add($"reason given: \"{(reason.Length > 90 ? reason[..87] + "..." : reason)}\"");
+        }
+        parts.Add($"now: {state}");
+        return string.Join(" · ", parts);
+    }
+
     private static HeuristicSignalScore MakeExternalSystemSignalRow(
         IReadOnlyList<ExternalRequestInfo> reqs,
-        double quietMinutes,
         int thresholdMinutes,
         bool isDownWeighted,
-        bool isActive)
+        bool isActive,
+        SystemTelemetrySnapshot telemetry,
+        HeuristicConfig config,
+        IReadOnlyDictionary<string, string>? states,
+        string defaultState)
     {
-        var names = string.Join(", ", reqs.Select(r => r.CallerName).Take(2));
+        string StateOf(ExternalRequestInfo r) =>
+            states is not null && states.TryGetValue(GetCallerKey(r), out var st) ? st : defaultState;
+
+        var names = reqs.Select(FriendlyRequestName).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        var reading = names.Count == 0
+            ? "None"
+            : string.Join(", ", names.Take(2)) + (names.Count > 2 ? $" +{names.Count - 2}" : "");
+
+        var details = reqs.Select(r => DescribeRequest(r, telemetry, StateOf(r))).ToList();
+        var description = "Apps, services and drivers asking Windows to keep the PC awake (what powercfg /requests lists). "
+            + (config.DownWeightStuckNonAllowedRequests
+                ? $"While you're away, one whose owner shows no activity of its own for {thresholdMinutes} min is judged stuck and stops keeping the PC awake for a while. To always respect one, add it to Allowed in Blockers & Overrides."
+                : "Judging stuck wakelocks is off, so these keep the PC awake for as long as they're held.");
+
+        string notes;
+        if (isDownWeighted)
+        {
+            notes = $"Judged stuck and ignored for now: {string.Join(", ", names.Take(2))}";
+        }
+        else if (reqs.Count > 0)
+        {
+            notes = $"{FriendlyRequestName(reqs[0])}: {StateOf(reqs[0])}" + (reqs.Count > 1 ? $" (+{reqs.Count - 1} more; hover for details)" : "");
+        }
+        else
+        {
+            notes = "No wakelocks";
+        }
+
         return new HeuristicSignalScore(
             SignalKey: "ExternalSystemReq",
-            DisplayName: "Power Request",
-            CurrentReadingText: isActive ? $"{names} ({quietMinutes:F0}m quiet)" : "None",
-            BaselineText: $"Stuck cutoff {thresholdMinutes}m",
+            DisplayName: "Wakelocks",
+            CurrentReadingText: isActive ? reading : "None",
+            BaselineText: $"Stuck after {thresholdMinutes}m idle",
             ActivityScore: isDownWeighted ? 0.0 : 1.0,
             ReliabilityWeight: isDownWeighted ? 0.15 : 1.0,
             EffectiveContribution: isDownWeighted ? 0.0 : 1.0,
             Status: isDownWeighted ? SignalReliabilityStatus.DownWeighted : SignalReliabilityStatus.Active,
             IsRelativeSurge: false,
-            ReasonText: isDownWeighted
-                ? $"Mitigated/down-weighted ({quietMinutes:F0}m+ quiet) with finite TTL"
-                : $"Actively holding sleep until {thresholdMinutes}m quiet or caller clears");
+            ReasonText: notes,
+            Description: description,
+            DetailLines: details);
     }
 }

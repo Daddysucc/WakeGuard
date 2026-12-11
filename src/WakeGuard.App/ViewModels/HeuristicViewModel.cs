@@ -63,6 +63,27 @@ public sealed class HeuristicSignalRowViewModel : ObservableObject
         {
             var sb = new System.Text.StringBuilder();
             sb.AppendLine($"{DisplayName} — {StatusText}");
+            if (!string.IsNullOrWhiteSpace(Score.Description))
+            {
+                sb.AppendLine(Score.Description);
+            }
+
+            // Anything that isn't one of the learned load signals (wakelocks, and whatever is added later) has no
+            // quiet floor or work highs to show: describe what's behind it and what's happening instead.
+            if (!IsLearnedLoadSignal(Score.SignalKey))
+            {
+                if (Score.DetailLines is { Count: > 0 } lines)
+                {
+                    sb.Append(string.Join(Environment.NewLine, lines.Select(l => "• " + l)));
+                }
+                else
+                {
+                    sb.AppendLine($"Now: {CurrentReadingText} · Limit: {FloorEdgeText}");
+                    sb.Append($"Notes: {ReasonText}");
+                }
+                return sb.ToString();
+            }
+
             sb.AppendLine($"Live Reading: {CurrentReadingText} · Quiet Floor/Edge: {FloorEdgeText}");
             if (!string.IsNullOrWhiteSpace(Score.EffectiveThresholdText))
             {
@@ -81,6 +102,11 @@ public sealed class HeuristicSignalRowViewModel : ObservableObject
             return sb.ToString();
         }
     }
+
+    /// <summary>CPU, GPU, Network and Disk I/O: the signals with a learned quiet floor and work highs.</summary>
+    public static bool IsLearnedLoadSignal(string signalKey) =>
+        signalKey is HeuristicBaselineTracker.KeyCpu or HeuristicBaselineTracker.KeyGpu
+            or HeuristicBaselineTracker.KeyNetwork or HeuristicBaselineTracker.KeyDiskIo;
 
     public static string FormatFloorEdge(string? baselineText)
     {

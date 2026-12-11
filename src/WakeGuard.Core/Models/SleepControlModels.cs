@@ -460,7 +460,11 @@ public sealed record HeuristicSignalScore(
     double QuietTargetMinutes = 20.0,
     double WorkSampleMinutes = 0,
     string? WorkAverageText = null,
-    string? EffectiveThresholdText = null);
+    string? EffectiveThresholdText = null,
+    // What this row is, in plain words, and (for rows that aren't one of the learned CPU / GPU / Network / Disk
+    // signals) one line per thing behind it: what it is and what's happening to it right now.
+    string? Description = null,
+    IReadOnlyList<string>? DetailLines = null);
 
 public sealed record HeuristicEvaluationResult(
     HeuristicPhase Phase,
