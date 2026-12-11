@@ -12,11 +12,11 @@ namespace WakeGuard.App.Services;
 /// only once two samples of its owner exist; protected processes and drivers never appear (the evaluator then
 /// falls back to whole-system signals).
 /// </summary>
-internal sealed partial class RequestOwnerActivitySampler
+internal sealed partial class RequestOwnerActivitySampler(IoAttribution attribution)
 {
     private static readonly TimeSpan MinSampleInterval = TimeSpan.FromSeconds(10);
 
-    private readonly Dictionary<int, (string Name, double CpuMs, ulong IoBytes)> _previous = [];
+    private readonly Dictionary<int, (string Name, double CpuMs, ulong ReadWrite, ulong Other)> _previous = [];
     private DateTimeOffset _previousUtc = DateTimeOffset.MinValue;
     private IReadOnlyDictionary<string, RequestOwnerActivity> _cached = new Dictionary<string, RequestOwnerActivity>();
 
@@ -67,30 +67,40 @@ internal sealed partial class RequestOwnerActivitySampler
         }
 
         var elapsedMs = _previousUtc == DateTimeOffset.MinValue ? 0 : (nowUtc - _previousUtc).TotalMilliseconds;
-        var current = new Dictionary<int, (string Name, double CpuMs, ulong IoBytes)>();
+        var current = new Dictionary<int, (string Name, double CpuMs, ulong ReadWrite, ulong Other)>();
         var result = new Dictionary<string, RequestOwnerActivity>(StringComparer.OrdinalIgnoreCase);
+        var connected = NetworkConnectionOwners.Snapshot(nowUtc);
 
         foreach (var (key, pids) in pidsByKey)
         {
             double cpuMsDelta = 0;
-            double ioBytesDelta = 0;
+            double ioKBps = 0;
             var measured = 0;
 
             foreach (var pid in pids)
             {
-                if (!TryReadCounters(pid, out var name, out var cpuMs, out var ioBytes))
+                if (!TryReadCounters(pid, out var name, out var cpuMs, out var readWrite, out var other))
                 {
                     continue;
                 }
 
-                current[pid] = (name, cpuMs, ioBytes);
-                if (_previous.TryGetValue(pid, out var prev)
+                current[pid] = (name, cpuMs, readWrite, other);
+                if (elapsedMs > 0
+                    && _previous.TryGetValue(pid, out var prev)
                     && string.Equals(prev.Name, name, StringComparison.OrdinalIgnoreCase)
                     && cpuMs >= prev.CpuMs
-                    && ioBytes >= prev.IoBytes)
+                    && readWrite >= prev.ReadWrite
+                    && other >= prev.Other)
                 {
                     cpuMsDelta += cpuMs - prev.CpuMs;
-                    ioBytesDelta += ioBytes - prev.IoBytes;
+                    // Only the I/O that can really be disk or network counts (not driver calls)
+                    var seconds = elapsedMs / 1000.0;
+                    ioKBps += attribution.OwnerIoKBps(new ProcessIoSample(
+                        pid,
+                        name,
+                        (readWrite - prev.ReadWrite) / 1024.0 / seconds,
+                        (other - prev.Other) / 1024.0 / seconds,
+                        connected.Contains(pid)));
                     measured++;
                 }
             }
@@ -98,7 +108,6 @@ internal sealed partial class RequestOwnerActivitySampler
             if (measured > 0 && elapsedMs > 0)
             {
                 var cpuPercent = cpuMsDelta / (elapsedMs * Environment.ProcessorCount) * 100.0;
-                var ioKBps = ioBytesDelta / 1024.0 / (elapsedMs / 1000.0);
                 result[key] = new RequestOwnerActivity(Math.Round(cpuPercent, 2), Math.Round(ioKBps, 1), measured);
             }
         }
@@ -144,11 +153,17 @@ internal sealed partial class RequestOwnerActivitySampler
         return map;
     }
 
-    internal static bool TryReadCounters(int pid, out string name, out double cpuMs, out ulong ioBytes)
+    /// <summary>
+    /// Reads a process's CPU time and I/O. <paramref name="readWriteBytes"/> is read + write transfers (disk, but also
+    /// pipes and writes to drivers); <paramref name="otherBytes"/> is "other" transfers (driver calls, and most socket
+    /// traffic). See <see cref="IoAttribution"/> for how the two are told apart.
+    /// </summary>
+    internal static bool TryReadCounters(int pid, out string name, out double cpuMs, out ulong readWriteBytes, out ulong otherBytes)
     {
         name = string.Empty;
         cpuMs = 0;
-        ioBytes = 0;
+        readWriteBytes = 0;
+        otherBytes = 0;
 
         var handle = OpenProcess(ProcessQueryLimitedInformation, false, (uint)pid);
         if (handle == IntPtr.Zero)
@@ -166,7 +181,8 @@ internal sealed partial class RequestOwnerActivitySampler
 
             // FILETIME units are 100 ns
             cpuMs = (kernel + user) / 10_000.0;
-            ioBytes = io.ReadTransferCount + io.WriteTransferCount + io.OtherTransferCount;
+            readWriteBytes = io.ReadTransferCount + io.WriteTransferCount;
+            otherBytes = io.OtherTransferCount;
 
             var buffer = new char[1024];
             var size = (uint)buffer.Length;

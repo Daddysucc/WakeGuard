@@ -754,20 +754,20 @@ public sealed partial class HeuristicAutoSleepEvaluator
             && telemetry.GpuVideoDecodePercent >= 12.0
                 ? telemetry.ForegroundAppName
                 : null;
-        var streamingNow = telemetry.TopIoProcessName is { } ioProc
-            && HeuristicBaselineTracker.LooksLikeStreamingHost(ioProc)
-            && telemetry.TopIoKBps >= 250.0
+        var streamingNow = telemetry.TopNetworkProcessName is { } netProc
+            && HeuristicBaselineTracker.LooksLikeStreamingHost(netProc)
+            && telemetry.TopNetworkKBps >= 250.0
             && telemetry.NetworkUploadKBps >= 200.0
             && telemetry.NetworkUploadKBps >= 2.0 * telemetry.NetworkDownloadKBps;
         if (config.EnableAdaptiveRoutineLearning)
         {
-            _tracker.ObserveAppBehaviour(nowUtc, elapsedSec / 60.0, gameLikeApp, videoApp, streamingNow ? telemetry.TopIoProcessName : null);
+            _tracker.ObserveAppBehaviour(nowUtc, elapsedSec / 60.0, gameLikeApp, videoApp, streamingNow ? telemetry.TopNetworkProcessName : null);
         }
 
         // A learned streaming host sending a stream counts like a known one (a minute's grace for still screens)
         var remoteSession = telemetry.RemoteSession;
         if (remoteSession is not { IsRemoteActive: true }
-            && telemetry.TopIoProcessName is { } learnedHost
+            && telemetry.TopNetworkProcessName is { } learnedHost
             && _tracker.IsLearnedStreamingHost(learnedHost)
             && telemetry.NetworkUploadKBps >= 150.0)
         {
@@ -1075,41 +1075,51 @@ public sealed partial class HeuristicAutoSleepEvaluator
             _backgroundAppHoldElapsed = TimeSpan.Zero;
         }
 
-        // The same for the app moving data (downloads, uploads, cloud sync, backups), which may use little CPU
-        var ioApp = HeuristicBaselineTracker.AppKey(telemetry.TopIoProcessName);
-        var ioBusy = networkScore.ActivityScore > 0 || diskScore.ActivityScore > 0;
-        if (ioApp.Length > 0 && ioBusy)
+        // The same for the apps moving data (downloads, uploads, cloud sync, backups), which may use little CPU. The
+        // app behind the network judges only the network signal and the app behind the disk only the disk signal:
+        // they're often different apps, and one app's verdict mustn't switch off a signal another app is driving.
+        var netApp = HeuristicBaselineTracker.AppKey(telemetry.TopNetworkProcessName);
+        var diskApp = HeuristicBaselineTracker.AppKey(telemetry.TopDiskProcessName);
+        var netBusy = netApp.Length > 0 && networkScore.ActivityScore > 0;
+        var diskBusy = diskApp.Length > 0 && diskScore.ActivityScore > 0;
+        if (netBusy)
         {
-            _recentBusyApps[ioApp] = nowUtc;
+            _recentBusyApps[netApp] = nowUtc;
         }
-        var ioAppCare = config.EnableAdaptiveRoutineLearning && ioApp.Length > 0 && ioBusy && !isOsMaintenanceDampened
-            ? _tracker.GetAppCare(ioApp)
-            : AppCareVerdict.Unknown;
-        if (ioAppCare == AppCareVerdict.Protected)
+        if (diskBusy)
         {
-            var careLabel = $"{telemetry.TopIoProcessName} moving data (learned: you care when it works)";
-            var floor = Math.Round(profile.HoldThreshold / 0.85 + 0.05, 2);
-            if (networkScore.ActivityScore > 0)
-            {
-                networkScore = networkScore with { EffectiveContribution = Math.Max(networkScore.EffectiveContribution, floor), ReasonText = $"{networkScore.ReasonText} · {careLabel}" };
-            }
-            if (diskScore.ActivityScore > 0)
-            {
-                diskScore = diskScore with { EffectiveContribution = Math.Max(diskScore.EffectiveContribution, floor), ReasonText = $"{diskScore.ReasonText} · {careLabel}" };
-            }
+            _recentBusyApps[diskApp] = nowUtc;
         }
-        if (ioAppCare == AppCareVerdict.Background && combinedInputIdle >= TimeSpan.FromMinutes(5))
+        AppCareVerdict CareOf(string app, bool busy) =>
+            config.EnableAdaptiveRoutineLearning && busy && !isOsMaintenanceDampened
+                ? _tracker.GetAppCare(app)
+                : AppCareVerdict.Unknown;
+        var netCare = CareOf(netApp, netBusy);
+        var diskCare = CareOf(diskApp, diskBusy);
+        var careFloor = Math.Round(profile.HoldThreshold / 0.85 + 0.05, 2);
+        if (netCare == AppCareVerdict.Protected)
+        {
+            var careLabel = $"{telemetry.TopNetworkProcessName} moving data (learned: you care when it works)";
+            networkScore = networkScore with { EffectiveContribution = Math.Max(networkScore.EffectiveContribution, careFloor), ReasonText = $"{networkScore.ReasonText} · {careLabel}" };
+        }
+        if (diskCare == AppCareVerdict.Protected)
+        {
+            var careLabel = $"{telemetry.TopDiskProcessName} moving data (learned: you care when it works)";
+            diskScore = diskScore with { EffectiveContribution = Math.Max(diskScore.EffectiveContribution, careFloor), ReasonText = $"{diskScore.ReasonText} · {careLabel}" };
+        }
+        if ((netCare == AppCareVerdict.Background || diskCare == AppCareVerdict.Background) && combinedInputIdle >= TimeSpan.FromMinutes(5))
         {
             _backgroundIoHoldElapsed += TimeSpan.FromSeconds(elapsedSec);
             if (_backgroundIoHoldElapsed >= BackgroundAppGrace)
             {
-                var bgLabel = $"{telemetry.TopIoProcessName} moving data in the background (learned: doesn't matter while you're away)";
-                if (networkScore.Status != SignalReliabilityStatus.Unavailable)
+                if (netCare == AppCareVerdict.Background && networkScore.Status != SignalReliabilityStatus.Unavailable)
                 {
+                    var bgLabel = $"{telemetry.TopNetworkProcessName} moving data in the background (learned: doesn't matter while you're away)";
                     networkScore = networkScore with { ActivityScore = 0, EffectiveContribution = 0, IsRelativeSurge = false, ReasonText = bgLabel };
                 }
-                if (diskScore.Status != SignalReliabilityStatus.Unavailable)
+                if (diskCare == AppCareVerdict.Background && diskScore.Status != SignalReliabilityStatus.Unavailable)
                 {
+                    var bgLabel = $"{telemetry.TopDiskProcessName} moving data in the background (learned: doesn't matter while you're away)";
                     diskScore = diskScore with { ActivityScore = 0, EffectiveContribution = 0, IsRelativeSurge = false, ReasonText = bgLabel };
                 }
             }
@@ -1247,7 +1257,11 @@ public sealed partial class HeuristicAutoSleepEvaluator
         // Recurring jobs: note when an app starts working while you're away; wait for a cared-about one that's due
         if (config.EnableAdaptiveRoutineLearning && combinedInputIdle >= TimeSpan.FromMinutes(5))
         {
-            var jobApp = ioBusy && ioApp.Length > 0 ? ioApp : cpuScore.ActivityScore > 0 && topApp.Length > 0 ? topApp : null;
+            // The app moving the most data (network or disk) is the job; failing that, the app using the CPU
+            var dataApp = netBusy && diskBusy
+                ? (telemetry.TopNetworkKBps >= telemetry.TopDiskKBps ? netApp : diskApp)
+                : netBusy ? netApp : diskBusy ? diskApp : null;
+            var jobApp = dataApp ?? (cpuScore.ActivityScore > 0 && topApp.Length > 0 ? topApp : null);
             if (allowUnattendedWorkBase && jobApp is not null)
             {
                 if (!string.Equals(jobApp, _currentJobApp, StringComparison.OrdinalIgnoreCase) || nowUtc - _lastJobSeenUtc > TimeSpan.FromMinutes(30))

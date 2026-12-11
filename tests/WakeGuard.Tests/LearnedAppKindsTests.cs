@@ -22,7 +22,7 @@ public sealed class LearnedAppKindsTests
             ActiveExternalRequestCallers: [], ActivePowerPlanGuid: null, ActivePowerPlanName: "Balanced",
             GpuUsagePercent: gpu, IsGpuTelemetryAvailable: true, DiskIoMBps: 0.2, IsDiskTelemetryAvailable: true,
             ExternalRequests: [], GpuVideoDecodePercent: decode, ForegroundAppName: foreground ?? fullscreen,
-            TopIoProcessName: topIo, TopIoKBps: topIoKBps, NetworkUploadKBps: up, NetworkDownloadKBps: down);
+            TopNetworkProcessName: topIo, TopNetworkKBps: topIoKBps, NetworkUploadKBps: up, NetworkDownloadKBps: down);
     }
 
     private static DateTimeOffset Run(HeuristicAutoSleepEvaluator eval, HeuristicConfig cfg, DateTimeOffset from, double minutes, Func<DateTimeOffset, SystemTelemetrySnapshot> snap)

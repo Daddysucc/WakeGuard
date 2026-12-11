@@ -433,8 +433,10 @@ public sealed record SystemTelemetrySnapshot(
     string? ForegroundAppName = null,
     DisplayState DisplayPowerState = DisplayState.On,
     IReadOnlyDictionary<string, RequestOwnerActivity>? RequestOwnerActivity = null,
-    string? TopIoProcessName = null,
-    double TopIoKBps = 0,
+    string? TopNetworkProcessName = null,
+    double TopNetworkKBps = 0,
+    string? TopDiskProcessName = null,
+    double TopDiskKBps = 0,
     double NetworkUploadKBps = 0,
     double NetworkDownloadKBps = 0);
 

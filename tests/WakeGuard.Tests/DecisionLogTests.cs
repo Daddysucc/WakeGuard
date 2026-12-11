@@ -42,8 +42,10 @@ public sealed class DecisionLogTests(ITestOutputHelper output) : IDisposable
             RemoteSession = new RemoteSessionSnapshot(false, null, null, StreamingHost: "sunshine"),
             GameDetection = new GameDetectionSnapshot(true, false, GameDetectionLayer.Learned, "game", null, null, true),
             ActiveAudioPlaybackApps = ["vlc"],
-            TopIoProcessName = "qbittorrent",
-            TopIoKBps = 900,
+            TopNetworkProcessName = "qbittorrent",
+            TopNetworkKBps = 900,
+            TopDiskProcessName = "MsMpEng",
+            TopDiskKBps = 4096,
             NetworkUploadKBps = 50,
             NetworkDownloadKBps = 850,
         };
@@ -63,7 +65,9 @@ public sealed class DecisionLogTests(ITestOutputHelper output) : IDisposable
         Assert.Equal("sunshine", back.RemoteSession!.StreamingHost);
         Assert.Equal(GameDetectionLayer.Learned, back.GameDetection!.MatchedLayer);
         Assert.Equal(["vlc"], back.ActiveAudioPlaybackApps);
-        Assert.Equal("qbittorrent", back.TopIoProcessName);
+        Assert.Equal("qbittorrent", back.TopNetworkProcessName);
+        Assert.Equal("MsMpEng", back.TopDiskProcessName);
+        Assert.Equal(4096, back.TopDiskKBps);
         Assert.Equal(850, back.NetworkDownloadKBps);
         Assert.Equal(HeuristicPhase.QuietObservation, entry.Decision!.Phase);
         Assert.Equal(17, entry.Decision.SleepRemainingMinutes);

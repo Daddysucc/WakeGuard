@@ -191,13 +191,17 @@ public sealed partial class HeuristicAutoSleepEvaluator
         if (t.GpuVideoDecodePercent >= 12.0 && (Same(t.ForegroundAppName) || Same(t.FullscreenAppName))) found.Add("playing video");
         if (t.RemoteSession?.StreamingHost is { } host && Same(host.Replace(", learned", string.Empty, StringComparison.Ordinal))) found.Add("streaming this PC to another device");
 
-        if (t.TopIoKBps >= 100.0 && Same(t.TopIoProcessName))
+        if (t.TopNetworkKBps >= 100.0 && Same(t.TopNetworkProcessName))
         {
             found.Add(t.NetworkDownloadKBps >= 100.0 && t.NetworkDownloadKBps >= 2.0 * t.NetworkUploadKBps
-                ? $"downloading ({KeepAwakeRuleEvaluator.FormatThroughput(t.TopIoKBps)})"
+                ? $"downloading ({KeepAwakeRuleEvaluator.FormatThroughput(t.TopNetworkKBps)})"
                 : t.NetworkUploadKBps >= 100.0 && t.NetworkUploadKBps >= 2.0 * t.NetworkDownloadKBps
-                    ? $"uploading ({KeepAwakeRuleEvaluator.FormatThroughput(t.TopIoKBps)})"
-                    : $"reading or writing data ({KeepAwakeRuleEvaluator.FormatThroughput(t.TopIoKBps)})");
+                    ? $"uploading ({KeepAwakeRuleEvaluator.FormatThroughput(t.TopNetworkKBps)})"
+                    : $"using the network ({KeepAwakeRuleEvaluator.FormatThroughput(t.TopNetworkKBps)})");
+        }
+        else if (t.TopDiskKBps >= 100.0 && Same(t.TopDiskProcessName))
+        {
+            found.Add($"reading or writing data ({KeepAwakeRuleEvaluator.FormatThroughput(t.TopDiskKBps)})");
         }
         else if (t.RequestOwnerActivity is { } owners && owners.TryGetValue(GetCallerKey(r), out var own))
         {
@@ -293,13 +297,13 @@ public sealed partial class HeuristicAutoSleepEvaluator
                 {
                     extra.Add($"↓ {KeepAwakeRuleEvaluator.FormatThroughput(t.NetworkDownloadKBps)} ↑ {KeepAwakeRuleEvaluator.FormatThroughput(t.NetworkUploadKBps)}");
                 }
-                if (t.TopIoKBps >= 100.0 && !string.IsNullOrWhiteSpace(t.TopIoProcessName))
+                if (t.TopNetworkKBps >= 100.0 && !string.IsNullOrWhiteSpace(t.TopNetworkProcessName))
                 {
-                    extra.Add($"mostly {FriendlyAppName(t.TopIoProcessName)}");
+                    extra.Add($"mostly {FriendlyAppName(t.TopNetworkProcessName)}");
                 }
                 break;
-            case HeuristicBaselineTracker.KeyDiskIo when t.TopIoKBps >= 100.0 && t.DiskIoMBps >= 1.0 && !string.IsNullOrWhiteSpace(t.TopIoProcessName):
-                extra.Add($"mostly {FriendlyAppName(t.TopIoProcessName)}");
+            case HeuristicBaselineTracker.KeyDiskIo when t.TopDiskKBps >= 100.0 && t.DiskIoMBps >= 1.0 && !string.IsNullOrWhiteSpace(t.TopDiskProcessName):
+                extra.Add($"mostly {FriendlyAppName(t.TopDiskProcessName)}");
                 break;
         }
         return extra.Count == 0 || s.ReasonText.Contains("mostly ", StringComparison.Ordinal)

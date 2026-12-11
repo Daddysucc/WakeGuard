@@ -112,7 +112,8 @@ public static class SleepControlTechnicalDetailsFormatter
         sb.AppendLine($"Game Detection:     {FormatGameLine(telemetry.GameDetection, settings.Heuristic.EnableGameDetection, settings.Heuristic.UnattendedGameFallbackMinutes, settings.Heuristic.GameAltTabGraceSeconds, settings.GameFilters, eval?.IsUnattendedGameFallbackActive == true)}");
         sb.AppendLine($"Remote Desktop:     {FormatRdpLine(telemetry.RemoteSession, settings.Heuristic.RespectActiveRdpSession, settings.Heuristic.RdpIdleFallbackMinutes)}");
         sb.AppendLine($"Top CPU Process:    {(string.IsNullOrWhiteSpace(telemetry.TopCpuProcessName) ? "None" : telemetry.TopCpuProcessName)}");
-        sb.AppendLine($"Top I/O Process:    {(string.IsNullOrWhiteSpace(telemetry.TopIoProcessName) ? "None" : $"{telemetry.TopIoProcessName} ({telemetry.TopIoKBps:0} KB/s)")}");
+        sb.AppendLine($"Top Network App:    {(string.IsNullOrWhiteSpace(telemetry.TopNetworkProcessName) ? "None" : $"{telemetry.TopNetworkProcessName} ({telemetry.TopNetworkKBps:0} KB/s)")}");
+        sb.AppendLine($"Top Disk App:       {(string.IsNullOrWhiteSpace(telemetry.TopDiskProcessName) ? "None" : $"{telemetry.TopDiskProcessName} ({telemetry.TopDiskKBps:0} KB/s)")}");
         sb.AppendLine($"Network Up / Down:  {telemetry.NetworkUploadKBps:0.#} / {telemetry.NetworkDownloadKBps:0.#} KB/s");
         sb.AppendLine($"Last Power Command: {lastCommandText}");
 

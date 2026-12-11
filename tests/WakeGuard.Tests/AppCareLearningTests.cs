@@ -19,7 +19,7 @@ public sealed class AppCareLearningTests
             UserNotificationStateText: "AcceptsNotifications", HasActiveExternalBlockingRequests: r.Count > 0,
             ActiveExternalRequestCallers: r.Select(x => x.CallerName).ToList(), ActivePowerPlanGuid: null, ActivePowerPlanName: "Balanced",
             GpuUsagePercent: 1.0, IsGpuTelemetryAvailable: true, DiskIoMBps: 0.2, IsDiskTelemetryAvailable: true,
-            ExternalRequests: r, TopCpuProcessName: topCpu, TopIoProcessName: topIo, TopIoKBps: topIo is null ? 0 : net);
+            ExternalRequests: r, TopCpuProcessName: topCpu, TopNetworkProcessName: topIo, TopNetworkKBps: topIo is null ? 0 : net);
     }
 
     [Theory]
@@ -108,6 +108,40 @@ public sealed class AppCareLearningTests
         HeuristicEvaluationResult? baseline = null;
         for (var s = 0; s < 90; s++) baseline = fresh.Evaluate(cfg, Snap(TimeSpan.FromMinutes(20), net: 100, topIo: "qbittorrent"), now.AddSeconds(s));
         Assert.True(baseline!.CompositeWorkScore < baseline.HoldThreshold, $"unlearned score {baseline.CompositeWorkScore}");
+    }
+
+    [Fact]
+    public void ABackgroundDiskApp_SwitchesOffOnlyTheDiskSignal_NotADownloadByAnotherApp()
+    {
+        var cfg = new HeuristicConfig { Sensitivity = HeuristicSensitivity.Balanced };
+        var tracker = new HeuristicBaselineTracker(null, T0);
+        for (var i = 0; i < 20; i++)
+        {
+            tracker.RecordAppFeedback(["MsMpEng"], cared: false, T0.AddMinutes(i));
+        }
+        Assert.Equal(AppCareVerdict.Background, tracker.GetAppCare("MsMpEng"));
+        var eval = new HeuristicAutoSleepEvaluator(tracker);
+        eval.Reset(T0);
+
+        // Away for 20 min: Defender scanning the disk (learned background noise) while qBittorrent downloads
+        HeuristicEvaluationResult? last = null;
+        for (var s = 0; s <= 7 * 60; s += 5)
+        {
+            var snap = Snap(TimeSpan.FromMinutes(20), net: 2500, topIo: "qbittorrent") with
+            {
+                DiskIoMBps = 40,
+                TopDiskProcessName = "MsMpEng",
+                TopDiskKBps = 40_000,
+            };
+            last = eval.Evaluate(cfg, snap, T0.AddSeconds(s));
+        }
+
+        var disk = last!.Signals.Single(x => x.SignalKey == HeuristicBaselineTracker.KeyDiskIo);
+        var network = last.Signals.Single(x => x.SignalKey == HeuristicBaselineTracker.KeyNetwork);
+        Assert.Equal(0, disk.EffectiveContribution);
+        Assert.Contains("MsMpEng", disk.ReasonText);
+        Assert.True(network.ActivityScore > 0, $"network was switched off: {network.ReasonText}");
+        Assert.DoesNotContain("MsMpEng", network.ReasonText);
     }
 
     [Fact]

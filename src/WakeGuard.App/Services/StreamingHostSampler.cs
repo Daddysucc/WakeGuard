@@ -33,10 +33,12 @@ internal sealed class StreamingHostSampler
                 }
 
                 rates.TryAdd(display, 0.0);
-                if (!RequestOwnerActivitySampler.TryReadCounters(p.Id, out _, out _, out var ioBytes))
+                // A streaming host's traffic is network: count reads, writes and "other" (where socket traffic lands)
+                if (!RequestOwnerActivitySampler.TryReadCounters(p.Id, out _, out _, out var readWriteBytes, out var otherBytes))
                 {
                     continue;
                 }
+                var ioBytes = readWriteBytes + otherBytes;
 
                 current[p.Id] = (name, ioBytes);
                 if (elapsedSec is > 0 and < 60

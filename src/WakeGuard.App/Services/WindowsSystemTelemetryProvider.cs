@@ -79,7 +79,9 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
     private readonly BackgroundRefresher _topCpuRefresher = new("Top CPU process");
     private readonly BackgroundRefresher _streamingRefresher = new("Streaming hosts");
     private readonly BackgroundRefresher _topIoRefresher = new("Top I/O process");
-    private readonly TopIoProcessSampler _topIoSampler = new();
+    // Shared by the top-app and wakelock-owner samplers: which apps' reads and writes can't be disk
+    private readonly IoAttribution _ioAttribution = new();
+    private readonly TopIoProcessSampler _topIoSampler;
     private DateTimeOffset _lastTopIoSampleUtc = DateTimeOffset.MinValue;
     private Dictionary<string, (long Sent, long Received)> _prevAdapterSplit = new(StringComparer.OrdinalIgnoreCase);
     private double _lastUploadKBps;
@@ -99,7 +101,7 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
     private DateTimeOffset _lastTopCpuSampleUtc = DateTimeOffset.MinValue;
     private Dictionary<int, (string Name, double CpuMs)> _prevProcCpuMs = new();
     private string? _cachedTopCpuProcessName;
-    private readonly RequestOwnerActivitySampler _requestOwnerSampler = new();
+    private readonly RequestOwnerActivitySampler _requestOwnerSampler;
     private readonly InputIdleFilter.PhysicalKeyTransitionTracker _physicalKeyTracker = new();
 
     private IntPtr _pdhDiskQuery = IntPtr.Zero;
@@ -122,6 +124,8 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
         IWebcamUsageProvider? webcamProvider = null,
         Func<DisplayState>? displayStateProvider = null)
     {
+        _topIoSampler = new TopIoProcessSampler(_ioAttribution);
+        _requestOwnerSampler = new RequestOwnerActivitySampler(_ioAttribution);
         _audioProvider = audioProvider;
         _gameDetectionProvider = gameDetectionProvider ?? new WindowsGameDetectionProvider();
         _remoteSessionProvider = remoteSessionProvider ?? new WindowsRemoteSessionProvider();
@@ -301,6 +305,7 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
             remoteSession = _remoteSessionProvider.Sample() with { StreamingHost = _streamingSampler.ActiveHost };
         }
 
+        var topIo = _topIoSampler.Result;
         return new SystemTelemetrySnapshot(
             SampledUtc: nowUtc,
             CpuUsagePercent: cpu,
@@ -345,8 +350,10 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
             ForegroundAppName: foregroundApp,
             DisplayPowerState: displayPowerState,
             RequestOwnerActivity: requestOwnerActivity,
-            TopIoProcessName: pollSystemResources ? _topIoSampler.TopName : null,
-            TopIoKBps: pollSystemResources ? _topIoSampler.TopKBps : 0,
+            TopNetworkProcessName: pollSystemResources ? topIo.TopNetworkName : null,
+            TopNetworkKBps: pollSystemResources ? topIo.TopNetworkKBps : 0,
+            TopDiskProcessName: pollSystemResources ? topIo.TopDiskName : null,
+            TopDiskKBps: pollSystemResources ? topIo.TopDiskKBps : 0,
             NetworkUploadKBps: _lastUploadKBps,
             NetworkDownloadKBps: _lastDownloadKBps);
     }
@@ -1103,6 +1110,7 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
         {
             _cachedDiskAvailable = true;
             _cachedDiskMBps = Math.Max(0.0, diskVal.DoubleValue / 1048576.0);
+            _topIoSampler.ObserveDiskRate(_cachedDiskMBps, DateTimeOffset.UtcNow);
         }
     }
 
