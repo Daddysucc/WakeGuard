@@ -64,31 +64,17 @@ public sealed partial class HeuristicAutoSleepEvaluator
     private RecurringJob? _jobWait;
     private DateTimeOffset _jobWaitUntilUtc;
 
-    private static readonly Dictionary<string, string> FriendlyAppNames = new(StringComparer.OrdinalIgnoreCase)
-    {
-        ["chrome"] = "Chrome", ["msedge"] = "Microsoft Edge", ["firefox"] = "Firefox", ["brave"] = "Brave",
-        ["opera"] = "Opera", ["vivaldi"] = "Vivaldi", ["arc"] = "Arc", ["waterfox"] = "Waterfox",
-        ["vlc"] = "VLC", ["mpv"] = "mpv", ["mpc-hc64"] = "MPC-HC", ["mpc-hc"] = "MPC-HC", ["mpc-be64"] = "MPC-BE",
-        ["potplayermini64"] = "PotPlayer", ["spotify"] = "Spotify", ["discord"] = "Discord", ["ms-teams"] = "Microsoft Teams",
-        ["teams"] = "Microsoft Teams", ["zoom"] = "Zoom", ["slack"] = "Slack", ["steam"] = "Steam", ["obs64"] = "OBS Studio",
-        ["wmplayer"] = "Windows Media Player", ["microsoft.media.player"] = "Media Player", ["plex"] = "Plex",
-        ["sunshine"] = "Sunshine", ["parsecd"] = "Parsec", ["rustdesk"] = "RustDesk", ["anydesk"] = "AnyDesk",
-        ["teamviewer"] = "TeamViewer", ["teamviewer_service"] = "TeamViewer",
-        ["powerpnt"] = "PowerPoint", ["winword"] = "Word", ["excel"] = "Excel", ["outlook"] = "Outlook", ["olk"] = "Outlook",
-        ["onedrive"] = "OneDrive", ["dropbox"] = "Dropbox", ["googledrivefs"] = "Google Drive", ["reflect"] = "Macrium Reflect",
-        ["qbittorrent"] = "qBittorrent", ["steamwebhelper"] = "Steam", ["epicgameslauncher"] = "Epic Games Launcher",
-        ["explorer"] = "File Explorer", ["code"] = "VS Code", ["devenv"] = "Visual Studio", ["handbrake"] = "HandBrake",
-        ["msedgewebview2"] = "Edge WebView", ["applemusic"] = "Apple Music", ["itunes"] = "iTunes", ["moonlight"] = "Moonlight",
-    };
-
-    /// <summary>A process name as people know it: "msedge.exe" → "Microsoft Edge", "C:\…\HandBrake.exe" → "HandBrake".</summary>
+    /// <summary>
+    /// A program as people know it: its own description when WakeGuard can read it ("msedge" → "Microsoft Edge"),
+    /// otherwise its program name without the path or ".exe" ("C:\…\HandBrake.exe" → "HandBrake").
+    /// </summary>
     public static string FriendlyAppName(string? process)
     {
         if (string.IsNullOrWhiteSpace(process))
         {
             return "an app";
         }
-        var name = process.Trim();
+        var name = process.Trim().Trim('"');
         var slash = name.LastIndexOfAny(['\\', '/']);
         if (slash >= 0)
         {
@@ -98,7 +84,7 @@ public sealed partial class HeuristicAutoSleepEvaluator
         {
             name = name[..^4];
         }
-        return FriendlyAppNames.TryGetValue(name, out var friendly) ? friendly : name;
+        return WakeGuard.Core.Interop.AppDisplayNameResolver.TryGet(process, name) ?? name;
     }
 
     /// <summary>What a screen-only wakelock with nothing else to go on is inferred to be doing.</summary>

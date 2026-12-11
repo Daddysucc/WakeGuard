@@ -59,6 +59,8 @@ public partial class App : Application
 
         try
         {
+            // Show apps by their own names ("Microsoft Edge", not "msedge")
+            WakeGuard.Core.Interop.AppDisplayNameResolver.Enable();
             var db = new WakeGuardDatabase();
             db.Initialize();
             var store = new WakeGuardStore(db);

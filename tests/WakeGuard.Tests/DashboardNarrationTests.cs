@@ -97,9 +97,9 @@ public sealed class DashboardNarrationTests(ITestOutputHelper output)
         var cfg = new HeuristicConfig();
         var during = Run(eval, cfg, T0, 1, TimeSpan.FromMinutes(70), S);
         var n1 = Show("Movie playing, untouched 71 min", during, S(TimeSpan.FromMinutes(71)));
-        Assert.Contains("VLC: video fullscreen with sound (a known video player or browser) · keeps the PC awake; untouched for 1h 11m of 4h 0m", Text(n1, "Media"));
-        Assert.Contains("VLC: video fullscreen with sound (a known video player or browser), so the PC stays awake.", n1.Detail);
-        Assert.StartsWith("In use — Media: VLC", n1.TitleLine);
+        Assert.Contains("vlc: video fullscreen with sound (a known video player or browser) · keeps the PC awake; untouched for 1h 11m of 4h 0m", Text(n1, "Media"));
+        Assert.Contains("vlc: video fullscreen with sound (a known video player or browser), so the PC stays awake.", n1.Detail);
+        Assert.StartsWith("In use — Media: vlc", n1.TitleLine);
 
         var after = Run(eval, cfg, T0.AddHours(5), 1, TimeSpan.FromMinutes(245), S);
         var n2 = Show("Movie left playing 4h+", after, S(TimeSpan.FromMinutes(246)));
@@ -146,7 +146,7 @@ public sealed class DashboardNarrationTests(ITestOutputHelper output)
         SystemTelemetrySnapshot A(TimeSpan idle) => WithRequests(Base(idle), allowed);
         r = Run(al, new HeuristicConfig(), T0, 1, TimeSpan.FromMinutes(20), A);
         n = Show("An Allowed app", r, A(TimeSpan.FromMinutes(21)));
-        Assert.Contains("OBS Studio: on your Allowed list", Text(n, "Allowed"));
+        Assert.Contains("obs64: on your Allowed list", Text(n, "Allowed"));
     }
 
     [Fact]
@@ -189,13 +189,13 @@ public sealed class DashboardNarrationTests(ITestOutputHelper output)
         SystemTelemetrySnapshot P(TimeSpan idle) => Base(idle) with { UserNotificationStateText = "PresentationMode", IsFullscreenAppActive = true, FullscreenAppName = "POWERPNT.EXE" };
         var r = Run(pres, new HeuristicConfig(), T0, 1, TimeSpan.FromMinutes(5), P);
         var n = Show("Presenting", r, P(TimeSpan.FromMinutes(6)));
-        Assert.Contains("Presentation mode is on (PowerPoint)", Text(n, "Screen"));
+        Assert.Contains("Presentation mode is on (POWERPNT)", Text(n, "Screen"));
 
         var vid = new HeuristicAutoSleepEvaluator(new HeuristicBaselineTracker(null, T0));
         SystemTelemetrySnapshot V(TimeSpan idle) => Base(idle) with { ForegroundAppName = "msedge", GpuVideoDecodePercent = 20 };
         r = Run(vid, new HeuristicConfig(), T0, 1, TimeSpan.FromMinutes(5), V);
         n = Show("Muted video in Edge", r, V(TimeSpan.FromMinutes(6)));
-        Assert.Contains("Microsoft Edge: video playing in the window you're on", Text(n, "Media"));
+        Assert.Contains("msedge: video playing in the window you're on", Text(n, "Media"));
 
         var screenLock = new ExternalRequestInfo("Teams.exe", PowerRequestTypeFlags.Display, false, CallerType.Process, "process:teams.exe");
         var disp = new HeuristicAutoSleepEvaluator(new HeuristicBaselineTracker(null, T0));
