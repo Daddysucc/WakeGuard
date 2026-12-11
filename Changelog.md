@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.7
+
+- New: a "Learned From You" list on the Heuristic page. It shows what your reactions to sleeps and screen-offs taught WakeGuard: trusting a signal more or less, apps whose work you care about (or don't), and extra waits before sleep, screen-off or cutting off media left playing. Each entry has an Undo button that puts back how WakeGuard behaved before. Later changes to the same thing are undone with it, since they built on it.
+- Network and disk activity are now credited to the right app. Only apps with live network connections can be "using the network", so a video in your browser shows the browser, not a background service. An app whose reads and writes are far faster than your disk could possibly manage is no longer counted as disk activity (graphics driver helpers, for example).
+- A silent audio wakelock (common with Realtek audio drivers) is judged stuck sooner. If it sat there with nothing playing while you were still at the PC, that time now counts, so after you leave it gets at least 3 more minutes instead of a full 10. Wakelocks you've vouched for keep the longer wait.
+- WakeGuard checks less often while nothing is happening: empty controller slots, remote-streaming apps that aren't running, and GPU/disk counters while the PC is quiet. Its own CPU use drops by roughly a third.
+- Fixed: some changes in signal trust (for example ×1.10 to ×1.20) weren't reported.
+
 ## 1.0.6
 
 - What Heuristic learns from your reactions to sleeps now fades as it's meant to. When you cancel a sleep, or leave the PC asleep without objecting, WakeGuard adjusts how much it trusts CPU, GPU, network and disk activity. Those lessons were supposed to fade back to neutral over about two months, but a lesson only faded the next time that signal got new feedback. Now it fades steadily over time.
