@@ -42,6 +42,7 @@ public sealed class SleepControlCoordinator : IDisposable
     private readonly SleepControlConfigStore _configStore;
     private readonly WakeGuardStore _store;
     private readonly HeuristicHistoryRecorder _historyRecorder;
+    private readonly DecisionLog? _decisionLog;
     private readonly ISystemTelemetryProvider _telemetry;
     private readonly ISystemPowerController _powerController;
     private readonly ISystemMitigationController? _mitigationController;
@@ -88,9 +89,11 @@ public sealed class SleepControlCoordinator : IDisposable
         DateTimeOffset? initialNowUtc = null,
         ISystemMitigationController? mitigationController = null,
         Func<LastWakeInfo?>? lastWakeProvider = null,
-        Func<CancellationToken, Task<IReadOnlyList<ExternalRequestInfo>>>? freshExternalRequestsRefresher = null)
+        Func<CancellationToken, Task<IReadOnlyList<ExternalRequestInfo>>>? freshExternalRequestsRefresher = null,
+        DecisionLog? decisionLog = null)
     {
         _configStore = configStore;
+        _decisionLog = decisionLog;
         _store = store;
         _historyRecorder = new HeuristicHistoryRecorder(store);
         _telemetry = telemetry;
@@ -319,6 +322,7 @@ public sealed class SleepControlCoordinator : IDisposable
             var resolvedWake = wakeInfo ?? _lastWakeProvider?.Invoke();
             _heuristicEvaluator.Reset(now);
             _heuristicEvaluator.BeginPostWakeObservation(resolvedWake, now, Settings.Heuristic);
+            LogDecisionEvent(DecisionLogEntry.Wake, now, resolvedWake?.WakeSource);
         }
         else if (Settings.Mode == SleepControlMode.AutoSleep)
         {
@@ -350,10 +354,27 @@ public sealed class SleepControlCoordinator : IDisposable
         }
     }
 
+    private void LogDecisionEvent(string kind, DateTimeOffset nowUtc, string? note)
+    {
+        if (_decisionLog is null || !Settings.Heuristic.KeepDecisionLog)
+        {
+            return;
+        }
+        try
+        {
+            _decisionLog.Event(kind, nowUtc, note);
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"Decision log write failed: {ex.Message}");
+        }
+    }
+
     public void DelayHeuristic(int addMinutes, DateTimeOffset? nowOverrideUtc = null)
     {
         var now = nowOverrideUtc ?? DateTimeOffset.UtcNow;
         _heuristicEvaluator.RecordUserCancelOrDelay(TimeSpan.FromMinutes(addMinutes), now);
+        LogDecisionEvent(DecisionLogEntry.Cancel, now, $"delay +{addMinutes}m");
         AppendLog(
             ChangeActionType.PowerActionCancelled,
             target: $"Heuristic Auto-Sleep (+{addMinutes}m delay)",
@@ -796,6 +817,17 @@ public sealed class SleepControlCoordinator : IDisposable
                 {
                     // The chart's history is a nicety; never let a database hiccup disturb sleep control.
                     System.Diagnostics.Debug.WriteLine($"Heuristic history write failed: {ex.Message}");
+                }
+                if (Settings.Heuristic.KeepDecisionLog && _decisionLog is not null)
+                {
+                    try
+                    {
+                        _decisionLog.ObserveTick(telemetry, heuristicEval, nowUtc);
+                    }
+                    catch (Exception ex)
+                    {
+                        System.Diagnostics.Debug.WriteLine($"Decision log write failed: {ex.Message}");
+                    }
                 }
             }
 
@@ -1455,6 +1487,7 @@ public sealed class SleepControlCoordinator : IDisposable
                 if (outcome == CountdownOutcome.Delayed)
                 {
                     _heuristicEvaluator.RecordUserCancelOrDelay(TimeSpan.FromMinutes(15), nowUtc);
+                    LogDecisionEvent(DecisionLogEntry.Cancel, nowUtc, "delay +15m");
                     _configStore.SaveHeuristicBaseline(_baselineTracker.State, nowUtc);
                     _lastBaselinePersistUtc = nowUtc;
                     AppendLog(
@@ -1474,6 +1507,7 @@ public sealed class SleepControlCoordinator : IDisposable
                 if (outcome == CountdownOutcome.Cancelled)
                 {
                     _heuristicEvaluator.RecordUserCancelOrDelay(eval.QuietTarget, nowUtc);
+                    LogDecisionEvent(DecisionLogEntry.Cancel, nowUtc, "cancelled");
                     _configStore.SaveHeuristicBaseline(_baselineTracker.State, nowUtc);
                     _lastBaselinePersistUtc = nowUtc;
                     AppendLog(
@@ -1542,6 +1576,7 @@ public sealed class SleepControlCoordinator : IDisposable
                 // Lets the evaluator tell, after resume, whether you came straight back (a premature sleep)
                 _heuristicEvaluator.NoteSleepExecuted(nowUtc, hibernated: effectiveAction == PowerCompletionAction.Hibernate);
             }
+            LogDecisionEvent(DecisionLogEntry.Sleep, nowUtc, effectiveAction.ToString());
             _configStore.SaveHeuristicBaseline(_baselineTracker.State, nowUtc);
 
             var res = _powerController.ExecutePowerAction(effectiveAction);

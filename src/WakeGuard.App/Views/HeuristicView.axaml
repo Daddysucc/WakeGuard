@@ -229,6 +229,12 @@
                             IsChecked="{Binding AdaptiveHibernate}"
                             ToggleToolTip="{x:Static svc:PlainEnglishTooltips.AdaptiveHibernateTooltip}" />
 
+                        <controls:SettingRowControl
+                            Title="Keep a decision log"
+                            Description="Local only, last 14 days: lets its judgement be replayed and checked"
+                            IsChecked="{Binding KeepDecisionLog}"
+                            ToggleToolTip="{x:Static svc:PlainEnglishTooltips.KeepDecisionLogTooltip}" />
+
                         <Grid
                             ColumnDefinitions="*,Auto"
                             ColumnSpacing="12"

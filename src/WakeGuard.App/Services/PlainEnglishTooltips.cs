@@ -298,6 +298,9 @@ public static class PlainEnglishTooltips
     public const string AdaptiveHibernateTooltip =
         "Laptops and tablets: when the idle action is Sleep and what WakeGuard has learned about your breaks says you'll probably be gone for hours (3h+, e.g. overnight) while running on battery, it hibernates instead so the battery isn't drained while you're away. Also hibernates on low battery. Plugged in, it always sleeps (faster to resume, nothing to save). If you come back soon after a hibernate it becomes more careful about choosing it. Needs hibernate enabled in Windows; desktops always use plain Sleep.";
 
+    public const string KeepDecisionLogTooltip =
+        "Keeps a compact record of what Heuristic saw (input idle time, CPU / GPU / disk / network load, audio, the apps involved) and what it decided, every 10 seconds while you're away and every minute while you're using the PC, plus each sleep, wake and cancelled countdown. Stored only on this PC in %ProgramData%\\WakeGuard\\decision-log, deleted after 14 days (150 MB at most), never uploaded. It lets WakeGuard's judgement be replayed and measured (how often it slept just before you came back, how long it stayed awake for nothing) when tuning it. Turn off to stop recording; existing files age out on their own.";
+
     public const string MediaLeftPlayingTooltip =
         "Off by default: audio or video always keeps your PC awake. Turn on to let sleep happen when media has been playing this long with no keyboard, mouse or controller input (autoplay left running, a stream nobody is watching). Once WakeGuard has seen enough of your own \"media left playing\" breaks it uses what it learned instead (never under 45 minutes), so if you often watch whole movies without touching anything it waits longer. Calls, remote sessions and Allowed apps still keep the PC awake.";
 

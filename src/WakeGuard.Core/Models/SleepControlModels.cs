@@ -368,6 +368,12 @@ public sealed class HeuristicConfig
     /// battery isn't drained. Learns to be more careful if you come back soon after.
     /// </summary>
     public bool AdaptiveHibernate { get; set; } = true;
+
+    /// <summary>
+    /// Keep a local log of what Heuristic saw and decided (14 days, never sent anywhere), so its judgement can be
+    /// replayed and measured.
+    /// </summary>
+    public bool KeepDecisionLog { get; set; } = true;
     public int MediaLeftPlayingMinutes { get; set; } = 120;
 }
 

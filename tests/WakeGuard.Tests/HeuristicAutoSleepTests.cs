@@ -379,6 +379,49 @@ public sealed class HeuristicAutoSleepTests
     }
 
     [Fact]
+    public async Task Coordinator_RecordsTicksCancelsAndSleeps_InTheDecisionLog_UnlessTurnedOff()
+    {
+        using var db = new TempDatabaseFixture();
+        var dir = Path.Combine(Path.GetTempPath(), $"wakeguard_declog_{Guid.NewGuid():N}");
+        try
+        {
+            var configStore = new SleepControlConfigStore(db.Store);
+            var telemetry = new FakeTelemetryProvider();
+            var power = new FakePowerController();
+            var plan = new ActivePowerPlanInfo(PowerBroadcastConstants.SchemeBalanced, "Balanced", 600, 1800);
+            var outcome = CountdownOutcome.Cancelled;
+            var cfg = configStore.Load();
+            cfg.Mode = SleepControlMode.Heuristic;
+            cfg.Heuristic.Sensitivity = HeuristicSensitivity.Responsive;
+            configStore.Save(cfg, T0);
+
+            using var coord = new SleepControlCoordinator(
+                configStore, db.Store, telemetry, power, () => [], () => plan,
+                _ => Task.FromResult(outcome), initialNowUtc: T0, decisionLog: new DecisionLog(dir));
+
+            for (var m = 1; m <= 10; m++) await coord.TickAsync(T0.AddMinutes(m));
+            outcome = CountdownOutcome.Confirmed;
+            for (var m = 11; m <= 30 && power.ExecutedActions.Count == 0; m++) await coord.TickAsync(T0.AddMinutes(m));
+            Assert.Contains(PowerCompletionAction.Sleep, power.ExecutedActions);
+
+            var entries = DecisionLog.Read(dir).ToList();
+            Assert.True(entries.Count(e => e.Kind == DecisionLogEntry.Tick) >= 5);
+            Assert.Contains(entries, e => e.Kind == DecisionLogEntry.Cancel);
+            Assert.Equal("Sleep", Assert.Single(entries, e => e.Kind == DecisionLogEntry.Sleep).Note);
+            var avgBytes = Directory.GetFiles(dir).Sum(f => new FileInfo(f).Length) / (double)entries.Count;
+            Assert.InRange(avgBytes, 50, 1200);
+
+            coord.UpdateSettings(s => s.Heuristic.KeepDecisionLog = false, nowOverrideUtc: T0.AddMinutes(31));
+            await coord.TickAsync(T0.AddMinutes(40));
+            Assert.Equal(entries.Count, DecisionLog.Read(dir).Count());
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch (IOException) { }
+        }
+    }
+
+    [Fact]
     public async Task Coordinator_HeuristicMutualExclusivityStartupHoldsAndChangeLog()
     {
         using var db = new TempDatabaseFixture();

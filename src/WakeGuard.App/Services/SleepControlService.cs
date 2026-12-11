@@ -50,7 +50,8 @@ public sealed class SleepControlService : IDisposable
             initialNowUtc: null,
             mitigationController: mitigationController,
             lastWakeProvider: lastWakeProvider,
-            freshExternalRequestsRefresher: freshExternalRequestsRefresher);
+            freshExternalRequestsRefresher: freshExternalRequestsRefresher,
+            decisionLog: new DecisionLog(DecisionLog.DefaultDirectory()));
 
         _coordinator.StateChanged += (_, s) => StateChanged?.Invoke(this, s);
     }
