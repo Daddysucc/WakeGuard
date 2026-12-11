@@ -102,6 +102,32 @@ public sealed class HourlyUsageProfile
             HourlyRemoteMinutes = Resize24(HourlyRemoteMinutes);
     }
 
+    /// <summary>Read-only weighted sum of several profiles (minutes and counts add up), e.g. a day blended with its neighbours.</summary>
+    public static HourlyUsageProfile Combine(IReadOnlyList<(HourlyUsageProfile Profile, double Weight)> parts)
+    {
+        var result = new HourlyUsageProfile();
+        static void Add(double[] into, double[] from, double w)
+        {
+            for (var i = 0; i < into.Length && i < from.Length; i++) into[i] += w * from[i];
+        }
+        foreach (var (p, w) in parts)
+        {
+            p.EnsureNormalized();
+            Add(result.HourlyObservedMinutes, p.HourlyObservedMinutes, w);
+            Add(result.HourlyActiveMinutes, p.HourlyActiveMinutes, w);
+            Add(result.HourlyOfflineSleepMinutes, p.HourlyOfflineSleepMinutes, w);
+            Add(result.HourlyCancelWeight, p.HourlyCancelWeight, w);
+            Add(result.HourlyGamingMinutes, p.HourlyGamingMinutes, w);
+            Add(result.HourlyMediaMinutes, p.HourlyMediaMinutes, w);
+            Add(result.HourlyRemoteMinutes, p.HourlyRemoteMinutes, w);
+            Add(result.AwayCounts, p.AwayCounts, w);
+            Add(result.LockedAwayCounts, p.LockedAwayCounts, w);
+            Add(result.GameAwayCounts, p.GameAwayCounts, w);
+            Add(result.MediaAwayCounts, p.MediaAwayCounts, w);
+        }
+        return result;
+    }
+
     public double[] AwayCountsFor(AwayContext context) => context switch
     {
         AwayContext.Locked => LockedAwayCounts,
@@ -645,8 +671,35 @@ public sealed class HeuristicBaselineTracker
         return Math.Max(baseThreshold, noiseAnchored);
     }
 
-    public static bool IsWeekend(DateTimeOffset localTime) =>
-        localTime.DayOfWeek is DayOfWeek.Saturday or DayOfWeek.Sunday;
+    /// <summary>Habits follow your day, not the calendar: until this hour, the small hours count as the night before.</summary>
+    public const int DayStartsAtHour = 4;
+
+    /// <summary>The day <paramref name="localTime"/> belongs to for habits: 02:00 Saturday is still Friday night.</summary>
+    public static DayOfWeek RoutineDay(DateTimeOffset localTime) => localTime.AddHours(-DayStartsAtHour).DayOfWeek;
+
+    private static bool IsWeekendDay(DayOfWeek day) => day is DayOfWeek.Saturday or DayOfWeek.Sunday;
+
+    /// <summary>Whether <paramref name="localTime"/> belongs to a weekend day (by <see cref="RoutineDay"/>).</summary>
+    public static bool IsWeekend(DateTimeOffset localTime) => IsWeekendDay(RoutineDay(localTime));
+
+    // A day of the week borrows a little from its neighbours of the same kind (Tue from Mon and Wed; Sat from Sun), so
+    // one odd Tuesday doesn't define Tuesdays. Never across the weekday/weekend line, where habits really do change.
+    private const double NeighbourDayShare = 0.15;
+
+    private (HourlyUsageProfile Profile, double TrustScale) FuzzedDay(DayOfWeek day)
+    {
+        _state.EnsureRoutinesNormalized();
+        var parts = new List<(HourlyUsageProfile, double)> { (_state.DayOfWeekRoutines[(int)day], 1.0) };
+        foreach (var n in new[] { (DayOfWeek)(((int)day + 6) % 7), (DayOfWeek)(((int)day + 1) % 7) })
+        {
+            if (IsWeekendDay(n) == IsWeekendDay(day))
+            {
+                parts.Add((_state.DayOfWeekRoutines[(int)n], NeighbourDayShare));
+            }
+        }
+        // Trust still comes (roughly) from the day's own data: scale the bar by what was borrowed
+        return (HourlyUsageProfile.Combine(parts), 1.0 + NeighbourDayShare * (parts.Count - 1));
+    }
 
     private HourlyUsageProfile CombinedRoutine
     {
@@ -667,14 +720,14 @@ public sealed class HeuristicBaselineTracker
     private HourlyUsageProfile DayOfWeekRoutine(DateTimeOffset localTime)
     {
         _state.EnsureRoutinesNormalized();
-        return _state.DayOfWeekRoutines[(int)localTime.DayOfWeek];
+        return _state.DayOfWeekRoutines[(int)RoutineDay(localTime)];
     }
 
     /// <summary>Every routine layer that <paramref name="localTime"/> belongs to: all days, its day type, its weekday.</summary>
     private IEnumerable<HourlyUsageProfile> ProfilesFor(DateTimeOffset localTime)
     {
         yield return CombinedRoutine;
-        yield return RecentDayTypeRoutine(localTime.DayOfWeek);
+        yield return RecentDayTypeRoutine(RoutineDay(localTime));
         yield return DayTypeRoutine(localTime);
         yield return DayOfWeekRoutine(localTime);
     }
@@ -834,20 +887,21 @@ public sealed class HeuristicBaselineTracker
     public RoutineHourAssessment EvaluateRoutine(DateTimeOffset nowUtc)
     {
         var local = nowUtc.ToLocalTime();
-        return AssessHour(local.Hour, CombinedRoutine, RoutineLayers(local.DayOfWeek), recent: RecentPair(local.DayOfWeek));
+        var day = RoutineDay(local);
+        return AssessHour(local.Hour, CombinedRoutine, RoutineLayers(day), recent: RecentPair(day));
     }
 
     private HourlyUsageProfile RecentDayTypeRoutine(DayOfWeek day)
     {
         _state.EnsureRoutinesNormalized();
-        return day is DayOfWeek.Saturday or DayOfWeek.Sunday ? _state.RecentWeekendRoutine : _state.RecentWeekdayRoutine;
+        return IsWeekendDay(day) ? _state.RecentWeekendRoutine : _state.RecentWeekdayRoutine;
     }
 
     /// <summary>The recent-days profile for this day type and the long-term profile it is compared against.</summary>
     private (HourlyUsageProfile Recent, HourlyUsageProfile Usual) RecentPair(DayOfWeek day)
     {
         _state.EnsureRoutinesNormalized();
-        return day is DayOfWeek.Saturday or DayOfWeek.Sunday
+        return IsWeekendDay(day)
             ? (_state.RecentWeekendRoutine, _state.WeekendRoutine)
             : (_state.RecentWeekdayRoutine, _state.WeekdayRoutine);
     }
@@ -866,11 +920,12 @@ public sealed class HeuristicBaselineTracker
     private (HourlyUsageProfile Profile, double TrustMinutes, string Label)[] RoutineLayers(DayOfWeek day)
     {
         _state.EnsureRoutinesNormalized();
-        var weekend = day is DayOfWeek.Saturday or DayOfWeek.Sunday;
+        var weekend = IsWeekendDay(day);
+        var (fuzzed, scale) = FuzzedDay(day);
         return
         [
             (weekend ? _state.WeekendRoutine : _state.WeekdayRoutine, DayTypeTrustMinutes, weekend ? "weekend" : "weekday"),
-            (_state.DayOfWeekRoutines[(int)day], DayOfWeekTrustMinutes, day.ToString())
+            (fuzzed, DayOfWeekTrustMinutes * scale, day.ToString())
         ];
     }
 
@@ -1201,7 +1256,7 @@ public sealed class HeuristicBaselineTracker
     /// </summary>
     private void CheckAwayCalibration(RecordedAway away, DateTimeOffset startLocal, DateTimeOffset nowUtc)
     {
-        var (dist, episodes, _) = AwayDistribution(startLocal.DayOfWeek, startLocal.Hour, away.Context);
+        var (dist, episodes, _) = AwayDistribution(RoutineDay(startLocal), startLocal.Hour, away.Context);
         if (episodes < 6)
         {
             return;
@@ -1247,11 +1302,12 @@ public sealed class HeuristicBaselineTracker
     private (HourlyUsageProfile Profile, double Trust, string Label)[] AwayLayers(DayOfWeek day)
     {
         _state.EnsureRoutinesNormalized();
-        var weekend = day is DayOfWeek.Saturday or DayOfWeek.Sunday;
+        var weekend = IsWeekendDay(day);
+        var (fuzzed, scale) = FuzzedDay(day);
         return
         [
             (weekend ? _state.WeekendRoutine : _state.WeekdayRoutine, DayTypeAwayTrustEpisodes, weekend ? "weekend" : "weekday"),
-            (_state.DayOfWeekRoutines[(int)day], DayOfWeekAwayTrustEpisodes, day.ToString())
+            (fuzzed, DayOfWeekAwayTrustEpisodes * scale, day.ToString())
         ];
     }
 
@@ -1346,7 +1402,7 @@ public sealed class HeuristicBaselineTracker
         double maxMinutes)
     {
         var local = absenceStartUtc.ToLocalTime();
-        var (dist, episodes, label) = AwayDistribution(local.DayOfWeek, local.Hour, context);
+        var (dist, episodes, label) = AwayDistribution(RoutineDay(local), local.Hour, context);
         if (episodes <= 0)
         {
             return null;
@@ -1394,7 +1450,7 @@ public sealed class HeuristicBaselineTracker
     public (double Likelihood, string Label) EvaluateActivityLikelihood(DateTimeOffset nowUtc, bool gaming)
     {
         var local = nowUtc.ToLocalTime();
-        return ActivityLikelihood(local.DayOfWeek, local.Hour, gaming ? ActivityKind.Gaming : ActivityKind.Media, useRecent: true);
+        return ActivityLikelihood(RoutineDay(local), local.Hour, gaming ? ActivityKind.Gaming : ActivityKind.Media, useRecent: true);
     }
 
     private (double Likelihood, string Label) ActivityLikelihood(DayOfWeek day, int hour, bool gaming) =>
@@ -1410,7 +1466,7 @@ public sealed class HeuristicBaselineTracker
     public (double Likelihood, string Label) EvaluateRemoteLikelihood(DateTimeOffset nowUtc)
     {
         var local = nowUtc.ToLocalTime();
-        return ActivityLikelihood(local.DayOfWeek, local.Hour, ActivityKind.Remote, useRecent: true);
+        return ActivityLikelihood(RoutineDay(local), local.Hour, ActivityKind.Remote, useRecent: true);
     }
 
     // ------------------------------------------------------------------------------------------------------------
@@ -1560,7 +1616,8 @@ public sealed class HeuristicBaselineTracker
             sb.AppendLine($"  {title}:");
             foreach (var d in days)
             {
-                var hours = Enumerable.Range(0, 24).Where(h => include(d, h)).ToList();
+                // In the order of your day (04:00 → 03:59), so a late night reads as one stretch
+                var hours = Enumerable.Range(DayStartsAtHour, 24).Where(h => include(d, h % 24)).ToList();
                 sb.AppendLine($"    {d.ToString()[..3]}  {(hours.Count == 0 ? "—" : FormatHourRanges(hours))}");
             }
         }
@@ -1578,7 +1635,7 @@ public sealed class HeuristicBaselineTracker
             Section("Usually connected remotely (RDP / streaming)", (d, h) => ActivityLikelihood(d, h, ActivityKind.Remote).Likelihood >= 0.35);
 
             // Where the last few days override the long-term routine for today
-            var today = DateTimeOffset.Now.DayOfWeek;
+            var today = RoutineDay(DateTimeOffset.Now);
             var more = new List<int>();
             var less = new List<int>();
             for (var h = 0; h < 24; h++)
@@ -1694,7 +1751,7 @@ public sealed class HeuristicBaselineTracker
             ranges[0] = (ranges[^1].Start, ranges[0].End);
             ranges.RemoveAt(ranges.Count - 1);
         }
-        return string.Join(", ", ranges.Select(r => $"{r.Start:00}–{r.End % 24:00}"));
+        return string.Join(", ", ranges.Select(r => $"{r.Start % 24:00}–{r.End % 24:00}"));
     }
 
     private static double ShareOfObserved(HourlyUsageProfile routine, double[] minutes, int hour)

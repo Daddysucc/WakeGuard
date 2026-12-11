@@ -66,6 +66,45 @@ public sealed class HabitChangeAdaptationTests
     }
 
     [Fact]
+    public void LateNights_BelongToTheDayBefore()
+    {
+        Assert.Equal(DayOfWeek.Friday, HeuristicBaselineTracker.RoutineDay(LocalAt(new DateTime(2026, 9, 12), 2)));  // Sat 02:00
+        Assert.Equal(DayOfWeek.Saturday, HeuristicBaselineTracker.RoutineDay(LocalAt(new DateTime(2026, 9, 12), 5)));
+
+        // Friday nights at the PC until 03:00; every other night in bed by 23:00
+        var start = NextDay(new DateTime(2026, 9, 7), DayOfWeek.Monday);
+        var tracker = new HeuristicBaselineTracker(null, LocalAt(start, 0));
+        Simulate(tracker, start, 28, (day, h) =>
+            (h is >= 9 and <= 22)
+            || (day.DayOfWeek == DayOfWeek.Friday && h == 23)
+            || (day.DayOfWeek == DayOfWeek.Saturday && h is >= 0 and <= 2));
+
+        var fridayNight = tracker.EvaluateRoutine(LocalAt(NextDay(start.AddDays(28), DayOfWeek.Saturday), 1));
+        var saturdayNight = tracker.EvaluateRoutine(LocalAt(NextDay(start.AddDays(28), DayOfWeek.Sunday), 1));
+        Assert.Contains("Friday", fridayNight.Summary, StringComparison.Ordinal);
+        Assert.True(fridayNight.ActiveRatio > saturdayNight.ActiveRatio + 0.4, $"{fridayNight.ActiveRatio:0.00} vs {saturdayNight.ActiveRatio:0.00}");
+        Assert.Contains("Fri  09–03", tracker.FormatLearnedHabitsReport());
+    }
+
+    [Fact]
+    public void ADayBorrowsALittleFromItsNeighbours_ButNotAcrossTheWeekend()
+    {
+        var start = NextDay(new DateTime(2026, 9, 7), DayOfWeek.Monday);
+        var tracker = new HeuristicBaselineTracker(null, LocalAt(start, 0));
+
+        // Fridays only: at the PC 19:00–22:59
+        Simulate(tracker, start, 28, (day, h) => day.DayOfWeek == DayOfWeek.Friday && h is >= 19 and <= 22);
+        var next = start.AddDays(28);
+        var thursday = tracker.EvaluateRoutine(LocalAt(NextDay(next, DayOfWeek.Thursday), 20)).ActiveRatio;
+        var wednesday = tracker.EvaluateRoutine(LocalAt(NextDay(next, DayOfWeek.Wednesday), 20)).ActiveRatio;
+        var saturday = tracker.EvaluateRoutine(LocalAt(NextDay(next, DayOfWeek.Saturday), 20)).ActiveRatio;
+
+        Assert.True(thursday > wednesday, $"Thu {thursday:0.000} vs Wed {wednesday:0.000}");
+        Assert.True(thursday < 0.3, $"Thu {thursday:0.000}");
+        Assert.True(saturday < thursday, $"Sat {saturday:0.000} vs Thu {thursday:0.000}");
+    }
+
+    [Fact]
     public void BreaksThatKeepRunningLonger_TriggerRelearning()
     {
         // Used to come back from afternoon breaks after ~20 min; now leaves for an hour or more
