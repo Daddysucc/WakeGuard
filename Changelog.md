@@ -1,5 +1,30 @@
 # Changelog
 
+## 1.0.4
+
+WakeGuard now tells you plainly what's keeping your PC awake, why, and when it will sleep. You can see it on the dashboard, in the window title and in the tray tooltip, without opening Heuristic's details.
+
+- New: the dashboard has a "what's happening" list. In Heuristic mode it covers:
+  - whether you're at the PC
+  - media, calls, the screen, games, remote sessions, Allowed apps and scheduled jobs
+  - wakelocks, and any work keeping the PC busy
+  - when the screen turns off and when the PC sleeps
+  - temporary fixes, unexpected wake-ups, low battery, and what it's still learning
+
+  The other modes show their own summary: Keep Awake (timer and rules), Auto-Sleep and Monitor Only.
+- The window title and tray tooltip now give a one-line summary, for example "Working — CPU (45.0%, HandBrake)", "In use — Media: Spotify" or "Quiet — sleep in 14 min".
+- Signal Health has new rows for media, calls, the screen, games, remote sessions, Allowed apps and scheduled jobs. Each row says which app, what it's doing, whether it's keeping the PC awake, and how long until it stops counting. The "Power Request" row is now "Wakelocks" and describes each wakelock in the same way. The CPU, GPU, network and disk rows now name the app behind the load, and the network row shows download and upload speeds.
+- When an app or driver doesn't tell Windows why it's keeping the PC awake, WakeGuard works it out from what it can see, for example:
+  - playing sound or video
+  - in a call, a game, or streaming this PC
+  - downloading, or busy with CPU or disk
+  - a script, an installer or a Windows service
+  - possibly left over by an app that didn't release it
+- The "Right now" table shows apps and drivers by the names people know them by, for example "Microsoft Edge (msedge.exe)" and "Audio output (Legacy Kernel Caller)". Fixed: some columns in this table were misaligned.
+- Fixed: after you postponed sleep, or while it waited for a scheduled job, the time left before sleep could be shown as shorter than it was.
+- Fixed: a recurring job could be shown starting about 15 minutes earlier than it usually does.
+- Fixed: a video playing in a browser window could be missed if Windows reported the browser's name with ".exe".
+
 ## 1.0.3
 
 Heuristic Auto-Sleep now learns far more of how you use your PC, and keeps adapting as your habits change, without asking you anything. Almost all of it is learned from when you come back, from whether you return right after the screen goes off or the PC sleeps, and from what runs while you're away.
