@@ -157,6 +157,8 @@ public sealed class HeuristicAutoSleepEvaluator
 
     private bool _mediaCutoffAnnounced;
     private TimeSpan _backgroundIoHoldElapsed;
+    private string? _learnedStreamHost;
+    private DateTimeOffset _learnedStreamUntilUtc;
     private bool _mediaLeftPlayingNow;
     private bool _mediaCutoffAtSleep;
     private string? _departureApp;
@@ -709,12 +711,56 @@ public sealed class HeuristicAutoSleepEvaluator
 
         var allowedRequests = extRequests.Where(IsRequestExplicitlyAllowed).ToList();
 
+        // Recognise from behaviour what no list knows: games, video players, streaming hosts
+        var fgOrFullscreen = telemetry.IsFullscreenAppActive && !string.IsNullOrWhiteSpace(telemetry.FullscreenAppName)
+            ? telemetry.FullscreenAppName
+            : telemetry.ForegroundAppName;
+        var isListedVideoOrBrowser = !string.IsNullOrWhiteSpace(fgOrFullscreen)
+            && VideoPlayerOrBrowserProcesses.Contains(HeuristicBaselineTracker.AppKey(fgOrFullscreen));
+        var listedGame = telemetry.GameDetection is { IsGameDetected: true };
+        var gameLikeApp = !listedGame
+            && telemetry.IsFullscreenAppActive
+            && !isListedVideoOrBrowser
+            && telemetry.IsGpuTelemetryAvailable && telemetry.GpuUsagePercent >= 40.0
+            && combinedInputIdle < TimeSpan.FromMinutes(1)
+                ? telemetry.FullscreenAppName
+                : null;
+        var videoApp = !string.IsNullOrWhiteSpace(telemetry.ForegroundAppName)
+            && !VideoPlayerOrBrowserProcesses.Contains(HeuristicBaselineTracker.AppKey(telemetry.ForegroundAppName))
+            && telemetry.GpuVideoDecodePercent >= 12.0
+                ? telemetry.ForegroundAppName
+                : null;
+        var streamingNow = telemetry.TopIoProcessName is { } ioProc
+            && HeuristicBaselineTracker.LooksLikeStreamingHost(ioProc)
+            && telemetry.TopIoKBps >= 250.0
+            && telemetry.NetworkUploadKBps >= 200.0
+            && telemetry.NetworkUploadKBps >= 2.0 * telemetry.NetworkDownloadKBps;
+        if (config.EnableAdaptiveRoutineLearning)
+        {
+            _tracker.ObserveAppBehaviour(nowUtc, elapsedSec / 60.0, gameLikeApp, videoApp, streamingNow ? telemetry.TopIoProcessName : null);
+        }
+
+        // A learned streaming host sending a stream counts like a known one (a minute's grace for still screens)
+        var remoteSession = telemetry.RemoteSession;
+        if (remoteSession is not { IsRemoteActive: true }
+            && telemetry.TopIoProcessName is { } learnedHost
+            && _tracker.IsLearnedStreamingHost(learnedHost)
+            && telemetry.NetworkUploadKBps >= 150.0)
+        {
+            _learnedStreamHost = learnedHost;
+            _learnedStreamUntilUtc = nowUtc + TimeSpan.FromSeconds(60);
+        }
+        if (remoteSession is not { IsRemoteActive: true } && _learnedStreamHost is { } host && nowUtc <= _learnedStreamUntilUtc)
+        {
+            remoteSession = (remoteSession ?? new RemoteSessionSnapshot(false, null, null, 0)) with { StreamingHost = $"{host}, learned" };
+        }
+
         // Compute RDP session status and game detection context
-        var rdpActive = config.RespectActiveRdpSession && telemetry.RemoteSession is { IsRemoteActive: true };
+        var rdpActive = config.RespectActiveRdpSession && remoteSession is { IsRemoteActive: true };
         var rdpWithinHold = rdpActive
             && (config.RdpIdleFallbackMinutes <= 0
                 || combinedInputIdle < TimeSpan.FromMinutes(Math.Clamp(config.RdpIdleFallbackMinutes, 0, 480)));
-        var remoteLabel = RemoteSessionSnapshot.Describe(telemetry.RemoteSession);
+        var remoteLabel = RemoteSessionSnapshot.Describe(remoteSession);
         string? rdpStatusNote = rdpWithinHold
             ? $"Active {remoteLabel} — holding sleep"
             : rdpActive
@@ -723,7 +769,16 @@ public sealed class HeuristicAutoSleepEvaluator
 
         var game = config.EnableGameDetection && telemetry.GameDetection is { IsGameDetected: true }
             ? telemetry.GameDetection
-            : null;
+            : config.EnableGameDetection && !string.IsNullOrWhiteSpace(fgOrFullscreen) && _tracker.IsLearnedGame(fgOrFullscreen)
+                ? new GameDetectionSnapshot(
+                    IsGameDetected: true,
+                    IsInAltTabGrace: false,
+                    MatchedLayer: GameDetectionLayer.Learned,
+                    ProcessName: fgOrFullscreen,
+                    WindowTitle: null,
+                    MatchedRuleReason: "Learned from how you play it",
+                    IsExclusiveOrBorderless: telemetry.IsFullscreenAppActive)
+                : null;
         var hasNonGameAudio = telemetry.ActiveAudioPlaybackApps.Any(a => !MatchesGameProcess(a, game?.ProcessName));
 
         // Evaluate Tier-2 signals against learned quiet floor using 45s rolling EMA smoothing (zero fixed hard caps)
@@ -2244,7 +2299,7 @@ public sealed class HeuristicAutoSleepEvaluator
             && (string.IsNullOrWhiteSpace(t.FullscreenAppName) || MatchesGameProcess(t.FullscreenAppName, game?.ProcessName));
         var hasFullscreenVisual = allowVisualVetoes && t.IsFullscreenAppActive && !fullscreenIsOnlyGame && !mediaLeftPlaying;
         var isForegroundVideoApp = !string.IsNullOrWhiteSpace(t.ForegroundAppName)
-            && VideoPlayerOrBrowserProcesses.Contains(t.ForegroundAppName);
+            && (VideoPlayerOrBrowserProcesses.Contains(t.ForegroundAppName) || _tracker.IsLearnedVideoApp(t.ForegroundAppName));
         var hasWindowedVideoDecode = allowVisualVetoes
             && !mediaLeftPlaying
             && !hasFullscreenVisual
@@ -2638,6 +2693,7 @@ public sealed class HeuristicAutoSleepEvaluator
             GameDetectionLayer.BorderlessWindowed => "Borderless Windowed",
             GameDetectionLayer.LibraryPathOrLauncher => "Library/Launcher",
             GameDetectionLayer.UserAllowlist => "User Allowlist",
+            GameDetectionLayer.Learned => "Learned",
             _ => "Game"
         };
 

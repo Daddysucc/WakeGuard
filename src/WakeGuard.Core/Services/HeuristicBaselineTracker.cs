@@ -217,6 +217,19 @@ public sealed class PendingAwayEpisode
             : WasLocked ? AwayContext.Locked : AwayContext.Normal;
 }
 
+/// <summary>What an app has been seen doing, to recognise games, video players and streaming hosts no list knows.</summary>
+public sealed class LearnedAppKindRecord
+{
+    public double GameMinutes { get; set; }
+    public int GameDays { get; set; }
+    public int LastGameDay { get; set; }
+    public double VideoMinutes { get; set; }
+    public double StreamMinutes { get; set; }
+    public int StreamOccasions { get; set; }
+    public DateTimeOffset LastStreamUtc { get; set; }
+    public DateTimeOffset LastSeenUtc { get; set; }
+}
+
 /// <summary>How long an absence will probably go on: chance of lasting the asked-for extra time, and median time left.</summary>
 public sealed record StayAwayEstimate(double Probability, double MedianRemainingMinutes, double Confidence, string ContextLabel);
 
@@ -316,6 +329,9 @@ public sealed class HeuristicBaselineState
     /// </summary>
     public List<HourlyUsageProfile> RecentDayOfWeekRoutines { get; set; } = [];
 
+    /// <summary>Apps recognised from behaviour as games, video players or remote streaming hosts.</summary>
+    public Dictionary<string, LearnedAppKindRecord> LearnedAppKinds { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
     /// <summary>Per app in front when you left: break lengths and earned patience.</summary>
     public Dictionary<string, AppHabitRecord> AppHabits { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public const double RecentDayOfWeekMemoryDays = 14.0;
@@ -329,6 +345,7 @@ public sealed class HeuristicBaselineState
         WeekendRoutine ??= new HourlyUsageProfile();
         WeekendRoutine.EnsureNormalized();
         AppHabits ??= new(StringComparer.OrdinalIgnoreCase);
+        LearnedAppKinds ??= new(StringComparer.OrdinalIgnoreCase);
         RecentDayOfWeekRoutines ??= [];
         while (RecentDayOfWeekRoutines.Count < 7)
         {
@@ -1543,6 +1560,93 @@ public sealed class HeuristicBaselineTracker
         return _state.HibernateCaution;
     }
 
+    // ------------------------------------------------------------------------------------------------------------
+    // Apps recognised from behaviour (games, video players, streaming hosts no list knows about)
+    // ------------------------------------------------------------------------------------------------------------
+
+    public const double LearnedGameMinutes = 15.0;
+    public const int LearnedGameDays = 2;
+    public const double LearnedVideoMinutes = 10.0;
+    public const double LearnedStreamMinutes = 4.0;
+    public const int LearnedStreamOccasions = 2;
+
+    private static readonly string[] StreamingNameHints =
+        ["stream", "remote", "desk", "vnc", "rdp", "cast", "mirror", "share", "screen", "moonlight", "sunshine", "parsec", "host"];
+
+    /// <summary>Whether a process name looks like it could be a remote streaming / remote control host.</summary>
+    public static bool LooksLikeStreamingHost(string? app)
+    {
+        var key = AppKey(app);
+        return key.Length > 0 && StreamingNameHints.Any(h => key.Contains(h, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private LearnedAppKindRecord AppKind(string key, DateTimeOffset nowUtc)
+    {
+        _state.EnsureRoutinesNormalized();
+        if (!_state.LearnedAppKinds.TryGetValue(key, out var rec))
+        {
+            _state.LearnedAppKinds[key] = rec = new LearnedAppKindRecord();
+        }
+        rec.LastSeenUtc = nowUtc;
+        _state.LastSavedUtc = nowUtc;
+        return rec;
+    }
+
+    /// <summary>
+    /// One tick of behaviour: an app playing like a game (fullscreen, GPU-heavy, you at the controls), an app in front
+    /// while video decodes, or a process streaming out (mostly upload) with a remote-ish name.
+    /// </summary>
+    public void ObserveAppBehaviour(
+        DateTimeOffset nowUtc,
+        double elapsedMinutes,
+        string? gameLikeApp,
+        string? videoApp,
+        string? streamingApp)
+    {
+        var dt = Math.Clamp(elapsedMinutes, 0.0, 1.0);
+        if (dt <= 0)
+        {
+            return;
+        }
+
+        if (AppKey(gameLikeApp) is { Length: > 0 } g)
+        {
+            var rec = AppKind(g, nowUtc);
+            rec.GameMinutes += dt;
+            var day = (int)(nowUtc.ToLocalTime().AddHours(-DayStartsAtHour).Date - DateTime.UnixEpoch.Date).TotalDays;
+            if (rec.LastGameDay != day)
+            {
+                rec.LastGameDay = day;
+                rec.GameDays++;
+            }
+        }
+        if (AppKey(videoApp) is { Length: > 0 } v)
+        {
+            AppKind(v, nowUtc).VideoMinutes += dt;
+        }
+        if (AppKey(streamingApp) is { Length: > 0 } s)
+        {
+            var rec = AppKind(s, nowUtc);
+            if (rec.LastStreamUtc == default || nowUtc - rec.LastStreamUtc > TimeSpan.FromMinutes(30))
+            {
+                rec.StreamOccasions++;
+            }
+            rec.LastStreamUtc = nowUtc;
+            rec.StreamMinutes += dt;
+        }
+    }
+
+    public bool IsLearnedGame(string? app) =>
+        AppKey(app) is { Length: > 0 } k && _state.LearnedAppKinds.TryGetValue(k, out var r)
+        && r.GameMinutes >= LearnedGameMinutes && r.GameDays >= LearnedGameDays;
+
+    public bool IsLearnedVideoApp(string? app) =>
+        AppKey(app) is { Length: > 0 } k && _state.LearnedAppKinds.TryGetValue(k, out var r) && r.VideoMinutes >= LearnedVideoMinutes;
+
+    public bool IsLearnedStreamingHost(string? app) =>
+        AppKey(app) is { Length: > 0 } k && _state.LearnedAppKinds.TryGetValue(k, out var r)
+        && r.StreamMinutes >= LearnedStreamMinutes && r.StreamOccasions >= LearnedStreamOccasions;
+
     private const double AppAwayTrustEpisodes = 6.0;
     private const double AppHabitMemoryDays = 30.0;
     public const double AppPatienceStepMinutes = 2.0;
@@ -2014,6 +2118,11 @@ public sealed class HeuristicBaselineTracker
                 sb.AppendLine($"    {app}: {stats}{(patience >= 1.0 ? $" · sleep +{patience:0.#}m" : string.Empty)}{(display >= 1.0 ? $" · display +{display:0.#}m" : string.Empty)}");
             }
         }
+        var kinds = _state.LearnedAppKinds.Keys.ToList();
+        var games = kinds.Where(IsLearnedGame).ToList();
+        var videos = kinds.Where(IsLearnedVideoApp).ToList();
+        var hosts = kinds.Where(IsLearnedStreamingHost).ToList();
+        sb.AppendLine($"  Recognised from how you use them: games {(games.Count == 0 ? "—" : string.Join(", ", games))} · video players {(videos.Count == 0 ? "—" : string.Join(", ", videos))} · streaming hosts {(hosts.Count == 0 ? "—" : string.Join(", ", hosts))}");
         sb.AppendLine("  Apps working while you're away (evidence fades over ~30 days):");
         if (apps.Count == 0)
         {

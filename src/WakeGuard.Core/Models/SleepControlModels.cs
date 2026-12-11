@@ -76,7 +76,9 @@ public enum GameDetectionLayer
     UserAllowlist = 4,
     KnownGame = 5,
     GameFolder = 6,
-    Launcher = 7
+    Launcher = 7,
+    /// <summary>Not on any list: learned from how you use it (fullscreen, GPU-heavy, played on several days).</summary>
+    Learned = 8
 }
 
 public sealed record GameDetectionSnapshot(
