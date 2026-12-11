@@ -217,6 +217,15 @@ public sealed class PendingAwayEpisode
             : WasLocked ? AwayContext.Locked : AwayContext.Normal;
 }
 
+/// <summary>When an app started working while you were away (recent starts only), to spot jobs that recur.</summary>
+public sealed class RecurringJobRecord
+{
+    public List<DateTimeOffset> StartsUtc { get; set; } = [];
+}
+
+/// <summary>A job expected to start soon: which app, how it recurs, and when.</summary>
+public sealed record RecurringJob(string App, string Pattern, DateTimeOffset ExpectedUtc, int Occurrences);
+
 /// <summary>What an app has been seen doing, to recognise games, video players and streaming hosts no list knows.</summary>
 public sealed class LearnedAppKindRecord
 {
@@ -329,6 +338,9 @@ public sealed class HeuristicBaselineState
     /// </summary>
     public List<HourlyUsageProfile> RecentDayOfWeekRoutines { get; set; } = [];
 
+    /// <summary>Starts of background work per app, to recognise daily / weekly / monthly jobs.</summary>
+    public Dictionary<string, RecurringJobRecord> RecurringJobs { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
     /// <summary>Apps recognised from behaviour as games, video players or remote streaming hosts.</summary>
     public Dictionary<string, LearnedAppKindRecord> LearnedAppKinds { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
@@ -346,6 +358,7 @@ public sealed class HeuristicBaselineState
         WeekendRoutine.EnsureNormalized();
         AppHabits ??= new(StringComparer.OrdinalIgnoreCase);
         LearnedAppKinds ??= new(StringComparer.OrdinalIgnoreCase);
+        RecurringJobs ??= new(StringComparer.OrdinalIgnoreCase);
         RecentDayOfWeekRoutines ??= [];
         while (RecentDayOfWeekRoutines.Count < 7)
         {
@@ -1561,6 +1574,136 @@ public sealed class HeuristicBaselineTracker
     }
 
     // ------------------------------------------------------------------------------------------------------------
+    // Recurring jobs (time of day / week / month)
+    // ------------------------------------------------------------------------------------------------------------
+
+    private static readonly TimeSpan JobHistory = TimeSpan.FromDays(120);
+    private const int MaxJobStarts = 60;
+
+    /// <summary>An app started working while you were away.</summary>
+    public void RecordJobStart(string? app, DateTimeOffset nowUtc)
+    {
+        var key = AppKey(app);
+        if (key.Length == 0)
+        {
+            return;
+        }
+        _state.EnsureRoutinesNormalized();
+        if (!_state.RecurringJobs.TryGetValue(key, out var rec))
+        {
+            _state.RecurringJobs[key] = rec = new RecurringJobRecord();
+        }
+        rec.StartsUtc ??= [];
+        rec.StartsUtc.Add(nowUtc);
+        rec.StartsUtc.RemoveAll(s => nowUtc - s > JobHistory);
+        if (rec.StartsUtc.Count > MaxJobStarts)
+        {
+            rec.StartsUtc.RemoveRange(0, rec.StartsUtc.Count - MaxJobStarts);
+        }
+        _state.LastSavedUtc = nowUtc;
+    }
+
+    private static double MinutesApartInDay(DateTimeOffset a, DateTimeOffset b)
+    {
+        var d = Math.Abs(a.TimeOfDay.TotalMinutes - b.TimeOfDay.TotalMinutes) % 1440.0;
+        return Math.Min(d, 1440.0 - d);
+    }
+
+    /// <summary>Minutes from <paramref name="b"/>'s time of day to <paramref name="a"/>'s, wrapped to [-720, 720).</summary>
+    private static double SignedMinutesInDay(DateTimeOffset a, DateTimeOffset b)
+    {
+        var d = (a.TimeOfDay.TotalMinutes - b.TimeOfDay.TotalMinutes) % 1440.0;
+        return d >= 720 ? d - 1440 : d < -720 ? d + 1440 : d;
+    }
+
+    /// <summary>How an app's past starts line up with a start at <paramref name="whenLocal"/>, if they recur.</summary>
+    private static (string Pattern, int Occurrences)? MatchRecurrence(IReadOnlyList<DateTimeOffset> startsUtc, DateTimeOffset whenLocal)
+    {
+        var starts = startsUtc.Select(s => s.ToLocalTime()).Where(s => s < whenLocal - TimeSpan.FromHours(1)).ToList();
+        var sameTime = starts.Where(s => MinutesApartInDay(s, whenLocal) <= 60).ToList();
+
+        var monthly = starts
+            .Where(s => MinutesApartInDay(s, whenLocal) <= 120 && Math.Abs(s.Day - whenLocal.Day) <= 1)
+            .Select(s => (s.Year, s.Month)).Distinct().Count();
+        var weekly = sameTime.Where(s => s.DayOfWeek == whenLocal.DayOfWeek)
+            .Select(s => s.Date).Distinct().Count();
+        var daily = sameTime.Where(s => whenLocal - s <= TimeSpan.FromDays(30))
+            .Select(s => s.Date).Distinct().Count();
+
+        if (daily >= 4) return ($"daily ~{whenLocal:HH:mm}", daily);
+        if (weekly >= 3) return ($"weekly on {whenLocal:dddd}s ~{whenLocal:HH:mm}", weekly);
+        if (monthly >= 2) return ($"monthly around the {Ordinal(whenLocal.Day)} ~{whenLocal:HH:mm}", monthly);
+        return null;
+    }
+
+    private static string Ordinal(int day) => day + (day % 100 is 11 or 12 or 13 ? "th" : (day % 10) switch { 1 => "st", 2 => "nd", 3 => "rd", _ => "th" });
+
+    /// <summary>
+    /// A recurring job of an app you care about that is due to start within <paramref name="horizon"/>, if any. Only
+    /// jobs whose app is learned as cared-about (Protected) are worth staying awake for.
+    /// </summary>
+    public RecurringJob? PredictCaredJob(DateTimeOffset nowUtc, TimeSpan horizon)
+    {
+        _state.EnsureRoutinesNormalized();
+        foreach (var (app, rec) in _state.RecurringJobs)
+        {
+            if (rec.StartsUtc is not { Count: >= 2 } || GetAppCare(app) != AppCareVerdict.Protected)
+            {
+                continue;
+            }
+            for (var m = 0.0; m <= horizon.TotalMinutes; m += 5.0)
+            {
+                var at = nowUtc.AddMinutes(m);
+                // Recently started already: nothing to wait for
+                if (rec.StartsUtc.Any(s => Math.Abs((s - at).TotalMinutes) <= 90))
+                {
+                    break;
+                }
+                if (MatchRecurrence(rec.StartsUtc, at.ToLocalTime()) is { } match)
+                {
+                    // The scan only finds the window; the job's usual start is the median time of day of its runs near it
+                    var offsets = rec.StartsUtc
+                        .Select(st => SignedMinutesInDay(st.ToLocalTime(), at.ToLocalTime()))
+                        .Where(d => Math.Abs(d) <= 120)
+                        .OrderBy(d => d)
+                        .ToList();
+                    var expected = offsets.Count > 0 ? at.AddMinutes(offsets[offsets.Count / 2]) : at;
+                    if (expected - nowUtc > horizon)
+                    {
+                        break;
+                    }
+                    return new RecurringJob(app, match.Pattern, expected, match.Occurrences);
+                }
+            }
+        }
+        return null;
+    }
+
+    /// <summary>Readable recurring jobs, from each app's most recent start.</summary>
+    private IEnumerable<string> DescribeRecurringJobs()
+    {
+        foreach (var (app, rec) in _state.RecurringJobs)
+        {
+            if (rec.StartsUtc is not { Count: >= 2 }) continue;
+            // Would the next day / week / month at the same time count as a repeat?
+            var last = rec.StartsUtc.Max().ToLocalTime();
+            var match = MatchRecurrence(rec.StartsUtc, last.AddDays(1))
+                ?? MatchRecurrence(rec.StartsUtc, last.AddDays(7))
+                ?? MatchRecurrence(rec.StartsUtc, last.AddMonths(1));
+            if (match is { } m)
+            {
+                var care = GetAppCare(app) switch
+                {
+                    AppCareVerdict.Protected => "waits for it",
+                    AppCareVerdict.Background => "ignored",
+                    _ => "not yet known if you care"
+                };
+                yield return $"{app}: {m.Pattern} ({care})";
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------------------------
     // Apps recognised from behaviour (games, video players, streaming hosts no list knows about)
     // ------------------------------------------------------------------------------------------------------------
 
@@ -2122,6 +2265,8 @@ public sealed class HeuristicBaselineTracker
         var games = kinds.Where(IsLearnedGame).ToList();
         var videos = kinds.Where(IsLearnedVideoApp).ToList();
         var hosts = kinds.Where(IsLearnedStreamingHost).ToList();
+        var jobs = DescribeRecurringJobs().ToList();
+        sb.AppendLine($"  Recurring jobs while you're away: {(jobs.Count == 0 ? "none spotted yet" : string.Join(" · ", jobs))}");
         sb.AppendLine($"  Recognised from how you use them: games {(games.Count == 0 ? "—" : string.Join(", ", games))} · video players {(videos.Count == 0 ? "—" : string.Join(", ", videos))} · streaming hosts {(hosts.Count == 0 ? "—" : string.Join(", ", hosts))}");
         sb.AppendLine("  Apps working while you're away (evidence fades over ~30 days):");
         if (apps.Count == 0)

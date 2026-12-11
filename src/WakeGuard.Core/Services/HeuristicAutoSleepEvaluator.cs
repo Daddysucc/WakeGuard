@@ -158,6 +158,9 @@ public sealed class HeuristicAutoSleepEvaluator
     private bool _mediaCutoffAnnounced;
     private TimeSpan _backgroundIoHoldElapsed;
     private string? _learnedStreamHost;
+    private string? _currentJobApp;
+    private DateTimeOffset _lastJobSeenUtc;
+    private string? _jobWaitKey;
     private DateTimeOffset _learnedStreamUntilUtc;
     private bool _mediaLeftPlayingNow;
     private bool _mediaCutoffAtSleep;
@@ -1219,6 +1222,35 @@ public sealed class HeuristicAutoSleepEvaluator
             foregroundApp: telemetry.ForegroundAppName);
         var allowUserWorkSample = nonDisplayVeto is not null && !isUnattendedGameFallback;
         var allowUnattendedWorkBase = anyNonExtWork && !isOsMaintenanceDampened && !isUnattendedGameFallback;
+
+        // Recurring jobs: note when an app starts working while you're away; wait for a cared-about one that's due
+        if (config.EnableAdaptiveRoutineLearning && combinedInputIdle >= TimeSpan.FromMinutes(5))
+        {
+            var jobApp = ioBusy && ioApp.Length > 0 ? ioApp : cpuScore.ActivityScore > 0 && topApp.Length > 0 ? topApp : null;
+            if (allowUnattendedWorkBase && jobApp is not null)
+            {
+                if (!string.Equals(jobApp, _currentJobApp, StringComparison.OrdinalIgnoreCase) || nowUtc - _lastJobSeenUtc > TimeSpan.FromMinutes(30))
+                {
+                    _tracker.RecordJobStart(jobApp, nowUtc);
+                }
+                _currentJobApp = jobApp;
+                _lastJobSeenUtc = nowUtc;
+            }
+            else if (!lowBatteryOverride && _tracker.PredictCaredJob(nowUtc, TimeSpan.FromMinutes(20)) is { } dueJob)
+            {
+                var waitKey = $"{dueJob.App}@{dueJob.ExpectedUtc:yyyyMMddHH}";
+                if (_jobWaitKey != waitKey)
+                {
+                    _jobWaitKey = waitKey;
+                    var until = dueJob.ExpectedUtc + TimeSpan.FromMinutes(15);
+                    if (!_delayUntilUtc.HasValue || _delayUntilUtc.Value < until)
+                    {
+                        _delayUntilUtc = until;
+                    }
+                    adaptationEvents.Add($"Waiting for {dueJob.App} ({dueJob.Pattern}, due ~{dueJob.ExpectedUtc.ToLocalTime():HH:mm}): it usually runs about now and you care when it works.");
+                }
+            }
+        }
         if (allowUserWorkSample || (allowUnattendedWorkBase && (isMultiPrimaryWork || !_tracker.GetRecord(HeuristicBaselineTracker.KeyCpu).IsPruned)))
             _tracker.ObserveWorkSample(HeuristicBaselineTracker.KeyCpu, cpuSmoothed, elapsedMin, nowUtc);
         if (config.EnableGpuSignal && telemetry.IsGpuTelemetryAvailable
