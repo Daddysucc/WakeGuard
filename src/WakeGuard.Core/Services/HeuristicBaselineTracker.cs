@@ -42,6 +42,21 @@ public sealed class HourlyUsageProfile
     public double[] HourlyObservedMinutes { get; set; } = new double[24];
     public double[] HourlyOfflineSleepMinutes { get; set; } = new double[24];
     public double[] HourlyCancelWeight { get; set; } = new double[24];
+
+    /// <summary>
+    /// Absence-length histogram per start hour: index <c>hour * AwayBuckets.Count + bucket</c>. Absences that began
+    /// with the workstation locked are kept apart, since locking usually means a different kind of break.
+    /// </summary>
+    public double[] AwayCounts { get; set; } = new double[24 * AwayBuckets.Count];
+    public double[] LockedAwayCounts { get; set; } = new double[24 * AwayBuckets.Count];
+    public double[] GameAwayCounts { get; set; } = new double[24 * AwayBuckets.Count];
+    public double[] MediaAwayCounts { get; set; } = new double[24 * AwayBuckets.Count];
+
+    /// <summary>Minutes per hour with audible audio or video playing.</summary>
+    public double[] HourlyMediaMinutes { get; set; } = new double[24];
+
+    /// <summary>Minutes per hour spent actively playing (a game open and recent input).</summary>
+    public double[] HourlyGamingMinutes { get; set; } = new double[24];
     public DateTimeOffset LastDecayUtc { get; set; }
 
     /// <summary>
@@ -61,7 +76,27 @@ public sealed class HourlyUsageProfile
             HourlyOfflineSleepMinutes = Resize24(HourlyOfflineSleepMinutes);
         if (HourlyCancelWeight is null || HourlyCancelWeight.Length != 24)
             HourlyCancelWeight = Resize24(HourlyCancelWeight);
+        if (AwayCounts is null || AwayCounts.Length != 24 * AwayBuckets.Count)
+            AwayCounts = new double[24 * AwayBuckets.Count];
+        if (LockedAwayCounts is null || LockedAwayCounts.Length != 24 * AwayBuckets.Count)
+            LockedAwayCounts = new double[24 * AwayBuckets.Count];
+        if (GameAwayCounts is null || GameAwayCounts.Length != 24 * AwayBuckets.Count)
+            GameAwayCounts = new double[24 * AwayBuckets.Count];
+        if (HourlyGamingMinutes is null || HourlyGamingMinutes.Length != 24)
+            HourlyGamingMinutes = Resize24(HourlyGamingMinutes);
+        if (MediaAwayCounts is null || MediaAwayCounts.Length != 24 * AwayBuckets.Count)
+            MediaAwayCounts = new double[24 * AwayBuckets.Count];
+        if (HourlyMediaMinutes is null || HourlyMediaMinutes.Length != 24)
+            HourlyMediaMinutes = Resize24(HourlyMediaMinutes);
     }
+
+    public double[] AwayCountsFor(AwayContext context) => context switch
+    {
+        AwayContext.Locked => LockedAwayCounts,
+        AwayContext.GameOpen => GameAwayCounts,
+        AwayContext.Media => MediaAwayCounts,
+        _ => AwayCounts
+    };
 
     private static double[] Resize24(double[]? src)
     {
@@ -74,6 +109,84 @@ public sealed class HourlyUsageProfile
     }
 }
 
+/// <summary>Log-spaced absence-length buckets (minutes). Bucket i covers [Edges[i], Edges[i+1]); the last is open-ended.</summary>
+public static class AwayBuckets
+{
+    public static readonly double[] Edges =
+        [2, 3, 4, 5, 7, 10, 13, 17, 22, 30, 40, 55, 75, 100, 135, 180, 240, 330, 450, 600, 900, 1440];
+
+    public const double MaxRecordedMinutes = 1440.0;
+    private const double OpenBucketUpper = 2880.0;
+
+    public static int Count => Edges.Length;
+
+    public static int IndexOf(double minutes)
+    {
+        for (var i = Edges.Length - 1; i >= 0; i--)
+        {
+            if (minutes >= Edges[i])
+            {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    public static double Lower(int i) => Edges[i];
+    public static double Upper(int i) => i + 1 < Edges.Length ? Edges[i + 1] : OpenBucketUpper;
+
+    /// <summary>Share of bucket i lying above <paramref name="t"/>, assuming lengths spread evenly in log-time.</summary>
+    public static double FractionAbove(int i, double t)
+    {
+        var a = Lower(i);
+        var b = Upper(i);
+        if (t <= a) return 1.0;
+        if (t >= b) return 0.0;
+        return (Math.Log(b) - Math.Log(t)) / (Math.Log(b) - Math.Log(a));
+    }
+}
+
+/// <summary>An absence in progress: input stopped at <see cref="StartUtc"/> and the user has not come back yet.</summary>
+public enum AwayContext
+{
+    /// <summary>Stepped away from an unlocked PC.</summary>
+    Normal = 0,
+    /// <summary>Locked the workstation (at the start or during the absence).</summary>
+    Locked = 1,
+    /// <summary>Left with a game open.</summary>
+    GameOpen = 2,
+    /// <summary>Audio or video kept playing (no game). Learned and reported only; it never ends a media hold.</summary>
+    Media = 3
+}
+
+public sealed class PendingAwayEpisode
+{
+    public DateTimeOffset StartUtc { get; set; }
+    public DateTimeOffset LastSeenUtc { get; set; }
+    public bool WasLocked { get; set; }
+    public bool StartedInGame { get; set; }
+    public bool HadMedia { get; set; }
+    /// <summary>A call or remote session ran during the absence: the user may have been there without input.</summary>
+    public bool HadPresenceHold { get; set; }
+
+    public AwayContext Context => StartedInGame
+        ? AwayContext.GameOpen
+        : HadMedia
+            ? AwayContext.Media
+            : WasLocked ? AwayContext.Locked : AwayContext.Normal;
+}
+
+public sealed record RecordedAway(DateTimeOffset StartUtc, TimeSpan Duration, AwayContext Context);
+
+/// <summary>A learned wait before sleep for an absence, from how long absences like it usually last.</summary>
+public sealed record LearnedAwayTarget(
+    double TargetMinutes,
+    double Confidence,
+    double ExpectedEpisodes,
+    double ReturnWithinTargetPercent,
+    string ContextLabel,
+    string Summary);
+
 public sealed class HeuristicBaselineState
 {
     public Dictionary<string, SignalBaselineRecord> Signals { get; set; } = new(StringComparer.OrdinalIgnoreCase);
@@ -84,6 +197,8 @@ public sealed class HeuristicBaselineState
 
     /// <summary>One profile per <see cref="DayOfWeek"/> (index 0 = Sunday), the most specific routine layer.</summary>
     public List<HourlyUsageProfile> DayOfWeekRoutines { get; set; } = [];
+
+    public PendingAwayEpisode? PendingAway { get; set; }
 
     public void EnsureRoutinesNormalized()
     {
@@ -502,7 +617,12 @@ public sealed class HeuristicBaselineTracker
         yield return DayOfWeekRoutine(localTime);
     }
 
-    public void ObserveRoutineMinute(DateTimeOffset nowUtc, bool isUserActive, double elapsedMinutes)
+    public void ObserveRoutineMinute(
+        DateTimeOffset nowUtc,
+        bool isUserActive,
+        double elapsedMinutes,
+        bool isGaming = false,
+        bool isMediaPlaying = false)
     {
         if (elapsedMinutes <= 0)
         {
@@ -519,6 +639,14 @@ public sealed class HeuristicBaselineTracker
             if (isUserActive)
             {
                 routine.HourlyActiveMinutes[localHour] += dt;
+            }
+            if (isGaming)
+            {
+                routine.HourlyGamingMinutes[localHour] += dt;
+            }
+            if (isMediaPlaying)
+            {
+                routine.HourlyMediaMinutes[localHour] += dt;
             }
         }
 
@@ -593,6 +721,15 @@ public sealed class HeuristicBaselineTracker
             routine.HourlyActiveMinutes[h] *= decay;
             routine.HourlyOfflineSleepMinutes[h] *= decay;
             routine.HourlyCancelWeight[h] *= decay;
+            routine.HourlyGamingMinutes[h] *= decay;
+            routine.HourlyMediaMinutes[h] *= decay;
+        }
+        for (var i = 0; i < routine.AwayCounts.Length; i++)
+        {
+            routine.AwayCounts[i] *= decay;
+            routine.LockedAwayCounts[i] *= decay;
+            routine.GameAwayCounts[i] *= decay;
+            routine.MediaAwayCounts[i] *= decay;
         }
         routine.LastDecayUtc = nowUtc;
     }
@@ -629,20 +766,27 @@ public sealed class HeuristicBaselineTracker
     public RoutineHourAssessment EvaluateRoutine(DateTimeOffset nowUtc)
     {
         var local = nowUtc.ToLocalTime();
-        var dayName = local.DayOfWeek.ToString();
-        return AssessHour(
-            local.Hour,
-            CombinedRoutine,
-            [
-                (DayTypeRoutine(local), DayTypeTrustMinutes, IsWeekend(local) ? "weekend" : "weekday"),
-                (DayOfWeekRoutine(local), DayOfWeekTrustMinutes, dayName)
-            ]);
+        return AssessHour(local.Hour, CombinedRoutine, RoutineLayers(local.DayOfWeek));
     }
+
+    private (HourlyUsageProfile Profile, double TrustMinutes, string Label)[] RoutineLayers(DayOfWeek day)
+    {
+        _state.EnsureRoutinesNormalized();
+        var weekend = day is DayOfWeek.Saturday or DayOfWeek.Sunday;
+        return
+        [
+            (weekend ? _state.WeekendRoutine : _state.WeekdayRoutine, DayTypeTrustMinutes, weekend ? "weekend" : "weekday"),
+            (_state.DayOfWeekRoutines[(int)day], DayOfWeekTrustMinutes, day.ToString())
+        ];
+    }
+
+    private enum ActivityKind { AtThePc, Gaming, Media }
 
     private static RoutineHourAssessment AssessHour(
         int h,
         HourlyUsageProfile combined,
-        IReadOnlyList<(HourlyUsageProfile Profile, double TrustMinutes, string Label)> layers)
+        IReadOnlyList<(HourlyUsageProfile Profile, double TrustMinutes, string Label)> layers,
+        ActivityKind kind = ActivityKind.AtThePc)
     {
         var prev = (h + 23) % 24;
         var next = (h + 1) % 24;
@@ -676,7 +820,12 @@ public sealed class HeuristicBaselineTracker
             return value;
         }
 
-        double Ratio(int hour) => Blend(p => HourActiveRatio(p, hour));
+        double Ratio(int hour) => Blend(p => kind switch
+        {
+            ActivityKind.Gaming => ShareOfObserved(p, p.HourlyGamingMinutes, hour),
+            ActivityKind.Media => ShareOfObserved(p, p.HourlyMediaMinutes, hour),
+            _ => HourActiveRatio(p, hour)
+        });
 
         var smoothedRatio = 0.2 * Ratio(prev) + 0.6 * Ratio(h) + 0.2 * Ratio(next);
         var cancelWeight = Blend(p => p.HourlyCancelWeight[h]);
@@ -694,6 +843,17 @@ public sealed class HeuristicBaselineTracker
             }
         }
         var when = steeringLabel is not null ? $"{steeringLabel} {h:00}:00" : $"{h:00}:00";
+
+        if (kind != ActivityKind.AtThePc)
+        {
+            var activity = kind == ActivityKind.Gaming ? "gaming" : "watching / listening";
+            return new RoutineHourAssessment(
+                LearnedRoutineBand.Neutral,
+                1.0,
+                smoothedRatio,
+                totalObsMin / 60.0,
+                $"Usually {activity} around {when} ({smoothedRatio * 100:F0}% of the time)");
+        }
 
         if (totalHours < 24.0 || coveredHours < 8)
         {
@@ -793,6 +953,391 @@ public sealed class HeuristicBaselineTracker
         }
 
         return string.Join(", ", ranges.Select(r => $"{r.StartHour:00}:00–{r.EndHourExclusive % 24:00}:00"));
+    }
+
+    // ------------------------------------------------------------------------------------------------------------
+    // Absences: how long you are usually away, by day, time of day and situation
+    // ------------------------------------------------------------------------------------------------------------
+
+    /// <summary>No input for this long starts an absence.</summary>
+    public static readonly TimeSpan AwayStartIdle = TimeSpan.FromMinutes(2);
+
+    private const double DayTypeAwayTrustEpisodes = 10.0;
+    private const double DayOfWeekAwayTrustEpisodes = 6.0;
+    private const double FullConfidenceAwayEpisodes = 8.0;
+
+    /// <summary>
+    /// Follows absences tick by tick. An absence starts when input has stopped for <see cref="AwayStartIdle"/> and ends at
+    /// the next real input, even if the PC slept or the app restarted in between (it is kept in the saved state), so
+    /// "left for the evening" is learned as well as "back in five minutes". Returns the absence just completed, if any.
+    /// </summary>
+    /// <param name="ignoreInputBeforeUtc">Input before this time does not end an absence (e.g. the resume itself).</param>
+    public RecordedAway? ObserveAwayTick(
+        DateTimeOffset nowUtc,
+        TimeSpan inputIdle,
+        bool isLocked,
+        bool isGameOpen,
+        bool isMediaPlaying,
+        bool presenceHold,
+        DateTimeOffset? ignoreInputBeforeUtc = null)
+    {
+        var lastInputUtc = nowUtc - inputIdle;
+        var pending = _state.PendingAway;
+
+        // Evaluation stopped for a while (another mode was active) and you used the PC meanwhile: that absence is
+        // unknowable, so drop it rather than record a fake long one. After a sleep, the returning input comes at the end.
+        if (pending is not null
+            && nowUtc - pending.LastSeenUtc > TimeSpan.FromMinutes(3)
+            && lastInputUtc > pending.LastSeenUtc + TimeSpan.FromSeconds(30)
+            && lastInputUtc < nowUtc - TimeSpan.FromSeconds(30))
+        {
+            _state.PendingAway = pending = null;
+        }
+
+        if (pending is not null)
+        {
+            var returned = inputIdle < TimeSpan.FromMinutes(1)
+                && lastInputUtc > pending.StartUtc
+                && (ignoreInputBeforeUtc is null || lastInputUtc >= ignoreInputBeforeUtc.Value);
+            if (returned)
+            {
+                _state.PendingAway = null;
+                var duration = lastInputUtc - pending.StartUtc;
+                if (pending.HadPresenceHold
+                    || duration < AwayStartIdle
+                    || duration.TotalMinutes > AwayBuckets.MaxRecordedMinutes)
+                {
+                    return null;
+                }
+
+                var recorded = new RecordedAway(pending.StartUtc, duration, pending.Context);
+                RecordAway(recorded, nowUtc);
+                return recorded;
+            }
+
+            if (inputIdle >= TimeSpan.FromMinutes(1))
+            {
+                pending.WasLocked |= isLocked;
+                pending.HadMedia |= isMediaPlaying;
+                pending.HadPresenceHold |= presenceHold;
+            }
+            pending.LastSeenUtc = nowUtc;
+            return null;
+        }
+
+        if (inputIdle >= AwayStartIdle)
+        {
+            _state.PendingAway = new PendingAwayEpisode
+            {
+                StartUtc = lastInputUtc,
+                LastSeenUtc = nowUtc,
+                WasLocked = isLocked,
+                StartedInGame = isGameOpen,
+                HadMedia = isMediaPlaying,
+                HadPresenceHold = presenceHold
+            };
+        }
+
+        return null;
+    }
+
+    public void RecordAway(RecordedAway away, DateTimeOffset nowUtc)
+    {
+        var bucket = AwayBuckets.IndexOf(away.Duration.TotalMinutes);
+        if (bucket < 0)
+        {
+            return;
+        }
+
+        var startLocal = away.StartUtc.ToLocalTime();
+        var h = Math.Clamp(startLocal.Hour, 0, 23);
+        foreach (var routine in ProfilesFor(startLocal))
+        {
+            ApplyRoutineDecayIfNeeded(routine, nowUtc);
+            routine.AwayCountsFor(away.Context)[h * AwayBuckets.Count + bucket] += 1.0;
+        }
+        _state.LastSavedUtc = nowUtc;
+    }
+
+    private (HourlyUsageProfile Profile, double Trust, string Label)[] AwayLayers(DayOfWeek day)
+    {
+        _state.EnsureRoutinesNormalized();
+        var weekend = day is DayOfWeek.Saturday or DayOfWeek.Sunday;
+        return
+        [
+            (weekend ? _state.WeekendRoutine : _state.WeekdayRoutine, DayTypeAwayTrustEpisodes, weekend ? "weekend" : "weekday"),
+            (_state.DayOfWeekRoutines[(int)day], DayOfWeekAwayTrustEpisodes, day.ToString())
+        ];
+    }
+
+    /// <summary>
+    /// Blended absence-length distribution for absences starting at <paramref name="hour"/> on <paramref name="day"/>
+    /// in <paramref name="context"/>, plus how many such absences the all-days profile holds and which layer steers it.
+    /// </summary>
+    private (double[] Distribution, double Episodes, string Label) AwayDistribution(DayOfWeek day, int hour, AwayContext context)
+    {
+        var prev = (hour + 23) % 24;
+        var next = (hour + 1) % 24;
+        var nb = AwayBuckets.Count;
+
+        // Shape: weighted toward the hour itself. Evidence: every break within an hour either side counts in full.
+        double[] Around(HourlyUsageProfile profile)
+        {
+            var counts = profile.AwayCountsFor(context);
+            var v = new double[nb];
+            for (var b = 0; b < nb; b++)
+            {
+                v[b] = 0.25 * counts[prev * nb + b] + 0.5 * counts[hour * nb + b] + 0.25 * counts[next * nb + b];
+            }
+            return v;
+        }
+
+        double Evidence(HourlyUsageProfile profile)
+        {
+            var counts = profile.AwayCountsFor(context);
+            var n = 0.0;
+            for (var b = 0; b < nb; b++)
+            {
+                n += counts[prev * nb + b] + counts[hour * nb + b] + counts[next * nb + b];
+            }
+            return n;
+        }
+
+        static double[] Normalize(double[] v, double total)
+        {
+            var n = new double[v.Length];
+            if (total <= 0) return n;
+            for (var i = 0; i < v.Length; i++) n[i] = v[i] / total;
+            return n;
+        }
+
+        var combined = Around(CombinedRoutine);
+        var episodes = Evidence(CombinedRoutine);
+        var dist = Normalize(combined, combined.Sum());
+        var label = $"{hour:00}:00";
+        foreach (var (profile, trustEpisodes, layerLabel) in AwayLayers(day))
+        {
+            var v = Around(profile);
+            var n = Evidence(profile);
+            if (n <= 0 || v.Sum() <= 0) continue;
+            var t = Math.Clamp(n / trustEpisodes, 0.0, 1.0);
+            var layer = Normalize(v, v.Sum());
+            for (var i = 0; i < nb; i++) dist[i] = t * layer[i] + (1.0 - t) * dist[i];
+            if (t >= 0.5) label = $"{layerLabel} {hour:00}:00";
+        }
+
+        return (dist, episodes, label);
+    }
+
+    private static double Survival(double[] dist, double minutes)
+    {
+        var s = 0.0;
+        for (var i = 0; i < dist.Length; i++) s += dist[i] * AwayBuckets.FractionAbove(i, minutes);
+        return s;
+    }
+
+    /// <summary>Absence length by which <paramref name="share"/> of absences (of those lasting at least 2 min) had ended.</summary>
+    private static double Quantile(double[] dist, double share)
+    {
+        for (var t = AwayBuckets.Edges[0]; t <= AwayBuckets.MaxRecordedMinutes; t *= 1.05)
+        {
+            if (1.0 - Survival(dist, t) >= share) return t;
+        }
+        return AwayBuckets.MaxRecordedMinutes;
+    }
+
+    /// <summary>
+    /// How long to wait in an absence before sleeping, learned from how absences like this one (same situation, day and
+    /// time of day) usually end. Waits until the chance you'd be back within <paramref name="lookAheadMinutes"/> (soon
+    /// enough that sleeping would only be an annoyance) falls below <paramref name="returnProbability"/>, within [<paramref name="minMinutes"/>, <paramref name="maxMinutes"/>].
+    /// Confidence reflects how many similar absences lasted past the minimum; null when there is nothing to go on.
+    /// </summary>
+    public LearnedAwayTarget? EstimateAwayTarget(
+        DateTimeOffset absenceStartUtc,
+        AwayContext context,
+        double lookAheadMinutes,
+        double returnProbability,
+        double minMinutes,
+        double maxMinutes)
+    {
+        var local = absenceStartUtc.ToLocalTime();
+        var (dist, episodes, label) = AwayDistribution(local.DayOfWeek, local.Hour, context);
+        if (episodes <= 0)
+        {
+            return null;
+        }
+
+        var sMin = Survival(dist, minMinutes);
+        var relevant = episodes * sMin;
+        if (sMin < 1e-6 || relevant < 0.5)
+        {
+            return null;
+        }
+
+        var target = maxMinutes;
+        for (var t = minMinutes; t <= maxMinutes; t += 0.5)
+        {
+            var st = Survival(dist, t);
+            if (st <= 1e-9 || (st - Survival(dist, t + lookAheadMinutes)) / st < returnProbability)
+            {
+                target = t;
+                break;
+            }
+        }
+
+        var backByTarget = Math.Clamp(1.0 - Survival(dist, target) / sMin, 0.0, 1.0) * 100.0;
+        var confidence = Math.Clamp(relevant / FullConfidenceAwayEpisodes, 0.0, 1.0);
+        var what = DescribeContext(context);
+        return new LearnedAwayTarget(
+            target,
+            confidence,
+            relevant,
+            backByTarget,
+            label,
+            $"Learned {what} around {label}: {backByTarget:0}% of similar ones (~{relevant:0}) ended within {target:0.#}m, so waiting {target:0.#}m");
+    }
+
+    private static string DescribeContext(AwayContext context) => context switch
+    {
+        AwayContext.Locked => "locked breaks",
+        AwayContext.GameOpen => "breaks with a game left open",
+        AwayContext.Media => "breaks with media left playing",
+        _ => "breaks"
+    };
+
+    /// <summary>Blended share (0..1) of observed time around now spent gaming (or with media playing).</summary>
+    public (double Likelihood, string Label) EvaluateActivityLikelihood(DateTimeOffset nowUtc, bool gaming)
+    {
+        var local = nowUtc.ToLocalTime();
+        return ActivityLikelihood(local.DayOfWeek, local.Hour, gaming);
+    }
+
+    private (double Likelihood, string Label) ActivityLikelihood(DayOfWeek day, int hour, bool gaming)
+    {
+        var assessment = AssessHour(hour, CombinedRoutine, RoutineLayers(day), gaming ? ActivityKind.Gaming : ActivityKind.Media);
+        return (assessment.ActiveRatio, assessment.Summary);
+    }
+
+    // ------------------------------------------------------------------------------------------------------------
+    // Human-readable report of everything learned (technical details)
+    // ------------------------------------------------------------------------------------------------------------
+
+    public string FormatLearnedHabitsReport()
+    {
+        var sb = new System.Text.StringBuilder();
+        _state.EnsureRoutinesNormalized();
+        double Hours(HourlyUsageProfile p) => p.HourlyObservedMinutes.Sum() / 60.0;
+
+        sb.AppendLine("Learned Habits (older data fades: all-days & weekday/weekend ~2 weeks, single days ~6 weeks)");
+        sb.AppendLine($"  Observed: {Hours(CombinedRoutine):F1}h total · weekdays {Hours(_state.WeekdayRoutine):F1}h · weekends {Hours(_state.WeekendRoutine):F1}h");
+        sb.AppendLine($"  Per day:  {string.Join(" · ", Enum.GetValues<DayOfWeek>().Select(d => $"{d.ToString()[..3]} {Hours(_state.DayOfWeekRoutines[(int)d]):F1}h"))}");
+
+        var days = new[] { DayOfWeek.Monday, DayOfWeek.Tuesday, DayOfWeek.Wednesday, DayOfWeek.Thursday, DayOfWeek.Friday, DayOfWeek.Saturday, DayOfWeek.Sunday };
+
+        void Section(string title, Func<DayOfWeek, int, bool> include)
+        {
+            sb.AppendLine($"  {title}:");
+            foreach (var d in days)
+            {
+                var hours = Enumerable.Range(0, 24).Where(h => include(d, h)).ToList();
+                sb.AppendLine($"    {d.ToString()[..3]}  {(hours.Count == 0 ? "—" : FormatHourRanges(hours))}");
+            }
+        }
+
+        if (Hours(CombinedRoutine) < 24.0)
+        {
+            sb.AppendLine("  Daily patterns: still learning (needs ~24h of observation)");
+        }
+        else
+        {
+            Section("Usually at the PC", (d, h) => AssessHour(h, CombinedRoutine, RoutineLayers(d)).Band == LearnedRoutineBand.PeakActive);
+            Section("Usually away / asleep (sleeps sooner)", (d, h) => AssessHour(h, CombinedRoutine, RoutineLayers(d)).Band == LearnedRoutineBand.QuietOffHours);
+            Section("Usually gaming", (d, h) => ActivityLikelihood(d, h, gaming: true).Likelihood >= 0.35);
+            Section("Usually watching / listening", (d, h) => ActivityLikelihood(d, h, gaming: false).Likelihood >= 0.35);
+        }
+
+        sb.AppendLine("  Breaks (how long you're usually away; half back within / most (80%) back within):");
+        var parts = new (string Name, int Hour)[] { ("night", 3), ("morning", 9), ("afternoon", 15), ("evening", 21) };
+        var any = false;
+        foreach (var context in Enum.GetValues<AwayContext>())
+        {
+            foreach (var (dayLabel, day) in new[] { ("Weekdays", DayOfWeek.Wednesday), ("Weekends", DayOfWeek.Saturday) })
+            {
+                foreach (var (partName, hour) in parts)
+                {
+                    var (dist, episodes, _) = AwayDistributionForPart(day, hour, context);
+                    if (episodes < 1.0) continue;
+                    any = true;
+                    sb.AppendLine(
+                        $"    {DescribeContext(context),-30} {dayLabel} {partName,-9} ~{episodes,4:0} · half within {FormatMinutes(Quantile(dist, 0.5))}, most within {FormatMinutes(Quantile(dist, 0.8))}");
+                }
+            }
+        }
+        if (!any)
+        {
+            sb.AppendLine("    none recorded yet (a break starts after 2m without input)");
+        }
+
+        if (_state.PendingAway is { } pending)
+        {
+            sb.AppendLine($"  Current break: started {pending.StartUtc.ToLocalTime():ddd HH:mm} ({DescribeContext(pending.Context)})");
+        }
+
+        return sb.ToString().TrimEnd();
+    }
+
+    /// <summary>Absence distribution over a 6-hour part of the day (the given hour ±3), used for the report.</summary>
+    private (double[] Distribution, double Episodes, string Label) AwayDistributionForPart(DayOfWeek day, int centerHour, AwayContext context)
+    {
+        var nb = AwayBuckets.Count;
+        var total = new double[nb];
+        var episodes = 0.0;
+        for (var h = centerHour - 3; h < centerHour + 3; h += 2)
+        {
+            var (dist, n, _) = AwayDistribution(day, ((h % 24) + 24) % 24, context);
+            for (var i = 0; i < nb; i++) total[i] += dist[i] * n;
+            episodes += n;
+        }
+        if (episodes > 0)
+        {
+            for (var i = 0; i < nb; i++) total[i] /= episodes;
+        }
+        return (total, episodes, string.Empty);
+    }
+
+    private static string FormatMinutes(double minutes) =>
+        minutes >= 120 ? $"{minutes / 60.0:0.#}h" : $"{minutes:0}m";
+
+    private static string FormatHourRanges(List<int> hours)
+    {
+        var ranges = new List<(int Start, int End)>();
+        var start = hours[0];
+        var prev = hours[0];
+        for (var i = 1; i < hours.Count; i++)
+        {
+            if (hours[i] == prev + 1)
+            {
+                prev = hours[i];
+            }
+            else
+            {
+                ranges.Add((start, prev + 1));
+                start = prev = hours[i];
+            }
+        }
+        ranges.Add((start, prev + 1));
+        if (ranges.Count >= 2 && ranges[0].Start == 0 && ranges[^1].End == 24)
+        {
+            ranges[0] = (ranges[^1].Start, ranges[0].End);
+            ranges.RemoveAt(ranges.Count - 1);
+        }
+        return string.Join(", ", ranges.Select(r => $"{r.Start:00}–{r.End % 24:00}"));
+    }
+
+    private static double ShareOfObserved(HourlyUsageProfile routine, double[] minutes, int hour)
+    {
+        var obs = routine.HourlyObservedMinutes[hour];
+        return obs > 0.1 ? Math.Clamp(minutes[hour] / obs, 0.0, 1.0) : 0.0;
     }
 
     private static double HourActiveRatio(HourlyUsageProfile routine, int hour)

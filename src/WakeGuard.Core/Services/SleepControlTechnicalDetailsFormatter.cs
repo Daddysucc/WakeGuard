@@ -114,6 +114,9 @@ public static class SleepControlTechnicalDetailsFormatter
         sb.AppendLine($"Top CPU Process:    {(string.IsNullOrWhiteSpace(telemetry.TopCpuProcessName) ? "None" : telemetry.TopCpuProcessName)}");
         sb.AppendLine($"Last Power Command: {lastCommandText}");
 
+        sb.AppendLine();
+        sb.AppendLine(tracker.FormatLearnedHabitsReport());
+
         if (eval is not null)
         {
             sb.AppendLine();

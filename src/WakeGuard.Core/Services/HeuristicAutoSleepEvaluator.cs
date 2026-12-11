@@ -34,6 +34,18 @@ public sealed class HeuristicAutoSleepEvaluator
         [HeuristicSensitivity.Responsive] = new(5.0, 4.0, 3.0, 0.72, 0.42, 2.8)
     };
 
+    /// <summary>
+    /// Learned-break tuning per sensitivity: sleep once the chance you'd be back within LookAhead minutes (soon enough that
+    /// the sleep would only be an annoyance) drops below ReturnProbability, given how breaks like this one (situation,
+    /// day, time of day) usually end. A short horizon would sleep at minute 5 on someone whose lunch is always 18 minutes.
+    /// </summary>
+    private static readonly Dictionary<HeuristicSensitivity, (double LookAhead, double ReturnProbability)> AwayTuning = new()
+    {
+        [HeuristicSensitivity.Conservative] = (30.0, 0.15),
+        [HeuristicSensitivity.Balanced] = (25.0, 0.20),
+        [HeuristicSensitivity.Responsive] = (20.0, 0.30)
+    };
+
     private const double SignalSmoothingTauSeconds = 45.0;
     private const double PrunedRelativeSurgeMultiplier = 3.5;
     private const double PrunedSurgeResidualWeight = 0.55;
@@ -125,6 +137,7 @@ public sealed class HeuristicAutoSleepEvaluator
     private bool _postJobCooldownLogged;
     private bool _osMaintenanceDampenedLogged;
     private LearnedRoutineBand? _lastLoggedRoutineBand;
+    private int? _lastLoggedAwayTargetMinutes;
     private TimeSpan _nonGameFullscreenQuietElapsed = TimeSpan.Zero;
     private TimeSpan _silentCaptureQuietElapsed = TimeSpan.Zero;
     private PostWakeObservationWindow? _postWakeObs;
@@ -171,6 +184,7 @@ public sealed class HeuristicAutoSleepEvaluator
         _postJobCooldownLogged = false;
         _osMaintenanceDampenedLogged = false;
         _lastLoggedRoutineBand = null;
+        _lastLoggedAwayTargetMinutes = null;
         _nonGameFullscreenQuietElapsed = TimeSpan.Zero;
         _silentCaptureQuietElapsed = TimeSpan.Zero;
         _prematureSleepCheckUntilUtc = null;
@@ -432,6 +446,29 @@ public sealed class HeuristicAutoSleepEvaluator
             }
         }
 
+        // Learned breaks: how long absences like this one (same situation, day and time of day) usually last. Blended
+        // with the routine-based wait by how much evidence there is; bounded around the base wait either way.
+        var learningBreaks = config.EnableAdaptiveRoutineLearning && !hasCustomQuiet && !lowBatteryOverride && !_ghostWakeFastSleepActive;
+        var awayTuning = AwayTuning.TryGetValue(config.Sensitivity, out var at) ? at : AwayTuning[HeuristicSensitivity.Conservative];
+        var absenceStartUtc = _tracker.State.PendingAway?.StartUtc ?? nowUtc - combinedInputIdle;
+        var breakMinMinutes = Math.Max(onBattery ? 3.0 : 4.0, baseQuietMinutes * 0.5);
+        var breakMaxMinutes = Math.Max(breakMinMinutes + 1.0, baseQuietMinutes * 2.5);
+        if (learningBreaks && !telemetry.IsSessionLocked
+            && _tracker.EstimateAwayTarget(absenceStartUtc, AwayContext.Normal, awayTuning.LookAhead, awayTuning.ReturnProbability, breakMinMinutes, breakMaxMinutes) is { } learnedBreak)
+        {
+            routineQuietMinutes = learnedBreak.Confidence * learnedBreak.TargetMinutes + (1.0 - learnedBreak.Confidence) * routineQuietMinutes;
+            if (learnedBreak.Confidence >= 0.5)
+            {
+                routineWindowNote = learnedBreak.Summary;
+                var rounded = (int)Math.Round(routineQuietMinutes);
+                if (_lastLoggedAwayTargetMinutes != rounded)
+                {
+                    _lastLoggedAwayTargetMinutes = rounded;
+                    adaptationEvents.Add(learnedBreak.Summary + ".");
+                }
+            }
+        }
+
         var quietTargetMin = routineQuietMinutes + (lowBatteryOverride ? 0.0 : _sessionExtraPatienceMinutes);
         if (_postJobCooldownActive && !lowBatteryOverride)
         {
@@ -446,6 +483,18 @@ public sealed class HeuristicAutoSleepEvaluator
             // Locking is a deliberate "I'm stepping away": shorten the wait, scaled to the chosen sensitivity so a
             // Conservative user who locks for a coffee isn't slept as fast as a Responsive one.
             var lockedCap = Math.Max(3.0, baseQuietMinutes * 0.5);
+            if (learningBreaks
+                && _tracker.EstimateAwayTarget(absenceStartUtc, AwayContext.Locked, awayTuning.LookAhead, awayTuning.ReturnProbability, Math.Min(3.0, lockedCap), breakMaxMinutes) is { } learnedLock)
+            {
+                // Your own locked breaks say how long "locked" means for you at this time; the fixed cap is the fallback.
+                var learnedLockedTarget = learnedLock.Confidence * learnedLock.TargetMinutes
+                    + (1.0 - learnedLock.Confidence) * Math.Min(quietTargetMin, lockedCap);
+                quietTargetMin = learnedLockedTarget;
+                lockedCap = double.PositiveInfinity;
+                routineWindowNote = learnedLock.Confidence >= 0.5
+                    ? learnedLock.Summary
+                    : $"Workstation locked — waiting {learnedLockedTarget:0.#}m (still learning your locked breaks)";
+            }
             if (lockedCap < quietTargetMin)
             {
                 quietTargetMin = lockedCap;
@@ -564,7 +613,20 @@ public sealed class HeuristicAutoSleepEvaluator
 
         // A game left running behind the lock screen can't be being played: treat it as unattended straight away
         // (its render loop is ignored; a patch download still holds through Disk/Network).
-        var fallbackMinutes = Math.Clamp(config.UnattendedGameFallbackMinutes, 0, 480);
+        double fallbackMinutes = Math.Clamp(config.UnattendedGameFallbackMinutes, 0, 480);
+        LearnedAwayTarget? learnedGameBreak = null;
+        if (game is not null && fallbackMinutes > 0 && config.EnableAdaptiveRoutineLearning && !lowBatteryOverride)
+        {
+            // A game left open: learn how long you usually leave it before coming back (a paused match vs. done for
+            // the night), within half to double your configured fallback.
+            learnedGameBreak = _tracker.EstimateAwayTarget(
+                absenceStartUtc, AwayContext.GameOpen, awayTuning.LookAhead, awayTuning.ReturnProbability,
+                Math.Max(5.0, fallbackMinutes * 0.5), Math.Max(10.0, fallbackMinutes * 2.0));
+            if (learnedGameBreak is { } lg)
+            {
+                fallbackMinutes = lg.Confidence * lg.TargetMinutes + (1.0 - lg.Confidence) * fallbackMinutes;
+            }
+        }
         var gameLeftBehindLock = game is not null && telemetry.IsSessionLocked;
         var gamePastFallbackTimeout = game is not null
             && !rdpWithinHold
@@ -581,7 +643,8 @@ public sealed class HeuristicAutoSleepEvaluator
             var procLabel = string.IsNullOrWhiteSpace(game.ProcessName) ? "detected game" : game.ProcessName;
             var idleLabel = gameLeftBehindLock
                 ? "Game left running behind the lock screen"
-                : $"Game idle with no input for {(int)combinedInputIdle.TotalMinutes}m";
+                : $"Game idle with no input for {(int)combinedInputIdle.TotalMinutes}m"
+                    + (learnedGameBreak is { Confidence: >= 0.5 } lgb ? $" (learned: you usually leave a game open ≤{lgb.TargetMinutes:0}m around {lgb.ContextLabel})" : string.Empty);
             gameStatusNote = isUnattendedGameFallback
                 ? $"{idleLabel} — unattended menu fallback active ({procLabel})"
                 : gamePastFallbackTimeout
@@ -744,7 +807,27 @@ public sealed class HeuristicAutoSleepEvaluator
         }
 
         // Feed 24h routine learner & expected active-work highs (bimodal baseline)
-        _tracker.ObserveRoutineMinute(nowUtc, isUserActive: nonDisplayVeto is not null && !telemetry.IsSessionLocked, elapsedMin);
+        var isUserActiveNow = nonDisplayVeto is not null && !telemetry.IsSessionLocked;
+        _tracker.ObserveRoutineMinute(
+            nowUtc,
+            isUserActive: isUserActiveNow,
+            elapsedMin,
+            isGaming: game is not null && combinedInputIdle < TimeSpan.FromMinutes(2),
+            isMediaPlaying: hasNonGameAudio);
+
+        // Follow the current break (if any) so its length is learned once you're back. A call or a remote session means
+        // you may be there without touching anything, so such a break is not learned from.
+        var callOrRemote = (telemetry.ActiveMicCaptureApps?.Count ?? 0) > 0
+            || (telemetry.ActiveWebcamApps?.Count ?? 0) > 0
+            || rdpWithinHold;
+        _tracker.ObserveAwayTick(
+            nowUtc,
+            combinedInputIdle,
+            telemetry.IsSessionLocked,
+            isGameOpen: game is not null,
+            isMediaPlaying: hasNonGameAudio,
+            presenceHold: callOrRemote,
+            ignoreInputBeforeUtc: _postWakeObs is { } pwo ? pwo.StartedUtc + WakeInputGrace : null);
         var allowUserWorkSample = nonDisplayVeto is not null && !isUnattendedGameFallback;
         var allowUnattendedWorkBase = anyNonExtWork && !isOsMaintenanceDampened && !isUnattendedGameFallback;
         if (allowUserWorkSample || (allowUnattendedWorkBase && (isMultiPrimaryWork || !_tracker.GetRecord(HeuristicBaselineTracker.KeyCpu).IsPruned)))
