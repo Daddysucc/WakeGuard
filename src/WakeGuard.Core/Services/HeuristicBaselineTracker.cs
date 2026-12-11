@@ -14,6 +14,13 @@ public sealed class SignalBaselineRecord
     public double WorkP85 { get; set; }
     public double WorkSampleMinutes { get; set; }
     public double ReliabilityWeight { get; set; } = 1.0;
+
+    /// <summary>
+    /// Learned from your reactions (0.5–1.5): above 1 when this signal was busy around sleeps you objected to, below 1
+    /// when it was busy around sleeps nobody minded. Multiplies the reliability weight.
+    /// </summary>
+    public double FeedbackMultiplier { get; set; } = 1.0;
+    public DateTimeOffset LastFeedbackUtc { get; set; }
     public double ConsecutiveNoisyQuietMinutes { get; set; }
     public double ConsecutiveCalmQuietMinutes { get; set; }
     public bool IsPruned { get; set; }
@@ -1240,6 +1247,57 @@ public sealed class HeuristicBaselineTracker
     }
 
     // ------------------------------------------------------------------------------------------------------------
+    // Signal trust learned from feedback
+    // ------------------------------------------------------------------------------------------------------------
+
+    private const double MinFeedbackMultiplier = 0.5;
+    private const double MaxFeedbackMultiplier = 1.5;
+    private const double FeedbackRelaxDays = 60.0;
+
+    /// <summary>Reliability weight times the learned feedback multiplier: what the signal actually counts for.</summary>
+    public double GetEffectiveWeight(string signalKey)
+    {
+        var rec = GetRecord(signalKey);
+        return rec.ReliabilityWeight * Math.Clamp(rec.FeedbackMultiplier, MinFeedbackMultiplier, MaxFeedbackMultiplier);
+    }
+
+    /// <summary>
+    /// Adjusts trust in signals that were busy around a sleep decision. Returns readable notes for multipliers that moved
+    /// by a visible step.
+    /// </summary>
+    public IReadOnlyList<string> RecordSignalFeedback(IEnumerable<string> signalKeys, bool cared, DateTimeOffset nowUtc)
+    {
+        var notes = new List<string>();
+        foreach (var key in signalKeys.Distinct(StringComparer.OrdinalIgnoreCase).Where(BoundsByKey.ContainsKey))
+        {
+            var rec = GetRecord(key);
+            var before = rec.FeedbackMultiplier;
+
+            // Without fresh feedback, trust drifts back to neutral so an old lesson doesn't stick forever
+            if (rec.LastFeedbackUtc != default && nowUtc > rec.LastFeedbackUtc)
+            {
+                var keep = Math.Exp(-(nowUtc - rec.LastFeedbackUtc).TotalDays / FeedbackRelaxDays);
+                rec.FeedbackMultiplier = 1.0 + (rec.FeedbackMultiplier - 1.0) * keep;
+            }
+
+            rec.FeedbackMultiplier = Math.Clamp(
+                rec.FeedbackMultiplier + (cared ? 0.10 : -0.05),
+                MinFeedbackMultiplier,
+                MaxFeedbackMultiplier);
+            rec.LastFeedbackUtc = nowUtc;
+
+            if (Math.Abs(Math.Round(rec.FeedbackMultiplier, 1) - Math.Round(before, 1)) >= 0.1)
+            {
+                notes.Add(cared
+                    ? $"Trusting {key} activity more (×{rec.FeedbackMultiplier:0.00}): it was busy when you objected to a sleep"
+                    : $"Trusting {key} activity less (×{rec.FeedbackMultiplier:0.00}): it was busy during sleeps nobody minded");
+            }
+        }
+        _state.LastSavedUtc = nowUtc;
+        return notes;
+    }
+
+    // ------------------------------------------------------------------------------------------------------------
     // Apps: which background work you care about
     // ------------------------------------------------------------------------------------------------------------
 
@@ -1379,6 +1437,7 @@ public sealed class HeuristicBaselineTracker
             .Where(x => x.Rec.Care + x.Rec.Ignore >= 0.5)
             .OrderBy(x => x.App, StringComparer.OrdinalIgnoreCase)
             .ToList();
+        sb.AppendLine($"  Signal trust learned from your reactions (1.00 = neutral; drifts back over ~2 months): {string.Join(" · ", BoundsByKey.Keys.Select(k => $"{k} ×{GetRecord(k).FeedbackMultiplier:0.00}"))}");
         sb.AppendLine("  Apps working while you're away (evidence fades over ~30 days):");
         if (apps.Count == 0)
         {

@@ -145,6 +145,11 @@ public sealed class HeuristicAutoSleepEvaluator
     private static readonly TimeSpan BackgroundAppGrace = TimeSpan.FromMinutes(5);
     private readonly Dictionary<string, DateTimeOffset> _recentBusyApps = new(StringComparer.OrdinalIgnoreCase);
     private List<string> _appsBusyAtSleep = [];
+
+    // Per-signal recent activity (slowly decaying peak) and the signals active when Heuristic last slept the PC.
+    private readonly Dictionary<string, double> _recentSignalActivity = new(StringComparer.OrdinalIgnoreCase);
+    private List<string> _signalsActiveAtSleep = [];
+    private const double SignalActiveForFeedback = 0.2;
     private TimeSpan _backgroundAppHoldElapsed = TimeSpan.Zero;
     private readonly List<string> _deferredAdaptationEvents = [];
     private TimeSpan _nonGameFullscreenQuietElapsed = TimeSpan.Zero;
@@ -243,6 +248,11 @@ public sealed class HeuristicAutoSleepEvaluator
             CreditApps(_appsBusyAtSleep, cared: false, resumedUtc, _deferredAdaptationEvents);
             _appsBusyAtSleep = [];
         }
+        if (_lastSleepExecutedUtc is { } slept && resumedUtc - slept > PrematureSleepWindow && _signalsActiveAtSleep.Count > 0)
+        {
+            CreditSignals(_signalsActiveAtSleep, cared: false, resumedUtc, _deferredAdaptationEvents);
+            _signalsActiveAtSleep = [];
+        }
         _lastSleepExecutedUtc = null;
     }
 
@@ -251,6 +261,18 @@ public sealed class HeuristicAutoSleepEvaluator
     {
         _lastSleepExecutedUtc = nowUtc;
         _appsBusyAtSleep = RecentBusyApps(nowUtc);
+        _signalsActiveAtSleep = RecentActiveSignals();
+    }
+
+    private List<string> RecentActiveSignals() =>
+        _recentSignalActivity.Where(kv => kv.Value >= SignalActiveForFeedback).Select(kv => kv.Key).ToList();
+
+    private void CreditSignals(IEnumerable<string> signals, bool cared, DateTimeOffset nowUtc, List<string> events)
+    {
+        foreach (var note in _tracker.RecordSignalFeedback(signals, cared, nowUtc))
+        {
+            events.Add(note + ".");
+        }
     }
 
     private List<string> RecentBusyApps(DateTimeOffset nowUtc) =>
@@ -387,6 +409,7 @@ public sealed class HeuristicAutoSleepEvaluator
         _silentCaptureQuietElapsed = TimeSpan.Zero;
         _tracker.RecordRoutineCancelOrDelay(nowUtc);
         CreditApps(RecentBusyApps(nowUtc), cared: true, nowUtc, _deferredAdaptationEvents);
+        CreditSignals(RecentActiveSignals(), cared: true, nowUtc, _deferredAdaptationEvents);
     }
 
     public void RecordDisplayOnlyActionCompleted(TimeSpan cooldown, DateTimeOffset nowUtc)
@@ -795,6 +818,13 @@ public sealed class HeuristicAutoSleepEvaluator
         else
         {
             _backgroundAppHoldElapsed = TimeSpan.Zero;
+        }
+
+        // Remember each signal's recent activity (peak decaying over ~10 min) for feedback around sleep decisions
+        foreach (var sc in new[] { cpuScore, gpuScore, networkScore, diskScore })
+        {
+            var prevPeak = _recentSignalActivity.TryGetValue(sc.SignalKey, out var pk) ? pk : 0.0;
+            _recentSignalActivity[sc.SignalKey] = Math.Max(sc.ActivityScore, prevPeak * Math.Exp(-elapsedSec / 600.0));
         }
 
         signalScores.Add(cpuScore);
@@ -2120,7 +2150,7 @@ public sealed class HeuristicAutoSleepEvaluator
         var cappedResidualWeight = Math.Min(_tracker.GetNominalWeight(key), PrunedSurgeResidualWeight);
         var effectiveWeight = rec.IsPruned
             ? (isRelativeSurge ? cappedResidualWeight : 0.0)
-            : rec.ReliabilityWeight;
+            : _tracker.GetEffectiveWeight(key);
         var contrib = ratio * effectiveWeight;
 
         string reasonText;
@@ -2268,12 +2298,16 @@ public sealed class HeuristicAutoSleepEvaluator
                 // A quick wake without you at the PC (e.g. a wake timer): the sleep itself stood unchallenged
                 CreditApps(_appsBusyAtSleep, cared: false, nowUtc, adaptationEvents);
                 _appsBusyAtSleep = [];
+                CreditSignals(_signalsActiveAtSleep, cared: false, nowUtc, adaptationEvents);
+                _signalsActiveAtSleep = [];
             }
             else if (hasInput && lastInputUtc >= _prematureSleepResumedUtc + WakeInputGrace)
             {
                 _prematureSleepCheckUntilUtc = null;
                 CreditApps(_appsBusyAtSleep, cared: true, nowUtc, adaptationEvents);
                 _appsBusyAtSleep = [];
+                CreditSignals(_signalsActiveAtSleep, cared: true, nowUtc, adaptationEvents);
+                _signalsActiveAtSleep = [];
                 var asleepFor = _prematureSleepResumedUtc - _prematureSleepAtUtc;
                 _sessionExtraPatienceMinutes = Math.Min(MaxSessionPatienceMinutes, _sessionExtraPatienceMinutes + PrematureSleepPatienceMinutes);
                 _tracker.RecordRoutineCancelOrDelay(_prematureSleepAtUtc);
