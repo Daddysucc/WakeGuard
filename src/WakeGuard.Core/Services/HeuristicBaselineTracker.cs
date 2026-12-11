@@ -227,6 +227,24 @@ public sealed class HeuristicBaselineState
     /// <summary>One profile per <see cref="DayOfWeek"/> (index 0 = Sunday), the most specific routine layer.</summary>
     public List<HourlyUsageProfile> DayOfWeekRoutines { get; set; } = [];
 
+    /// <summary>
+    /// Weekdays / weekends with a short (~5 day) memory. Compared against the long-term weekday / weekend profile; only
+    /// a clear difference shifts the routine, which is how a change of habits (new job, holidays, a new sleep schedule)
+    /// takes effect within days instead of weeks.
+    /// </summary>
+    public HourlyUsageProfile RecentWeekdayRoutine { get; set; } = new() { MemoryDays = RecentMemoryDays };
+    public HourlyUsageProfile RecentWeekendRoutine { get; set; } = new() { MemoryDays = RecentMemoryDays };
+    public const double RecentMemoryDays = 5.0;
+
+    /// <summary>
+    /// Per break context: where each recent break fell in the distribution predicted for it (0 = shorter than all
+    /// learned breaks, 1 = longer). Well-calibrated predictions average 0.5; a lasting skew means habits changed.
+    /// </summary>
+    public Dictionary<string, List<double>> AwayCalibration { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>When break learning was last re-based per context, and in which direction.</summary>
+    public Dictionary<string, string> AwayRelearned { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
     public PendingAwayEpisode? PendingAway { get; set; }
 
     /// <summary>Per app (normalized process name): evidence that you care, or don't, when it works while you're away.</summary>
@@ -240,6 +258,14 @@ public sealed class HeuristicBaselineState
         WeekdayRoutine.EnsureNormalized();
         WeekendRoutine ??= new HourlyUsageProfile();
         WeekendRoutine.EnsureNormalized();
+        RecentWeekdayRoutine ??= new HourlyUsageProfile();
+        RecentWeekdayRoutine.EnsureNormalized();
+        RecentWeekdayRoutine.MemoryDays = RecentMemoryDays;
+        RecentWeekendRoutine ??= new HourlyUsageProfile();
+        RecentWeekendRoutine.EnsureNormalized();
+        RecentWeekendRoutine.MemoryDays = RecentMemoryDays;
+        AwayCalibration ??= new(StringComparer.OrdinalIgnoreCase);
+        AwayRelearned ??= new(StringComparer.OrdinalIgnoreCase);
         DayOfWeekRoutines ??= [];
         while (DayOfWeekRoutines.Count < 7)
         {
@@ -263,6 +289,8 @@ public sealed class HeuristicBaselineState
         yield return Routine;
         yield return WeekdayRoutine;
         yield return WeekendRoutine;
+        yield return RecentWeekdayRoutine;
+        yield return RecentWeekendRoutine;
         foreach (var d in DayOfWeekRoutines)
         {
             yield return d;
@@ -646,6 +674,7 @@ public sealed class HeuristicBaselineTracker
     private IEnumerable<HourlyUsageProfile> ProfilesFor(DateTimeOffset localTime)
     {
         yield return CombinedRoutine;
+        yield return RecentDayTypeRoutine(localTime.DayOfWeek);
         yield return DayTypeRoutine(localTime);
         yield return DayOfWeekRoutine(localTime);
     }
@@ -805,8 +834,34 @@ public sealed class HeuristicBaselineTracker
     public RoutineHourAssessment EvaluateRoutine(DateTimeOffset nowUtc)
     {
         var local = nowUtc.ToLocalTime();
-        return AssessHour(local.Hour, CombinedRoutine, RoutineLayers(local.DayOfWeek));
+        return AssessHour(local.Hour, CombinedRoutine, RoutineLayers(local.DayOfWeek), recent: RecentPair(local.DayOfWeek));
     }
+
+    private HourlyUsageProfile RecentDayTypeRoutine(DayOfWeek day)
+    {
+        _state.EnsureRoutinesNormalized();
+        return day is DayOfWeek.Saturday or DayOfWeek.Sunday ? _state.RecentWeekendRoutine : _state.RecentWeekdayRoutine;
+    }
+
+    /// <summary>The recent-days profile for this day type and the long-term profile it is compared against.</summary>
+    private (HourlyUsageProfile Recent, HourlyUsageProfile Usual) RecentPair(DayOfWeek day)
+    {
+        _state.EnsureRoutinesNormalized();
+        return day is DayOfWeek.Saturday or DayOfWeek.Sunday
+            ? (_state.RecentWeekendRoutine, _state.WeekendRoutine)
+            : (_state.RecentWeekdayRoutine, _state.WeekdayRoutine);
+    }
+
+    private const double RecentTrustMinutes = 240.0;
+
+    /// <summary>
+    /// How far the recent-days profile should take over an hour: enough recent data, and a clear disagreement with the
+    /// long-term profile of the same day type (a 10-point gap starts to count, 30 points takes over fully; the long-term
+    /// profile already holds some of the new days, so a real change shows as a smaller gap than it is).
+    /// </summary>
+    private static double RecentOverride(double recentObservedMinutes, double recentRatio, double usualRatio) =>
+        Math.Clamp(recentObservedMinutes / RecentTrustMinutes, 0.0, 1.0)
+        * Math.Clamp((Math.Abs(recentRatio - usualRatio) - 0.10) / 0.20, 0.0, 1.0);
 
     private (HourlyUsageProfile Profile, double TrustMinutes, string Label)[] RoutineLayers(DayOfWeek day)
     {
@@ -825,7 +880,8 @@ public sealed class HeuristicBaselineTracker
         int h,
         HourlyUsageProfile combined,
         IReadOnlyList<(HourlyUsageProfile Profile, double TrustMinutes, string Label)> layers,
-        ActivityKind kind = ActivityKind.AtThePc)
+        ActivityKind kind = ActivityKind.AtThePc,
+        (HourlyUsageProfile Recent, HourlyUsageProfile Usual)? recent = null)
     {
         var prev = (h + 23) % 24;
         var next = (h + 1) % 24;
@@ -841,46 +897,65 @@ public sealed class HeuristicBaselineTracker
             }
         }
 
+        static double Obs3(HourlyUsageProfile p, int prev, int h, int next) =>
+            p.HourlyObservedMinutes[prev] + p.HourlyObservedMinutes[h] + p.HourlyObservedMinutes[next];
+
         // How far to trust each layer's own data for this time of day (0 = defer entirely to the layer below).
+        var layerList = layers.ToList();
         var trusts = layers
-            .Select(l => Math.Clamp(
-                (l.Profile.HourlyObservedMinutes[prev] + l.Profile.HourlyObservedMinutes[h] + l.Profile.HourlyObservedMinutes[next]) / l.TrustMinutes,
-                0.0,
-                1.0))
-            .ToArray();
+            .Select(l => Math.Clamp(Obs3(l.Profile, prev, h, next) / l.TrustMinutes, 0.0, 1.0))
+            .ToList();
 
         double Blend(Func<HourlyUsageProfile, double> read)
         {
             var value = read(combined);
-            for (var i = 0; i < layers.Count; i++)
+            for (var i = 0; i < layerList.Count; i++)
             {
-                value = trusts[i] * read(layers[i].Profile) + (1.0 - trusts[i]) * value;
+                value = trusts[i] * read(layerList[i].Profile) + (1.0 - trusts[i]) * value;
             }
             return value;
         }
 
-        double Ratio(int hour) => Blend(p => kind switch
+        double Share(HourlyUsageProfile p, int hour) => kind switch
         {
             ActivityKind.Gaming => ShareOfObserved(p, p.HourlyGamingMinutes, hour),
             ActivityKind.Media => ShareOfObserved(p, p.HourlyMediaMinutes, hour),
             ActivityKind.Remote => ShareOfObserved(p, p.HourlyRemoteMinutes, hour),
             _ => HourActiveRatio(p, hour)
-        });
+        };
+
+        double Ratio(int hour) => Blend(p => Share(p, hour));
+        double Smoothed(HourlyUsageProfile p) => 0.2 * Share(p, prev) + 0.6 * Share(p, h) + 0.2 * Share(p, next);
 
         var smoothedRatio = 0.2 * Ratio(prev) + 0.6 * Ratio(h) + 0.2 * Ratio(next);
+
+        // Habits changed lately: where the last few days clearly differ from the long-term profile of the same day type
+        // (like with like, so weekday/weekend mixes never trigger it), move toward what the last few days show.
+        var recentGate = 0.0;
+        if (recent is { } rp)
+        {
+            var recentRatio = Smoothed(rp.Recent);
+            var usualRatio = Smoothed(rp.Usual);
+            recentGate = RecentOverride(Obs3(rp.Recent, prev, h, next), recentRatio, usualRatio);
+            smoothedRatio = Math.Clamp(smoothedRatio + recentGate * (recentRatio - smoothedRatio), 0.0, 1.0);
+        }
         var cancelWeight = Blend(p => p.HourlyCancelWeight[h]);
         var observedThisHour = layers.Aggregate(combined.HourlyObservedMinutes[h], (m, l) => Math.Max(m, l.Profile.HourlyObservedMinutes[h]));
 
         var totalHours = totalObsMin / 60.0;
         // Name the most specific layer that is actually steering this hour.
         string? steeringLabel = null;
-        for (var i = layers.Count - 1; i >= 0; i--)
+        for (var i = layerList.Count - 1; i >= 0; i--)
         {
             if (trusts[i] >= 0.5)
             {
-                steeringLabel = layers[i].Label;
+                steeringLabel = layerList[i].Label;
                 break;
             }
+        }
+        if (recentGate >= 0.5)
+        {
+            steeringLabel = "recent days";
         }
         var when = steeringLabel is not null ? $"{steeringLabel} {h:00}:00" : $"{h:00}:00";
 
@@ -1086,6 +1161,20 @@ public sealed class HeuristicBaselineTracker
         return null;
     }
 
+    private const int CalibrationWindow = 8;
+    private const double CalibrationSkew = 0.25;
+    private const double RelearnKeep = 0.25;
+
+    private readonly List<string> _pendingAdaptationNotes = [];
+
+    /// <summary>Readable notes about learning that changed course since the last call (e.g. breaks re-learned).</summary>
+    public IReadOnlyList<string> DrainAdaptationNotes()
+    {
+        var notes = _pendingAdaptationNotes.ToList();
+        _pendingAdaptationNotes.Clear();
+        return notes;
+    }
+
     public void RecordAway(RecordedAway away, DateTimeOffset nowUtc)
     {
         var bucket = AwayBuckets.IndexOf(away.Duration.TotalMinutes);
@@ -1096,12 +1185,63 @@ public sealed class HeuristicBaselineTracker
 
         var startLocal = away.StartUtc.ToLocalTime();
         var h = Math.Clamp(startLocal.Hour, 0, 23);
+        CheckAwayCalibration(away, startLocal, nowUtc);
         foreach (var routine in ProfilesFor(startLocal))
         {
             ApplyRoutineDecayIfNeeded(routine, nowUtc);
             routine.AwayCountsFor(away.Context)[h * AwayBuckets.Count + bucket] += 1.0;
         }
         _state.LastSavedUtc = nowUtc;
+    }
+
+    /// <summary>
+    /// Scores the break against what was predicted for it. When the last several breaks in this situation all ran
+    /// longer (or shorter) than predicted, most of the old evidence for that situation is dropped so the new habit is
+    /// learned from the next few breaks instead of over weeks.
+    /// </summary>
+    private void CheckAwayCalibration(RecordedAway away, DateTimeOffset startLocal, DateTimeOffset nowUtc)
+    {
+        var (dist, episodes, _) = AwayDistribution(startLocal.DayOfWeek, startLocal.Hour, away.Context);
+        if (episodes < 6)
+        {
+            return;
+        }
+
+        var key = away.Context.ToString();
+        if (!_state.AwayCalibration.TryGetValue(key, out var recent))
+        {
+            _state.AwayCalibration[key] = recent = [];
+        }
+        recent.Add(Math.Clamp(1.0 - Survival(dist, away.Duration.TotalMinutes), 0.0, 1.0));
+        if (recent.Count > CalibrationWindow)
+        {
+            recent.RemoveRange(0, recent.Count - CalibrationWindow);
+        }
+        if (recent.Count < CalibrationWindow)
+        {
+            return;
+        }
+
+        var skew = recent.Average() - 0.5;
+        if (Math.Abs(skew) < CalibrationSkew)
+        {
+            return;
+        }
+
+        foreach (var routine in _state.AllRoutines())
+        {
+            var counts = routine.AwayCountsFor(away.Context);
+            for (var i = 0; i < counts.Length; i++)
+            {
+                counts[i] *= RelearnKeep;
+            }
+        }
+        recent.Clear();
+
+        var direction = skew > 0 ? "longer" : "shorter";
+        var what = DescribeContext(away.Context);
+        _state.AwayRelearned[key] = $"{nowUtc.ToLocalTime():ddd d MMM}: {what} ran {direction} than learned";
+        _pendingAdaptationNotes.Add($"Your {what} have been running {direction} than learned lately; re-learning them from recent breaks.");
     }
 
     private (HourlyUsageProfile Profile, double Trust, string Label)[] AwayLayers(DayOfWeek day)
@@ -1254,15 +1394,15 @@ public sealed class HeuristicBaselineTracker
     public (double Likelihood, string Label) EvaluateActivityLikelihood(DateTimeOffset nowUtc, bool gaming)
     {
         var local = nowUtc.ToLocalTime();
-        return ActivityLikelihood(local.DayOfWeek, local.Hour, gaming);
+        return ActivityLikelihood(local.DayOfWeek, local.Hour, gaming ? ActivityKind.Gaming : ActivityKind.Media, useRecent: true);
     }
 
     private (double Likelihood, string Label) ActivityLikelihood(DayOfWeek day, int hour, bool gaming) =>
         ActivityLikelihood(day, hour, gaming ? ActivityKind.Gaming : ActivityKind.Media);
 
-    private (double Likelihood, string Label) ActivityLikelihood(DayOfWeek day, int hour, ActivityKind kind)
+    private (double Likelihood, string Label) ActivityLikelihood(DayOfWeek day, int hour, ActivityKind kind, bool useRecent = false)
     {
-        var assessment = AssessHour(hour, CombinedRoutine, RoutineLayers(day), kind);
+        var assessment = AssessHour(hour, CombinedRoutine, RoutineLayers(day), kind, useRecent ? RecentPair(day) : null);
         return (assessment.ActiveRatio, assessment.Summary);
     }
 
@@ -1270,7 +1410,7 @@ public sealed class HeuristicBaselineTracker
     public (double Likelihood, string Label) EvaluateRemoteLikelihood(DateTimeOffset nowUtc)
     {
         var local = nowUtc.ToLocalTime();
-        return ActivityLikelihood(local.DayOfWeek, local.Hour, ActivityKind.Remote);
+        return ActivityLikelihood(local.DayOfWeek, local.Hour, ActivityKind.Remote, useRecent: true);
     }
 
     // ------------------------------------------------------------------------------------------------------------
@@ -1436,6 +1576,25 @@ public sealed class HeuristicBaselineTracker
             Section("Usually gaming", (d, h) => ActivityLikelihood(d, h, gaming: true).Likelihood >= 0.35);
             Section("Usually watching / listening", (d, h) => ActivityLikelihood(d, h, gaming: false).Likelihood >= 0.35);
             Section("Usually connected remotely (RDP / streaming)", (d, h) => ActivityLikelihood(d, h, ActivityKind.Remote).Likelihood >= 0.35);
+
+            // Where the last few days override the long-term routine for today
+            var today = DateTimeOffset.Now.DayOfWeek;
+            var more = new List<int>();
+            var less = new List<int>();
+            for (var h = 0; h < 24; h++)
+            {
+                var usual = AssessHour(h, CombinedRoutine, RoutineLayers(today)).ActiveRatio;
+                var lately = AssessHour(h, CombinedRoutine, RoutineLayers(today), recent: RecentPair(today)).ActiveRatio;
+                if (lately - usual >= 0.1) more.Add(h);
+                else if (usual - lately >= 0.1) less.Add(h);
+            }
+            sb.AppendLine(more.Count == 0 && less.Count == 0
+                ? "  Lately: your last few days match your usual routine"
+                : $"  Lately (last few days override the usual routine): at the PC more {(more.Count == 0 ? "—" : FormatHourRanges(more))} · less {(less.Count == 0 ? "—" : FormatHourRanges(less))}");
+        }
+        foreach (var note in _state.AwayRelearned.Values)
+        {
+            sb.AppendLine($"  Breaks re-learned after a change of habit: {note}");
         }
 
         sb.AppendLine("  Breaks (how long you're usually away; half back within / most (80%) back within):");

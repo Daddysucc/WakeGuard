@@ -435,6 +435,7 @@ public sealed class HeuristicAutoSleepEvaluator
     {
         var adaptationEvents = new List<string>(_deferredAdaptationEvents);
         _deferredAdaptationEvents.Clear();
+        adaptationEvents.AddRange(_tracker.DrainAdaptationNotes());
         var mitigationEvents = new List<HeuristicMitigationEvent>();
         var profile = Profiles.TryGetValue(config.Sensitivity, out var p) ? p : Profiles[HeuristicSensitivity.Conservative];
 
