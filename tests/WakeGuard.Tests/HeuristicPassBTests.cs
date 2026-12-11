@@ -501,6 +501,93 @@ public sealed class HeuristicPassBTests
     }
 
     [Fact]
+    public void SilentAudioDriverRequest_HeldSilentWhileYouWereHere_IsJudgedAfterAShortAwayWindow()
+    {
+        var eval = new HeuristicAutoSleepEvaluator(new HeuristicBaselineTracker(null, T0));
+        var cfg = new HeuristicConfig
+        {
+            Sensitivity = HeuristicSensitivity.Responsive,
+            StuckRequestThresholdMinutes = 45,
+            DownWeightStuckNonAllowedRequests = true
+        };
+        eval.Reset(T0);
+
+        var silentAudioReq = new ExternalRequestInfo(
+            CallerName: "Realtek High Definition Audio",
+            RequestFlags: PowerRequestTypeFlags.System,
+            IsExplicitlyAllowed: false,
+            Reason: "Audio Stream in use",
+            IsSilentAudioDriverRequest: true);
+
+        var provider = new PassBTelemetryProvider
+        {
+            CpuPercent = 1.5,
+            TotalNetworkKBps = 5.0,
+            DiskIoMBps = 0.1,
+            AudibleAudioApps = [],
+            KeyboardIdle = TimeSpan.FromSeconds(2),
+            MouseIdle = TimeSpan.FromSeconds(2)
+        };
+
+        // 20 minutes at the PC with the stream held and nothing playing
+        for (var m = 1; m <= 20; m++)
+        {
+            eval.Evaluate(cfg, provider.Sample(12, false, false, true, true, true, [silentAudioReq], null), T0.AddMinutes(m));
+        }
+
+        provider.KeyboardIdle = provider.MouseIdle = TimeSpan.FromMinutes(2);
+        var twoMinAway = eval.Evaluate(cfg, provider.Sample(12, false, false, true, true, true, [silentAudioReq], null), T0.AddMinutes(22));
+        Assert.Contains("Waiting on wakelock", twoMinAway.HoldOrQuietReason);
+        Assert.Empty(twoMinAway.ActiveMitigations!);
+
+        provider.KeyboardIdle = provider.MouseIdle = TimeSpan.FromMinutes(4);
+        var fourMinAway = eval.Evaluate(cfg, provider.Sample(12, false, false, true, true, true, [silentAudioReq], null), T0.AddMinutes(24));
+        Assert.Single(fourMinAway.ActiveMitigations!);
+    }
+
+    [Fact]
+    public void SilentAudioDriverRequest_SoundWhileYouWereHere_KeepsTheFullTenMinutes()
+    {
+        var eval = new HeuristicAutoSleepEvaluator(new HeuristicBaselineTracker(null, T0));
+        var cfg = new HeuristicConfig
+        {
+            Sensitivity = HeuristicSensitivity.Responsive,
+            StuckRequestThresholdMinutes = 45,
+            DownWeightStuckNonAllowedRequests = true
+        };
+        eval.Reset(T0);
+
+        var silentAudioReq = new ExternalRequestInfo(
+            CallerName: "Realtek High Definition Audio",
+            RequestFlags: PowerRequestTypeFlags.System,
+            IsExplicitlyAllowed: false,
+            Reason: "Audio Stream in use",
+            IsSilentAudioDriverRequest: true);
+
+        var provider = new PassBTelemetryProvider
+        {
+            CpuPercent = 1.5,
+            TotalNetworkKBps = 5.0,
+            DiskIoMBps = 0.1,
+            AudibleAudioApps = ["Spotify"],
+            KeyboardIdle = TimeSpan.FromSeconds(2),
+            MouseIdle = TimeSpan.FromSeconds(2)
+        };
+
+        // Music played until you left, so the stream wasn't idle
+        for (var m = 1; m <= 20; m++)
+        {
+            eval.Evaluate(cfg, provider.Sample(12, false, false, true, true, true, [silentAudioReq], null), T0.AddMinutes(m));
+        }
+
+        provider.AudibleAudioApps = [];
+        provider.KeyboardIdle = provider.MouseIdle = TimeSpan.FromMinutes(5);
+        var fiveMinAway = eval.Evaluate(cfg, provider.Sample(12, false, false, true, true, true, [silentAudioReq], null), T0.AddMinutes(25));
+        Assert.Contains("Waiting on wakelock", fiveMinAway.HoldOrQuietReason);
+        Assert.Empty(fiveMinAway.ActiveMitigations!);
+    }
+
+    [Fact]
     public async Task PreCountdownFreshWakelockCheck_DefersWhenLiveRequestAppearsAtCountdownMoment()
     {
         using var db = new TempDatabaseFixture();

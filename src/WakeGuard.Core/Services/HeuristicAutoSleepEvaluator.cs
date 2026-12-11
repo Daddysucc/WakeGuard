@@ -100,6 +100,8 @@ public sealed partial class HeuristicAutoSleepEvaluator
 
     private readonly Dictionary<string, TimeSpan> _perCallerQuietElapsed = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, TimeSpan> _perCallerCumulativeQuietElapsed = new(StringComparer.OrdinalIgnoreCase);
+    // How long each audio-driver wakelock has been held with nothing playing, whether you were here or not
+    private readonly Dictionary<string, TimeSpan> _silentAudioHeldElapsed = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, int> _perCallerIdleRenewals = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, TimeSpan> _perCallerDisplayQuietElapsed = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, TimeSpan> _perCallerOwnerBusyElapsed = new(StringComparer.OrdinalIgnoreCase);
@@ -235,6 +237,7 @@ public sealed partial class HeuristicAutoSleepEvaluator
         _displayExtraPatienceMinutes = 0;
         _perCallerQuietElapsed.Clear();
         _perCallerCumulativeQuietElapsed.Clear();
+        _silentAudioHeldElapsed.Clear();
         _perCallerIdleRenewals.Clear();
         _perCallerDisplayQuietElapsed.Clear();
         _perCallerOwnerBusyElapsed.Clear();
@@ -1156,6 +1159,7 @@ public sealed partial class HeuristicAutoSleepEvaluator
                         && (!isUnattendedGameFallback || !MatchesGameProcess(r.CallerName, game?.ProcessName))
                         && !IsLeftPlayingMedia(r))
             .ToList();
+        TrackSilentAudioHolds(nonAllowedSystemRequests, telemetry, elapsedSec);
 
         string? allowedNote = allowedRequests.Count > 0
             ? $"Explicitly Allowed caller(s) honored from Blockers & Overrides: {string.Join(", ", allowedRequests.Select(r => r.CallerName))}."
@@ -1579,9 +1583,12 @@ public sealed partial class HeuristicAutoSleepEvaluator
                 {
                     var isConfirmedSilentAudio = sr.IsSilentAudioDriverRequest && telemetry.ActiveAudioPlaybackApps.Count == 0;
                     var historyCutoff = AdjustCutoffForHistory(key, sysCutoff, nowUtc);
-                    var perCallerCutoff = isConfirmedSilentAudio && historyCutoff > TimeSpan.FromMinutes(10)
-                        ? TimeSpan.FromMinutes(10)
-                        : historyCutoff;
+                    // One you vouched for or protect still gets 10 minutes; silence while you were here doesn't shorten it
+                    var perCallerCutoff = !isConfirmedSilentAudio || historyCutoff <= SilentAudioCutoff
+                        ? historyCutoff
+                        : historyCutoff > sysCutoff
+                            ? SilentAudioCutoff
+                            : SilentAudioCutoffAfterHeldSilent(key, quiet);
 
                     var isStuckDuration = config.DownWeightStuckNonAllowedRequests && quiet >= perCallerCutoff;
                     var isRepeatedIdleRenewal = config.DownWeightStuckNonAllowedRequests
@@ -1590,8 +1597,11 @@ public sealed partial class HeuristicAutoSleepEvaluator
 
                     if (isStuckDuration || isRepeatedIdleRenewal)
                     {
+                        var heldSilent = _silentAudioHeldElapsed.TryGetValue(key, out var hs) ? hs : TimeSpan.Zero;
                         var reasonLabel = isConfirmedSilentAudio
-                            ? $"silent audio-driver stream confirmed by WASAPI across {quiet.TotalMinutes:F0}m of quiet idle"
+                            ? heldSilent - quiet >= TimeSpan.FromMinutes(1)
+                                ? $"silent audio-driver stream: held with nothing playing for {heldSilent.TotalMinutes:F0}m, {quiet.TotalMinutes:F0}m of it while you were away"
+                                : $"silent audio-driver stream confirmed by WASAPI across {quiet.TotalMinutes:F0}m of quiet idle"
                             : isRepeatedIdleRenewal && !isStuckDuration
                                 ? $"repeatedly renewed hold {renewals}x across {cumQuiet.TotalMinutes:F0}m of quiet idle"
                                 : $"{quiet.TotalMinutes:F0}m+ of complete system quiet";
@@ -2852,6 +2862,57 @@ public sealed partial class HeuristicAutoSleepEvaluator
     }
 
     private const string LegacyKernelCaller = "Legacy Kernel Caller";
+
+    private static readonly TimeSpan SilentAudioCutoff = TimeSpan.FromMinutes(10);
+    private static readonly TimeSpan SilentAudioMinAwayQuiet = TimeSpan.FromMinutes(3);
+
+    /// <summary>
+    /// Follows how long each audio-driver wakelock has been held with nothing playing. Any sound, or the wakelock
+    /// being released, starts it over.
+    /// </summary>
+    private void TrackSilentAudioHolds(IReadOnlyList<ExternalRequestInfo> systemRequests, SystemTelemetrySnapshot telemetry, double elapsedSec)
+    {
+        if (telemetry.ActiveAudioPlaybackApps.Count > 0)
+        {
+            _silentAudioHeldElapsed.Clear();
+            return;
+        }
+
+        var held = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var r in systemRequests)
+        {
+            if (!r.IsSilentAudioDriverRequest)
+            {
+                continue;
+            }
+            var key = GetCallerKey(r);
+            if (held.Add(key))
+            {
+                _silentAudioHeldElapsed[key] = (_silentAudioHeldElapsed.TryGetValue(key, out var t) ? t : TimeSpan.Zero)
+                                               + TimeSpan.FromSeconds(elapsedSec);
+            }
+        }
+        foreach (var stale in _silentAudioHeldElapsed.Keys.Where(k => !held.Contains(k)).ToList())
+        {
+            _silentAudioHeldElapsed.Remove(stale);
+        }
+    }
+
+    /// <summary>
+    /// A silent audio stream is judged stuck after 10 minutes of silence. Silence while you were still here counts,
+    /// so a stream that sat silent the whole time you were working is judged after a short away window (3 minutes).
+    /// </summary>
+    private TimeSpan SilentAudioCutoffAfterHeldSilent(string key, TimeSpan awayQuiet)
+    {
+        var heldSilent = _silentAudioHeldElapsed.TryGetValue(key, out var t) ? t : TimeSpan.Zero;
+        var silentBeforeAway = heldSilent - awayQuiet;
+        if (silentBeforeAway <= TimeSpan.Zero)
+        {
+            return SilentAudioCutoff;
+        }
+        var remaining = SilentAudioCutoff - silentBeforeAway;
+        return remaining > SilentAudioMinAwayQuiet ? remaining : SilentAudioMinAwayQuiet;
+    }
 
     private static bool IsAudioDriverRequest(ExternalRequestInfo r) =>
         r.CallerType == CallerType.Driver
