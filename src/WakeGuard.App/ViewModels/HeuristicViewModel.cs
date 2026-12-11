@@ -242,6 +242,7 @@ public sealed partial class HeuristicViewModel : ObservableObject
     [ObservableProperty] private bool _enableGameDetection = true;
     [ObservableProperty] private int _unattendedGameFallbackMinutes = 60;
     [ObservableProperty] private bool _endMediaLeftPlaying;
+    [ObservableProperty] private bool _adaptiveHibernate = true;
     [ObservableProperty] private int _mediaLeftPlayingMinutes = 120;
     [ObservableProperty] private int _gameAltTabGraceSeconds = 75;
     [ObservableProperty] private bool _respectActiveRdpSession = true;
@@ -333,6 +334,7 @@ public sealed partial class HeuristicViewModel : ObservableObject
     partial void OnEnableGameDetectionChanged(bool value) => Persist();
     partial void OnUnattendedGameFallbackMinutesChanged(int value) => Persist();
     partial void OnEndMediaLeftPlayingChanged(bool value) => Persist();
+    partial void OnAdaptiveHibernateChanged(bool value) => Persist();
     partial void OnMediaLeftPlayingMinutesChanged(int value) => Persist();
     partial void OnGameAltTabGraceSecondsChanged(int value) => Persist();
     partial void OnRespectActiveRdpSessionChanged(bool value) => Persist();
@@ -484,6 +486,7 @@ public sealed partial class HeuristicViewModel : ObservableObject
             EnableGameDetection = h.EnableGameDetection;
             UnattendedGameFallbackMinutes = Math.Clamp(h.UnattendedGameFallbackMinutes, 0, 480);
             EndMediaLeftPlaying = h.EndMediaLeftPlaying;
+            AdaptiveHibernate = h.AdaptiveHibernate;
             MediaLeftPlayingMinutes = Math.Clamp(h.MediaLeftPlayingMinutes, 30, 480);
             GameAltTabGraceSeconds = Math.Clamp(h.GameAltTabGraceSeconds, 0, 300);
             RespectActiveRdpSession = h.RespectActiveRdpSession;
@@ -534,6 +537,7 @@ public sealed partial class HeuristicViewModel : ObservableObject
             h.EnableGameDetection = EnableGameDetection;
             h.UnattendedGameFallbackMinutes = Math.Clamp(UnattendedGameFallbackMinutes, 0, 480);
             h.EndMediaLeftPlaying = EndMediaLeftPlaying;
+            h.AdaptiveHibernate = AdaptiveHibernate;
             h.MediaLeftPlayingMinutes = Math.Clamp(MediaLeftPlayingMinutes, 30, 480);
             h.GameAltTabGraceSeconds = Math.Clamp(GameAltTabGraceSeconds, 0, 300);
             h.RespectActiveRdpSession = RespectActiveRdpSession;

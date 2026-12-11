@@ -159,6 +159,17 @@ public sealed class HeuristicAutoSleepEvaluator
     private bool _mediaLeftPlayingNow;
     private bool _mediaCutoffAtSleep;
     private string? _departureApp;
+    private DateTimeOffset? _lastHibernateUtc;
+
+    /// <summary>
+    /// Whether this absence calls for hibernate rather than sleep (laptops: you'll probably be gone for hours), with the
+    /// reason. Recomputed on every evaluation; the coordinator uses it when the configured action is Sleep.
+    /// </summary>
+    public bool PreferHibernateNow { get; private set; }
+    public string? HibernateReason { get; private set; }
+
+    /// <summary>Median minutes until you're probably back from the current absence (null while present or unknown).</summary>
+    public double? ExpectedMinutesUntilBack { get; private set; }
     private string? _appInFrontAtSleep;
     private const double MinMediaCutoffMinutes = 45.0;
     // Up to a 4K stream (~25 Mbit/s): heavier traffic is a real download and still holds
@@ -229,6 +240,14 @@ public sealed class HeuristicAutoSleepEvaluator
         DateTimeOffset resumedUtc,
         HeuristicConfig? config = null)
     {
+        // Back within the hour of a hibernate: the slow resume wasn't worth it, so be more careful choosing it next time
+        if (_lastHibernateUtc is { } hibernatedAt && resumedUtc - hibernatedAt < TimeSpan.FromHours(1))
+        {
+            var caution = _tracker.AddHibernateCaution(resumedUtc);
+            _deferredAdaptationEvents.Add($"Resumed {(int)(resumedUtc - hibernatedAt).TotalMinutes}m after a hibernate: choosing hibernate more carefully from now on (caution {caution:0.#}).");
+        }
+        _lastHibernateUtc = null;
+
         var obsMinutes = Math.Clamp(config?.GhostWakeObservationMinutes ?? 4, 1, 15);
         var rawSource = string.IsNullOrWhiteSpace(wakeInfo?.WakeSource)
             ? "Unknown wake source"
@@ -273,8 +292,9 @@ public sealed class HeuristicAutoSleepEvaluator
     }
 
     /// <summary>Called right before Heuristic executes its sleep/hibernate action.</summary>
-    public void NoteSleepExecuted(DateTimeOffset nowUtc)
+    public void NoteSleepExecuted(DateTimeOffset nowUtc, bool hibernated = false)
     {
+        _lastHibernateUtc = hibernated ? nowUtc : null;
         _lastSleepExecutedUtc = nowUtc;
         _appsBusyAtSleep = RecentBusyApps(nowUtc);
         _signalsActiveAtSleep = RecentActiveSignals();
@@ -567,6 +587,33 @@ public sealed class HeuristicAutoSleepEvaluator
                     adaptationEvents.Add(learnedBreak.Summary + ".");
                 }
             }
+        }
+
+        // How long you'll probably be gone: on battery, a long absence means hibernate rather than sleep (plugged in,
+        // sleep costs nothing worth saving and resumes faster)
+        PreferHibernateNow = false;
+        HibernateReason = null;
+        ExpectedMinutesUntilBack = null;
+        var awayContextNow = telemetry.IsSessionLocked ? AwayContext.Locked : AwayContext.Normal;
+        if (combinedInputIdle >= HeuristicBaselineTracker.AwayStartIdle && config.EnableAdaptiveRoutineLearning)
+        {
+            const double hibernateAfterHours = 3.0;
+            var stay = _tracker.EstimateStayAway(absenceStartUtc, awayContextNow, combinedInputIdle.TotalMinutes, hibernateAfterHours * 60.0, _departureApp);
+            if (stay is { Confidence: >= 0.5 })
+            {
+                ExpectedMinutesUntilBack = stay.MedianRemainingMinutes;
+                var required = Math.Min(0.95, 0.7 + 0.1 * _tracker.GetHibernateCaution(nowUtc));
+                if (config.AdaptiveHibernate && telemetry.IsOnBattery && stay.Probability >= required)
+                {
+                    PreferHibernateNow = true;
+                    HibernateReason = $"you'll probably be away {hibernateAfterHours:0}h+ ({stay.Probability * 100:0}% around {stay.ContextLabel})";
+                }
+            }
+        }
+        if (config.AdaptiveHibernate && telemetry.IsOnBattery && lowBatteryOverride)
+        {
+            PreferHibernateNow = true;
+            HibernateReason = $"battery low ({telemetry.BatteryPercent}%): hibernate keeps your work safe if it runs out";
         }
 
         var appPatience = lowBatteryOverride ? 0.0 : _tracker.GetAppPatienceMinutes(_departureApp, nowUtc);

@@ -360,6 +360,12 @@ public sealed class HeuristicConfig
     /// (the learned length of your "media left playing" breaks once that is well known).
     /// </summary>
     public bool EndMediaLeftPlaying { get; set; } = false;
+
+    /// <summary>
+    /// On battery: when the action is Sleep and your breaks say you'll probably be gone 3h+, hibernate instead, so the
+    /// battery isn't drained. Learns to be more careful if you come back soon after.
+    /// </summary>
+    public bool AdaptiveHibernate { get; set; } = true;
     public int MediaLeftPlayingMinutes { get; set; } = 120;
 }
 

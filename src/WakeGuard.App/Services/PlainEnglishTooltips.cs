@@ -295,6 +295,9 @@ public static class PlainEnglishTooltips
     public const string UnattendedGameFallbackTooltip =
         "Prevents a paused or idle title-screen menu from keeping your PC awake overnight: after this many minutes of zero keyboard, mouse, or controller input with quiet disk and network I/O, WakeGuard ignores the game's static GPU/audio/display holds and begins a cancelable sleep countdown. Set to 0 to disable.";
 
+    public const string AdaptiveHibernateTooltip =
+        "Laptops and tablets: when the idle action is Sleep and what WakeGuard has learned about your breaks says you'll probably be gone for hours (3h+, e.g. overnight) while running on battery, it hibernates instead so the battery isn't drained while you're away. Also hibernates on low battery. Plugged in, it always sleeps (faster to resume, nothing to save). If you come back soon after a hibernate it becomes more careful about choosing it. Needs hibernate enabled in Windows; desktops always use plain Sleep.";
+
     public const string MediaLeftPlayingTooltip =
         "Off by default: audio or video always keeps your PC awake. Turn on to let sleep happen when media has been playing this long with no keyboard, mouse or controller input (autoplay left running, a stream nobody is watching). Once WakeGuard has seen enough of your own \"media left playing\" breaks it uses what it learned instead (never under 45 minutes), so if you often watch whole movies without touching anything it waits longer. Calls, remote sessions and Allowed apps still keep the PC awake.";
 

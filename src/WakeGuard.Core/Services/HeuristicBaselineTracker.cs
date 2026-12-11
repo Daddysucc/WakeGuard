@@ -217,6 +217,9 @@ public sealed class PendingAwayEpisode
             : WasLocked ? AwayContext.Locked : AwayContext.Normal;
 }
 
+/// <summary>How long an absence will probably go on: chance of lasting the asked-for extra time, and median time left.</summary>
+public sealed record StayAwayEstimate(double Probability, double MedianRemainingMinutes, double Confidence, string ContextLabel);
+
 public sealed record RecordedAway(DateTimeOffset StartUtc, TimeSpan Duration, AwayContext Context, string? App = null);
 
 /// <summary>
@@ -295,6 +298,10 @@ public sealed class HeuristicBaselineState
     public Dictionary<string, string> AwayRelearned { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
     public PendingAwayEpisode? PendingAway { get; set; }
+
+    /// <summary>Hibernates you came back from within the hour (fades): makes choosing hibernate more careful.</summary>
+    public double HibernateCaution { get; set; }
+    public DateTimeOffset HibernateCautionUpdatedUtc { get; set; }
 
     /// <summary>Extra minutes before "media left playing" counts, earned by objecting to such a sleep (fades).</summary>
     public double MediaPatienceMinutes { get; set; }
@@ -1476,6 +1483,64 @@ public sealed class HeuristicBaselineTracker
         }
 
         return (dist, episodes, label);
+    }
+
+    /// <summary>
+    /// How long you'll probably stay away, given you've been gone <paramref name="awaySoFarMinutes"/> already: the chance
+    /// the absence lasts at least <paramref name="moreMinutes"/> longer, and the median time until you're back. Null
+    /// when there is nothing to go on.
+    /// </summary>
+    public StayAwayEstimate? EstimateStayAway(
+        DateTimeOffset absenceStartUtc,
+        AwayContext context,
+        double awaySoFarMinutes,
+        double moreMinutes,
+        string? app = null)
+    {
+        var local = absenceStartUtc.ToLocalTime();
+        var (dist, episodes, label) = AwayDistribution(RoutineDay(local), local.Hour, context, AppKey(app) is { Length: > 0 } k ? k : null);
+        if (episodes <= 0)
+        {
+            return null;
+        }
+
+        var soFar = Math.Max(AwayBuckets.Edges[0], awaySoFarMinutes);
+        var sNow = Survival(dist, soFar);
+        if (sNow < 1e-6)
+        {
+            return null;
+        }
+
+        var probability = Math.Clamp(Survival(dist, soFar + moreMinutes) / sNow, 0.0, 1.0);
+        var median = AwayBuckets.MaxRecordedMinutes - soFar;
+        for (var m = 1.0; soFar + m <= AwayBuckets.MaxRecordedMinutes; m *= 1.05)
+        {
+            if (Survival(dist, soFar + m) / sNow <= 0.5)
+            {
+                median = m;
+                break;
+            }
+        }
+        var confidence = Math.Clamp(episodes * sNow / FullConfidenceAwayEpisodes, 0.0, 1.0);
+        return new StayAwayEstimate(probability, median, confidence, label);
+    }
+
+    public double GetHibernateCaution(DateTimeOffset nowUtc)
+    {
+        if (_state.HibernateCaution <= 0 || _state.HibernateCautionUpdatedUtc == default)
+        {
+            return 0.0;
+        }
+        return _state.HibernateCaution * Math.Exp(-Math.Max(0.0, (nowUtc - _state.HibernateCautionUpdatedUtc).TotalDays) / 30.0);
+    }
+
+    /// <summary>You were back soon after a hibernate (a slow resume you didn't need): be more careful choosing it.</summary>
+    public double AddHibernateCaution(DateTimeOffset nowUtc)
+    {
+        _state.HibernateCaution = Math.Min(3.0, GetHibernateCaution(nowUtc) + 1.0);
+        _state.HibernateCautionUpdatedUtc = nowUtc;
+        _state.LastSavedUtc = nowUtc;
+        return _state.HibernateCaution;
     }
 
     private const double AppAwayTrustEpisodes = 6.0;

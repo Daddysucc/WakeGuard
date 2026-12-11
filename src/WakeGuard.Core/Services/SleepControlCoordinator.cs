@@ -1513,6 +1513,16 @@ public sealed class SleepControlCoordinator : IDisposable
             // If Hibernate is configured but disabled in Windows (no hiberfil.sys), fall back safely to Sleep
             var effectiveAction = action;
             string? fallbackNote = null;
+            string adaptiveSuffix = string.Empty;
+            if (effectiveAction == PowerCompletionAction.Sleep
+                && Settings.Heuristic.AdaptiveHibernate
+                && _heuristicEvaluator.PreferHibernateNow
+                && _powerController.IsHibernateAvailable())
+            {
+                // Learned: a long absence on a laptop — hibernate so the battery isn't drained while you're gone
+                effectiveAction = PowerCompletionAction.Hibernate;
+                adaptiveSuffix = $" (adaptive: {_heuristicEvaluator.HibernateReason})";
+            }
             if (effectiveAction == PowerCompletionAction.Hibernate && !_powerController.IsHibernateAvailable())
             {
                 effectiveAction = PowerCompletionAction.Sleep;
@@ -1530,7 +1540,7 @@ public sealed class SleepControlCoordinator : IDisposable
             if (effectiveAction is PowerCompletionAction.Sleep or PowerCompletionAction.Hibernate)
             {
                 // Lets the evaluator tell, after resume, whether you came straight back (a premature sleep)
-                _heuristicEvaluator.NoteSleepExecuted(nowUtc);
+                _heuristicEvaluator.NoteSleepExecuted(nowUtc, hibernated: effectiveAction == PowerCompletionAction.Hibernate);
             }
             _configStore.SaveHeuristicBaseline(_baselineTracker.State, nowUtc);
 
@@ -1538,7 +1548,7 @@ public sealed class SleepControlCoordinator : IDisposable
             _lastCommandText = res.CommandText;
             AppendLog(
                 ChangeActionType.PowerActionExecuted,
-                target: $"Heuristic Auto-Sleep action: {effectiveAction}",
+                target: $"Heuristic Auto-Sleep action: {effectiveAction}{adaptiveSuffix}",
                 prev: "Heuristic",
                 next: effectiveAction.ToString(),
                 cmd: res.CommandText,

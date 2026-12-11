@@ -223,6 +223,12 @@
                                 ToolTip.Tip="Action triggered when Heuristic finishes its quiet observation and pre-sleep countdown." />
                         </StackPanel>
 
+                        <controls:SettingRowControl
+                            Title="Hibernate instead when you'll be gone for hours"
+                            Description="On battery: learned from your breaks (3h+ away)"
+                            IsChecked="{Binding AdaptiveHibernate}"
+                            ToggleToolTip="{x:Static svc:PlainEnglishTooltips.AdaptiveHibernateTooltip}" />
+
                         <Grid
                             ColumnDefinitions="*,Auto"
                             ColumnSpacing="12"
