@@ -31,12 +31,21 @@ public sealed class MediaLeftPlayingTests
     }
 
     [Fact]
-    public void Off_ByDefault_MediaHoldsIndefinitely()
+    public void On_ByDefault_ButOnlyAfterFourHours_AndOffHoldsIndefinitely()
     {
-        var (eval, _) = New();
         var cfg = new HeuristicConfig();
-        Assert.False(cfg.EndMediaLeftPlaying);
-        Assert.Equal(HeuristicPhase.ActiveUse, eval.Evaluate(cfg, Snap(400), T0.AddMinutes(400)).Phase);
+        Assert.True(cfg.EndMediaLeftPlaying);
+        Assert.Equal(240, cfg.MediaLeftPlayingMinutes);
+
+        var (eval, _) = New();
+        Assert.Equal(HeuristicPhase.ActiveUse, eval.Evaluate(cfg, Snap(200), T0.AddMinutes(200)).Phase); // a long film
+        var cut = eval.Evaluate(cfg, Snap(245, netKBps: 1500), T0.AddMinutes(245));
+        Assert.NotEqual(HeuristicPhase.ActiveUse, cut.Phase);
+        Assert.Contains("Media left playing", cut.GameStatusNote);
+
+        var (offEval, _) = New();
+        var off = new HeuristicConfig { EndMediaLeftPlaying = false };
+        Assert.Equal(HeuristicPhase.ActiveUse, offEval.Evaluate(off, Snap(400), T0.AddMinutes(400)).Phase);
     }
 
     [Fact]

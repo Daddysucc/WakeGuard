@@ -475,7 +475,7 @@
 
                         <controls:SettingRowControl
                             Title="Let sleep happen when media is left playing"
-                            Description="Off: audio or video always keeps the PC awake"
+                            Description="Autoplay or a stream nobody is watching won't keep it awake all night"
                             IsChecked="{Binding EndMediaLeftPlaying}"
                             ToggleToolTip="{x:Static svc:PlainEnglishTooltips.MediaLeftPlayingTooltip}" />
 

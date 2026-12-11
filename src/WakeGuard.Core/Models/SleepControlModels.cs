@@ -358,10 +358,11 @@ public sealed class HeuristicConfig
     public bool EnableAdaptiveRoutineLearning { get; set; } = true;
 
     /// <summary>
-    /// Opt-in: stop letting audio / video hold the PC awake once it has played this long with nobody touching the PC
-    /// (the learned length of your "media left playing" breaks once that is well known).
+    /// Stop letting audio / video hold the PC awake once it has played this long with nobody touching the PC
+    /// (the learned length of your "media left playing" breaks once that is well known). On by default, starting at
+    /// 4 hours so that films being watched aren't cut off before anything is learned.
     /// </summary>
-    public bool EndMediaLeftPlaying { get; set; } = false;
+    public bool EndMediaLeftPlaying { get; set; } = true;
 
     /// <summary>
     /// On battery: when the action is Sleep and your breaks say you'll probably be gone 3h+, hibernate instead, so the
@@ -374,7 +375,7 @@ public sealed class HeuristicConfig
     /// replayed and measured.
     /// </summary>
     public bool KeepDecisionLog { get; set; } = true;
-    public int MediaLeftPlayingMinutes { get; set; } = 120;
+    public int MediaLeftPlayingMinutes { get; set; } = 240;
 }
 
 public sealed class SleepControlSettings

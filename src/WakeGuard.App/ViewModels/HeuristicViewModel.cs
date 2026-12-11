@@ -241,10 +241,10 @@ public sealed partial class HeuristicViewModel : ObservableObject
 
     [ObservableProperty] private bool _enableGameDetection = true;
     [ObservableProperty] private int _unattendedGameFallbackMinutes = 60;
-    [ObservableProperty] private bool _endMediaLeftPlaying;
+    [ObservableProperty] private bool _endMediaLeftPlaying = true;
     [ObservableProperty] private bool _adaptiveHibernate = true;
     [ObservableProperty] private bool _keepDecisionLog = true;
-    [ObservableProperty] private int _mediaLeftPlayingMinutes = 120;
+    [ObservableProperty] private int _mediaLeftPlayingMinutes = 240;
     [ObservableProperty] private int _gameAltTabGraceSeconds = 75;
     [ObservableProperty] private bool _respectActiveRdpSession = true;
     [ObservableProperty] private int _rdpIdleFallbackMinutes = 0;
