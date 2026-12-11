@@ -207,6 +207,9 @@ public sealed class PendingAwayEpisode
     /// <summary>A call or remote session ran during the absence: the user may have been there without input.</summary>
     public bool HadPresenceHold { get; set; }
 
+    /// <summary>The app in front when you left (normalized), if known.</summary>
+    public string? ForegroundApp { get; set; }
+
     public AwayContext Context => StartedInGame
         ? AwayContext.GameOpen
         : HadMedia
@@ -214,7 +217,20 @@ public sealed class PendingAwayEpisode
             : WasLocked ? AwayContext.Locked : AwayContext.Normal;
 }
 
-public sealed record RecordedAway(DateTimeOffset StartUtc, TimeSpan Duration, AwayContext Context);
+public sealed record RecordedAway(DateTimeOffset StartUtc, TimeSpan Duration, AwayContext Context, string? App = null);
+
+/// <summary>
+/// What WakeGuard has learned about breaks taken with one app in front: how long they last (all hours pooled; the
+/// app's habits are what matter, e.g. a render left in front vs. a browser) and how much extra patience it has earned
+/// from sleeps you came straight back from.
+/// </summary>
+public sealed class AppHabitRecord
+{
+    public double[] AwayCounts { get; set; } = new double[AwayBuckets.Count];
+    public DateTimeOffset LastUpdatedUtc { get; set; }
+    public double PatienceMinutes { get; set; }
+    public DateTimeOffset PatienceUpdatedUtc { get; set; }
+}
 
 /// <summary>What WakeGuard has learned about whether you care when an app keeps working while you're away.</summary>
 public enum AppCareVerdict
@@ -288,6 +304,9 @@ public sealed class HeuristicBaselineState
     /// new Friday evening routine), which the pooled weekday layer would dilute.
     /// </summary>
     public List<HourlyUsageProfile> RecentDayOfWeekRoutines { get; set; } = [];
+
+    /// <summary>Per app in front when you left: break lengths and earned patience.</summary>
+    public Dictionary<string, AppHabitRecord> AppHabits { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public const double RecentDayOfWeekMemoryDays = 14.0;
 
     public void EnsureRoutinesNormalized()
@@ -298,6 +317,7 @@ public sealed class HeuristicBaselineState
         WeekdayRoutine.EnsureNormalized();
         WeekendRoutine ??= new HourlyUsageProfile();
         WeekendRoutine.EnsureNormalized();
+        AppHabits ??= new(StringComparer.OrdinalIgnoreCase);
         RecentDayOfWeekRoutines ??= [];
         while (RecentDayOfWeekRoutines.Count < 7)
         {
@@ -1217,7 +1237,8 @@ public sealed class HeuristicBaselineTracker
         bool isGameOpen,
         bool isMediaPlaying,
         bool presenceHold,
-        DateTimeOffset? ignoreInputBeforeUtc = null)
+        DateTimeOffset? ignoreInputBeforeUtc = null,
+        string? foregroundApp = null)
     {
         var lastInputUtc = nowUtc - inputIdle;
         var pending = _state.PendingAway;
@@ -1248,7 +1269,7 @@ public sealed class HeuristicBaselineTracker
                     return null;
                 }
 
-                var recorded = new RecordedAway(pending.StartUtc, duration, pending.Context);
+                var recorded = new RecordedAway(pending.StartUtc, duration, pending.Context, pending.ForegroundApp);
                 RecordAway(recorded, nowUtc);
                 return recorded;
             }
@@ -1272,7 +1293,8 @@ public sealed class HeuristicBaselineTracker
                 WasLocked = isLocked,
                 StartedInGame = isGameOpen,
                 HadMedia = isMediaPlaying,
-                HadPresenceHold = presenceHold
+                HadPresenceHold = presenceHold,
+                ForegroundApp = AppKey(foregroundApp) is { Length: > 0 } fg ? fg : null
             };
         }
 
@@ -1308,6 +1330,11 @@ public sealed class HeuristicBaselineTracker
         {
             ApplyRoutineDecayIfNeeded(routine, nowUtc);
             routine.AwayCountsFor(away.Context)[h * AwayBuckets.Count + bucket] += 1.0;
+        }
+        if (away.App is { Length: > 0 } app)
+        {
+            var rec = AppHabit(app, nowUtc);
+            rec.AwayCounts[bucket] += 1.0;
         }
         _state.LastSavedUtc = nowUtc;
     }
@@ -1378,7 +1405,7 @@ public sealed class HeuristicBaselineTracker
     /// Blended absence-length distribution for absences starting at <paramref name="hour"/> on <paramref name="day"/>
     /// in <paramref name="context"/>, plus how many such absences the all-days profile holds and which layer steers it.
     /// </summary>
-    private (double[] Distribution, double Episodes, string Label) AwayDistribution(DayOfWeek day, int hour, AwayContext context)
+    private (double[] Distribution, double Episodes, string Label) AwayDistribution(DayOfWeek day, int hour, AwayContext context, string? app = null)
     {
         var prev = (hour + 23) % 24;
         var next = (hour + 1) % 24;
@@ -1430,7 +1457,80 @@ public sealed class HeuristicBaselineTracker
             if (t >= 0.5) label = $"{layerLabel} {hour:00}:00";
         }
 
+        // The app you left in front: its own break habits, wherever in the day they happen
+        if (app is { Length: > 0 } && _state.AppHabits.TryGetValue(app, out var habit))
+        {
+            var n = habit.AwayCounts.Sum();
+            if (n > 0)
+            {
+                var t = Math.Clamp(n / AppAwayTrustEpisodes, 0.0, 1.0);
+                var layer = Normalize(habit.AwayCounts, n);
+                for (var i = 0; i < nb; i++) dist[i] = t * layer[i] + (1.0 - t) * dist[i];
+                episodes = Math.Max(episodes, n);
+                if (t >= 0.5) label = $"{label} with {app} in front";
+            }
+        }
+
         return (dist, episodes, label);
+    }
+
+    private const double AppAwayTrustEpisodes = 6.0;
+    private const double AppHabitMemoryDays = 30.0;
+    public const double AppPatienceStepMinutes = 2.0;
+    public const double MaxAppPatienceMinutes = 15.0;
+
+    /// <summary>The app's record with its break evidence aged to <paramref name="nowUtc"/>.</summary>
+    private AppHabitRecord AppHabit(string app, DateTimeOffset nowUtc)
+    {
+        _state.EnsureRoutinesNormalized();
+        if (!_state.AppHabits.TryGetValue(app, out var rec))
+        {
+            _state.AppHabits[app] = rec = new AppHabitRecord { LastUpdatedUtc = nowUtc };
+        }
+        if (rec.AwayCounts is null || rec.AwayCounts.Length != AwayBuckets.Count)
+        {
+            rec.AwayCounts = new double[AwayBuckets.Count];
+        }
+        if (rec.LastUpdatedUtc != default && nowUtc > rec.LastUpdatedUtc)
+        {
+            var f = Math.Exp(-(nowUtc - rec.LastUpdatedUtc).TotalDays / AppHabitMemoryDays);
+            for (var i = 0; i < rec.AwayCounts.Length; i++) rec.AwayCounts[i] *= f;
+        }
+        rec.LastUpdatedUtc = nowUtc;
+        _state.LastSavedUtc = nowUtc;
+        return rec;
+    }
+
+    /// <summary>Extra minutes to wait when <paramref name="app"/> was in front as you left (earned, fades over ~a month).</summary>
+    public double GetAppPatienceMinutes(string? app, DateTimeOffset nowUtc)
+    {
+        var key = AppKey(app);
+        if (key.Length == 0 || !_state.AppHabits.TryGetValue(key, out var rec) || rec.PatienceMinutes <= 0)
+        {
+            return 0.0;
+        }
+        var days = Math.Max(0.0, (nowUtc - rec.PatienceUpdatedUtc).TotalDays);
+        return rec.PatienceMinutes * Math.Exp(-days / AppHabitMemoryDays);
+    }
+
+    /// <summary>
+    /// Passive feedback about a sleep that happened with <paramref name="app"/> in front: you came straight back and
+    /// used the PC (too soon: more patience), or the sleep stood (a little less). Returns the new patience.
+    /// </summary>
+    public double RecordAppSleepOutcome(string? app, bool cameStraightBack, DateTimeOffset nowUtc)
+    {
+        var key = AppKey(app);
+        if (key.Length == 0)
+        {
+            return 0.0;
+        }
+        var current = GetAppPatienceMinutes(key, nowUtc);
+        var rec = AppHabit(key, nowUtc);
+        rec.PatienceMinutes = cameStraightBack
+            ? Math.Min(MaxAppPatienceMinutes, current + AppPatienceStepMinutes)
+            : Math.Max(0.0, current - AppPatienceStepMinutes * 0.25);
+        rec.PatienceUpdatedUtc = nowUtc;
+        return rec.PatienceMinutes;
     }
 
     private static double Survival(double[] dist, double minutes)
@@ -1462,10 +1562,11 @@ public sealed class HeuristicBaselineTracker
         double lookAheadMinutes,
         double returnProbability,
         double minMinutes,
-        double maxMinutes)
+        double maxMinutes,
+        string? app = null)
     {
         var local = absenceStartUtc.ToLocalTime();
-        var (dist, episodes, label) = AwayDistribution(RoutineDay(local), local.Hour, context);
+        var (dist, episodes, label) = AwayDistribution(RoutineDay(local), local.Hour, context, AppKey(app) is { Length: > 0 } k ? k : null);
         if (episodes <= 0)
         {
             return null;
@@ -1790,6 +1891,24 @@ public sealed class HeuristicBaselineTracker
         if (mediaPatience >= 1.0)
         {
             sb.AppendLine($"  Media left playing: waiting +{mediaPatience:0}m longer than usual (you objected to such sleeps; fades over ~a month)");
+        }
+        var nowForApps = DateTimeOffset.UtcNow;
+        var appHabits = _state.AppHabits
+            .Select(kv => (App: kv.Key, Rec: kv.Value, N: kv.Value.AwayCounts?.Sum() ?? 0.0, Patience: GetAppPatienceMinutes(kv.Key, nowForApps)))
+            .Where(x => x.N >= 3.0 || x.Patience >= 1.0)
+            .OrderByDescending(x => x.N)
+            .Take(10)
+            .ToList();
+        if (appHabits.Count > 0)
+        {
+            sb.AppendLine("  Breaks by app in front when you left (half back within / most back within · extra patience earned):");
+            foreach (var (app, rec, n, patience) in appHabits)
+            {
+                var stats = n >= 3.0
+                    ? $"~{Quantile(rec.AwayCounts.Select(c => c / n).ToArray(), 0.5):0}m / ~{Quantile(rec.AwayCounts.Select(c => c / n).ToArray(), 0.8):0}m ({n:0} breaks)"
+                    : "few breaks yet";
+                sb.AppendLine($"    {app}: {stats}{(patience >= 1.0 ? $" · +{patience:0.#}m" : string.Empty)}");
+            }
         }
         sb.AppendLine("  Apps working while you're away (evidence fades over ~30 days):");
         if (apps.Count == 0)

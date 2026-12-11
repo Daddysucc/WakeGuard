@@ -156,6 +156,8 @@ public sealed class HeuristicAutoSleepEvaluator
     private bool _mediaCutoffAnnounced;
     private bool _mediaLeftPlayingNow;
     private bool _mediaCutoffAtSleep;
+    private string? _departureApp;
+    private string? _appInFrontAtSleep;
     private const double MinMediaCutoffMinutes = 45.0;
     // Up to a 4K stream (~25 Mbit/s): heavier traffic is a real download and still holds
     private const double MaxMediaStreamKBps = 3500.0;
@@ -263,6 +265,7 @@ public sealed class HeuristicAutoSleepEvaluator
         if (_lastSleepExecutedUtc is { } mediaSleptAt && resumedUtc - mediaSleptAt > PrematureSleepWindow)
         {
             _mediaCutoffAtSleep = false;
+            CreditAppInFront(cameStraightBack: false, resumedUtc, _deferredAdaptationEvents);
         }
         _lastSleepExecutedUtc = null;
     }
@@ -274,6 +277,22 @@ public sealed class HeuristicAutoSleepEvaluator
         _appsBusyAtSleep = RecentBusyApps(nowUtc);
         _signalsActiveAtSleep = RecentActiveSignals();
         _mediaCutoffAtSleep = _mediaLeftPlayingNow;
+        _appInFrontAtSleep = _departureApp;
+    }
+
+    /// <summary>Passive per-app feedback once a sleep's outcome is known (no clicks needed: coming back is the signal).</summary>
+    private void CreditAppInFront(bool cameStraightBack, DateTimeOffset nowUtc, List<string> events)
+    {
+        if (_appInFrontAtSleep is not { Length: > 0 } app)
+        {
+            return;
+        }
+        var patience = _tracker.RecordAppSleepOutcome(app, cameStraightBack, nowUtc);
+        if (cameStraightBack)
+        {
+            events.Add($"You came straight back after a sleep with {app} in front: waiting {patience:0.#}m longer when you leave {app} in front.");
+        }
+        _appInFrontAtSleep = null;
     }
 
     private void ObjectToMediaCutoff(DateTimeOffset nowUtc, List<string> events)
@@ -527,10 +546,13 @@ public sealed class HeuristicAutoSleepEvaluator
         var learningBreaks = config.EnableAdaptiveRoutineLearning && !hasCustomQuiet && !lowBatteryOverride && !_ghostWakeFastSleepActive;
         var awayTuning = AwayTuning.TryGetValue(config.Sensitivity, out var at) ? at : AwayTuning[HeuristicSensitivity.Conservative];
         var absenceStartUtc = _tracker.State.PendingAway?.StartUtc ?? nowUtc - combinedInputIdle;
+        // The app in front as you left: its own break habits and earned patience steer the wait
+        _departureApp = _tracker.State.PendingAway?.ForegroundApp ?? HeuristicBaselineTracker.AppKey(telemetry.ForegroundAppName);
+        if (string.IsNullOrEmpty(_departureApp)) _departureApp = null;
         var breakMinMinutes = Math.Max(onBattery ? 3.0 : 4.0, baseQuietMinutes * 0.5);
         var breakMaxMinutes = Math.Max(breakMinMinutes + 1.0, baseQuietMinutes * 2.5);
         if (learningBreaks && !telemetry.IsSessionLocked
-            && _tracker.EstimateAwayTarget(absenceStartUtc, AwayContext.Normal, awayTuning.LookAhead, awayTuning.ReturnProbability, breakMinMinutes, breakMaxMinutes) is { } learnedBreak)
+            && _tracker.EstimateAwayTarget(absenceStartUtc, AwayContext.Normal, awayTuning.LookAhead, awayTuning.ReturnProbability, breakMinMinutes, breakMaxMinutes, _departureApp) is { } learnedBreak)
         {
             routineQuietMinutes = learnedBreak.Confidence * learnedBreak.TargetMinutes + (1.0 - learnedBreak.Confidence) * routineQuietMinutes;
             if (learnedBreak.Confidence >= 0.5)
@@ -545,7 +567,12 @@ public sealed class HeuristicAutoSleepEvaluator
             }
         }
 
-        var quietTargetMin = routineQuietMinutes + (lowBatteryOverride ? 0.0 : _sessionExtraPatienceMinutes);
+        var appPatience = lowBatteryOverride ? 0.0 : _tracker.GetAppPatienceMinutes(_departureApp, nowUtc);
+        var quietTargetMin = routineQuietMinutes + appPatience + (lowBatteryOverride ? 0.0 : _sessionExtraPatienceMinutes);
+        if (appPatience >= 1.0)
+        {
+            routineWindowNote = $"{routineWindowNote} (+{appPatience:0.#}m with {_departureApp} in front)".Trim();
+        }
         if (_postJobCooldownActive && !lowBatteryOverride)
         {
             quietTargetMin = Math.Min(quietTargetMin, Math.Max(onBattery ? 4.0 : 5.0, baseQuietMinutes * 0.5));
@@ -560,7 +587,7 @@ public sealed class HeuristicAutoSleepEvaluator
             // Conservative user who locks for a coffee isn't slept as fast as a Responsive one.
             var lockedCap = Math.Max(3.0, baseQuietMinutes * 0.5);
             if (learningBreaks
-                && _tracker.EstimateAwayTarget(absenceStartUtc, AwayContext.Locked, awayTuning.LookAhead, awayTuning.ReturnProbability, Math.Min(3.0, lockedCap), breakMaxMinutes) is { } learnedLock)
+                && _tracker.EstimateAwayTarget(absenceStartUtc, AwayContext.Locked, awayTuning.LookAhead, awayTuning.ReturnProbability, Math.Min(3.0, lockedCap), breakMaxMinutes, _departureApp) is { } learnedLock)
             {
                 // Your own locked breaks say how long "locked" means for you at this time; the fixed cap is the fallback.
                 var learnedLockedTarget = learnedLock.Confidence * learnedLock.TargetMinutes
@@ -1026,7 +1053,8 @@ public sealed class HeuristicAutoSleepEvaluator
             isGameOpen: game is not null,
             isMediaPlaying: hasNonGameAudio,
             presenceHold: callOrRemote,
-            ignoreInputBeforeUtc: _postWakeObs is { } pwo ? pwo.StartedUtc + WakeInputGrace : null);
+            ignoreInputBeforeUtc: _postWakeObs is { } pwo ? pwo.StartedUtc + WakeInputGrace : null,
+            foregroundApp: telemetry.ForegroundAppName);
         var allowUserWorkSample = nonDisplayVeto is not null && !isUnattendedGameFallback;
         var allowUnattendedWorkBase = anyNonExtWork && !isOsMaintenanceDampened && !isUnattendedGameFallback;
         if (allowUserWorkSample || (allowUnattendedWorkBase && (isMultiPrimaryWork || !_tracker.GetRecord(HeuristicBaselineTracker.KeyCpu).IsPruned)))
@@ -2398,6 +2426,7 @@ public sealed class HeuristicAutoSleepEvaluator
                 CreditSignals(_signalsActiveAtSleep, cared: false, nowUtc, adaptationEvents);
                 _signalsActiveAtSleep = [];
                 _mediaCutoffAtSleep = false;
+                CreditAppInFront(cameStraightBack: false, nowUtc, adaptationEvents);
             }
             else if (hasInput && lastInputUtc >= _prematureSleepResumedUtc + WakeInputGrace)
             {
@@ -2411,6 +2440,7 @@ public sealed class HeuristicAutoSleepEvaluator
                     ObjectToMediaCutoff(nowUtc, adaptationEvents);
                     _mediaCutoffAtSleep = false;
                 }
+                CreditAppInFront(cameStraightBack: true, nowUtc, adaptationEvents);
                 var asleepFor = _prematureSleepResumedUtc - _prematureSleepAtUtc;
                 _sessionExtraPatienceMinutes = Math.Min(MaxSessionPatienceMinutes, _sessionExtraPatienceMinutes + PrematureSleepPatienceMinutes);
                 _tracker.RecordRoutineCancelOrDelay(_prematureSleepAtUtc);
