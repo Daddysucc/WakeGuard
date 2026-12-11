@@ -16,6 +16,11 @@ internal sealed class StreamingHostSampler
 
     public string? ActiveHost => _activeHost;
 
+    /// <summary>Whether the last sample found any known streaming host running, streaming or not.</summary>
+    public bool AnyHostRunning => _anyHostRunning;
+
+    private volatile bool _anyHostRunning;
+
     public void Sample(DateTimeOffset nowUtc)
     {
         var elapsedSec = _previousUtc == DateTimeOffset.MinValue ? 0 : (nowUtc - _previousUtc).TotalSeconds;
@@ -59,6 +64,7 @@ internal sealed class StreamingHostSampler
             }
         }
 
+        _anyHostRunning = rates.Count > 0;
         _previous = current;
         _previousUtc = nowUtc;
         _activeHost = _detector.Update(rates, nowUtc);

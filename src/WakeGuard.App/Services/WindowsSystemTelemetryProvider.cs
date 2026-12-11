@@ -64,6 +64,9 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
     private readonly InputIdleFilter.XInputActivityTracker _xInputTracker = new();
     private bool _useFallbackXInputDll;
     private bool _xInputUnavailable;
+    // Asking an empty controller slot is far slower than reading a connected one, so empty slots are re-checked less often
+    private static readonly TimeSpan EmptyXInputSlotRecheck = TimeSpan.FromSeconds(3);
+    private readonly DateTimeOffset[] _xInputSlotNextProbeUtc = new DateTimeOffset[4];
 
     // Slow sources (WASAPI/COM audio, webcam registry scan, PDH counters, process enumeration) are refreshed
     // off the 1-second tick. If one of those OS calls stalls, the tick keeps using its last values instead of
@@ -169,6 +172,7 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
             _cachedGpuVideoDecodePercent = 0;
             _lastResourceSampleUtc = DateTimeOffset.MinValue;
             _xInputTracker.Reset();
+            Array.Clear(_xInputSlotNextProbeUtc);
         }
 
         var nowUtc = DateTimeOffset.UtcNow;
@@ -225,7 +229,10 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
 
         if (pollSystemResources)
         {
-            if (nowUtc - _lastResourceSampleUtc >= TimeSpan.FromSeconds(3)
+            // GPU/disk counters every 3 s while anything is busy; every 6 s while the PC is quiet
+            var resourcesQuiet = cpu < 8.0 && totalNetKBps < 100.0 && _cachedGpuPercent < 5.0 && _cachedDiskMBps < 1.0;
+            var resourceInterval = TimeSpan.FromSeconds(resourcesQuiet ? 6 : 3);
+            if (nowUtc - _lastResourceSampleUtc >= resourceInterval
                 && _resourceRefresher.TryStart(() => SampleSystemResources(nowUtc)))
             {
                 _lastResourceSampleUtc = nowUtc;
@@ -297,7 +304,9 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
         if (pollRemoteSession)
         {
             // Remote streaming hosts run all the time; a background sample measures whether one is actually streaming
-            if (nowUtc - _lastStreamingSampleUtc >= TimeSpan.FromSeconds(5)
+            // Every 5 s while a streaming host is running; with none running, only a slow check for one starting
+            var streamingInterval = TimeSpan.FromSeconds(_streamingSampler.AnyHostRunning ? 5 : 30);
+            if (nowUtc - _lastStreamingSampleUtc >= streamingInterval
                 && _streamingRefresher.TryStart(() => _streamingSampler.Sample(nowUtc)))
             {
                 _lastStreamingSampleUtc = nowUtc;
@@ -644,8 +653,17 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
         Span<InputIdleFilter.XInputActivityTracker.PadState?> slots = stackalloc InputIdleFilter.XInputActivityTracker.PadState?[4];
         for (uint idx = 0; idx < 4; idx++)
         {
-            if (TryGetXInputState(idx, out var state))
+            if (nowUtc < _xInputSlotNextProbeUtc[idx])
             {
+                continue; // Empty last time; reads as disconnected until the next re-check
+            }
+            if (!TryGetXInputState(idx, out var state))
+            {
+                _xInputSlotNextProbeUtc[idx] = nowUtc + EmptyXInputSlotRecheck;
+            }
+            else
+            {
+                _xInputSlotNextProbeUtc[idx] = DateTimeOffset.MinValue;
                 slots[(int)idx] = new InputIdleFilter.XInputActivityTracker.PadState(
                     state.DwPacketNumber,
                     state.Gamepad.WButtons,
