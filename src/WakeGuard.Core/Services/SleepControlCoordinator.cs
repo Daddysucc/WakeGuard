@@ -59,6 +59,13 @@ public sealed class SleepControlCoordinator : IDisposable
     private readonly HeuristicAutoSleepEvaluator _heuristicEvaluator;
     private readonly SemaphoreSlim _tickLock = new(1, 1);
 
+    // Settings are copy-on-write: the UI thread never mutates the live object, it swaps in an edited
+    // clone (UpdateSettings), so the background tick can read Settings without ever seeing a half-applied
+    // edit or a collection being modified under it. The few scalar writes the coordinator makes itself
+    // (mode switches, keep-awake timer) and every save take this gate so neither side's edit is lost.
+    private readonly object _settingsGate = new();
+    private volatile SleepControlSettings _settings;
+
     private (bool Sleep, bool Display, bool Shutdown)? _appliedHoldSignature;
     private Guid? _planBeforeAutoSleepSwitch;
     private string _lastCommandText = "None (Monitor Only)";
@@ -97,7 +104,7 @@ public sealed class SleepControlCoordinator : IDisposable
         _onChangeLogMutated = onChangeLogMutated;
 
         var now = initialNowUtc ?? DateTimeOffset.UtcNow;
-        Settings = _configStore.Load();
+        _settings = _configStore.Load();
         var loadedBaseline = _configStore.LoadHeuristicBaseline();
         var priorSavedUtc = loadedBaseline?.LastSavedUtc ?? default;
         _baselineTracker = new HeuristicBaselineTracker(loadedBaseline, now);
@@ -147,8 +154,8 @@ public sealed class SleepControlCoordinator : IDisposable
         }
         else if (Settings.Mode == SleepControlMode.KeepAwake)
         {
-            Settings.Mode = SleepControlMode.MonitorOnly;
-            _configStore.Save(Settings, now);
+            lock (_settingsGate) Settings.Mode = SleepControlMode.MonitorOnly;
+            SaveSettings(now);
         }
         else if (Settings.Mode == SleepControlMode.AutoSleep)
         {
@@ -161,7 +168,7 @@ public sealed class SleepControlCoordinator : IDisposable
         ReconcileMitigationsOnStartup(now);
     }
 
-    public SleepControlSettings Settings { get; }
+    public SleepControlSettings Settings => _settings;
     public SleepControlLiveState? LatestState { get; private set; }
     public bool IsKeepAwakeActive => Settings.Mode == SleepControlMode.KeepAwake;
     public bool IsHoldingWakeLock => Settings.Mode == SleepControlMode.KeepAwake || _isHeuristicHoldingAwake;
@@ -508,15 +515,18 @@ public sealed class SleepControlCoordinator : IDisposable
         DateTimeOffset? nowOverrideUtc = null)
     {
         var now = nowOverrideUtc ?? DateTimeOffset.UtcNow;
-        if (presetDurationMinutes is > 0)
+        lock (_settingsGate)
         {
-            Settings.KeepAwake.TimerEnabled = true;
-            Settings.KeepAwake.TimerKind = KeepAwakeTimerKind.Duration;
-            Settings.KeepAwake.TimerDurationMinutes = presetDurationMinutes.Value;
-        }
-        else if (presetDurationMinutes == 0)
-        {
-            Settings.KeepAwake.TimerEnabled = false;
+            if (presetDurationMinutes is > 0)
+            {
+                Settings.KeepAwake.TimerEnabled = true;
+                Settings.KeepAwake.TimerKind = KeepAwakeTimerKind.Duration;
+                Settings.KeepAwake.TimerDurationMinutes = presetDurationMinutes.Value;
+            }
+            else if (presetDurationMinutes == 0)
+            {
+                Settings.KeepAwake.TimerEnabled = false;
+            }
         }
 
         StartKeepAwakeInternal(
@@ -529,11 +539,14 @@ public sealed class SleepControlCoordinator : IDisposable
     public void ExtendKeepAwakeTimer(int addMinutes, DateTimeOffset? nowOverrideUtc = null)
     {
         var now = nowOverrideUtc ?? DateTimeOffset.UtcNow;
-        Settings.KeepAwake.TimerEnabled = true;
-        Settings.KeepAwake.TimerKind = KeepAwakeTimerKind.Duration;
-        Settings.KeepAwake.TimerDurationMinutes = Math.Max(1, Settings.KeepAwake.TimerDurationMinutes + addMinutes);
+        lock (_settingsGate)
+        {
+            Settings.KeepAwake.TimerEnabled = true;
+            Settings.KeepAwake.TimerKind = KeepAwakeTimerKind.Duration;
+            Settings.KeepAwake.TimerDurationMinutes = Math.Max(1, Settings.KeepAwake.TimerDurationMinutes + addMinutes);
+        }
         _keepAwakeEvaluator.ExtendTimer(TimeSpan.FromMinutes(addMinutes), now);
-        _configStore.Save(Settings, now);
+        SaveSettings(now);
     }
 
     public void DelayAutoSleep(int addMinutes, DateTimeOffset? nowOverrideUtc = null)
@@ -559,10 +572,16 @@ public sealed class SleepControlCoordinator : IDisposable
         DateTimeOffset? nowOverrideUtc = null)
     {
         var now = nowOverrideUtc ?? DateTimeOffset.UtcNow;
-        var before = SettingsChangeTracker.Flatten(Settings);
-        mutator(Settings);
-        _configStore.Save(Settings, now);
-        _settingsChanges.Record(before, SettingsChangeTracker.Flatten(Settings), now);
+        lock (_settingsGate)
+        {
+            var current = _settings;
+            var next = SleepControlConfigStore.Clone(current);
+            mutator(next);
+            var before = SettingsChangeTracker.Flatten(current);
+            _settings = next;
+            _configStore.Save(next, now);
+            _settingsChanges.Record(before, SettingsChangeTracker.Flatten(next), now);
+        }
 
         if (!Settings.Heuristic.EnableTemporarySystemMitigations)
         {
@@ -577,6 +596,15 @@ public sealed class SleepControlCoordinator : IDisposable
                 _keepAwakeEvaluator.Reset(now, Settings.KeepAwake);
             }
             EnsureHoldApplied();
+        }
+    }
+
+    /// <summary>Persists the current settings object; under the gate so a stale copy can never overwrite a newer one.</summary>
+    private void SaveSettings(DateTimeOffset nowUtc)
+    {
+        lock (_settingsGate)
+        {
+            _configStore.Save(_settings, nowUtc);
         }
     }
 
@@ -851,11 +879,11 @@ public sealed class SleepControlCoordinator : IDisposable
             DisarmHeuristicLog(nowUtc, initiator, "Switched to Keep Awake", null);
         }
 
-        Settings.Mode = SleepControlMode.KeepAwake;
+        lock (_settingsGate) Settings.Mode = SleepControlMode.KeepAwake;
         _appliedHoldSignature = null;
         _keepAwakeEvaluator.Reset(nowUtc, Settings.KeepAwake, presetDurationMinutes);
         var cmdResult = EnsureHoldApplied();
-        _configStore.Save(Settings, nowUtc);
+        SaveSettings(nowUtc);
 
         AppendLog(
             ChangeActionType.KeepAwakeStarted,
@@ -882,8 +910,8 @@ public sealed class SleepControlCoordinator : IDisposable
             RestoreAutoSleepPowerPlanIfNeeded(nowUtc, initiator);
         }
 
-        Settings.Mode = SleepControlMode.MonitorOnly;
-        _configStore.Save(Settings, nowUtc);
+        lock (_settingsGate) Settings.Mode = SleepControlMode.MonitorOnly;
+        SaveSettings(nowUtc);
 
         if (prevMode == SleepControlMode.KeepAwake)
         {
@@ -945,10 +973,10 @@ public sealed class SleepControlCoordinator : IDisposable
             DisarmHeuristicLog(nowUtc, initiator, "Disarmed Heuristic when switching to Auto-Sleep Guard", clearRes);
         }
 
-        Settings.Mode = SleepControlMode.AutoSleep;
+        lock (_settingsGate) Settings.Mode = SleepControlMode.AutoSleep;
         _planBeforeAutoSleepSwitch = _activePlanProvider()?.SchemeGuid;
         _autoSleepEvaluator.Reset(nowUtc);
-        _configStore.Save(Settings, nowUtc);
+        SaveSettings(nowUtc);
 
         AppendLog(
             ChangeActionType.AutoSleepArmed,
@@ -1000,9 +1028,9 @@ public sealed class SleepControlCoordinator : IDisposable
                 nowUtc: nowUtc);
         }
 
-        Settings.Mode = SleepControlMode.Heuristic;
+        lock (_settingsGate) Settings.Mode = SleepControlMode.Heuristic;
         _heuristicEvaluator.Reset(nowUtc);
-        _configStore.Save(Settings, nowUtc);
+        SaveSettings(nowUtc);
 
         AppendLog(
             ChangeActionType.HeuristicArmed,
@@ -1092,8 +1120,8 @@ public sealed class SleepControlCoordinator : IDisposable
             return;
         }
 
-        Settings.Mode = SleepControlMode.MonitorOnly;
-        _configStore.Save(Settings, nowUtc);
+        lock (_settingsGate) Settings.Mode = SleepControlMode.MonitorOnly;
+        SaveSettings(nowUtc);
 
         if (completion == PowerCompletionAction.MonitorOnly)
         {

@@ -85,6 +85,14 @@ public sealed class SleepControlConfigStore
         }
     }
 
+    /// <summary>
+    /// Deep copy via the same JSON shape used for persistence, so a clone carries exactly what a
+    /// save/load round-trip would.
+    /// </summary>
+    public static SleepControlSettings Clone(SleepControlSettings settings) =>
+        JsonSerializer.Deserialize<SleepControlSettings>(JsonSerializer.Serialize(settings, JsonOptions), JsonOptions)
+        ?? new SleepControlSettings();
+
     public void Save(SleepControlSettings settings, DateTimeOffset nowUtc)
     {
         var json = JsonSerializer.Serialize(settings, JsonOptions);

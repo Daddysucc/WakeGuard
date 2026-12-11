@@ -326,7 +326,7 @@ public sealed class MonitoringService : IDisposable
     private async Task RunLoopAsync(CancellationToken ct)
     {
         // Initial immediate poll
-        await ExecutePollOnceAsync(forceOverrideRefresh: true, ct).ConfigureAwait(false);
+        await SafePollAsync(forceOverrideRefresh: true, ct).ConfigureAwait(false);
 
         using var timer = new PeriodicTimer(TimeSpan.FromSeconds(_pollIntervalSeconds));
         _loopTimer = timer;
@@ -334,7 +334,7 @@ public sealed class MonitoringService : IDisposable
         {
             while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
             {
-                await ExecutePollOnceAsync(forceOverrideRefresh: false, ct).ConfigureAwait(false);
+                await SafePollAsync(forceOverrideRefresh: false, ct).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException)
@@ -344,6 +344,26 @@ public sealed class MonitoringService : IDisposable
         finally
         {
             _loopTimer = null;
+        }
+    }
+
+    /// <summary>
+    /// Loop-side guard: ExecutePollOnceAsync catches most failures, but its error path (and the
+    /// lock wait) can still throw; anything escaping here would end the polling loop for good.
+    /// </summary>
+    private async Task SafePollAsync(bool forceOverrideRefresh, CancellationToken ct)
+    {
+        try
+        {
+            await ExecutePollOnceAsync(forceOverrideRefresh, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            CrashLogger.LogException("MonitoringService.RunLoop", ex);
         }
     }
 

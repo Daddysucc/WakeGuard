@@ -65,11 +65,21 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
     private bool _useFallbackXInputDll;
     private bool _xInputUnavailable;
 
+    // Slow sources (WASAPI/COM audio, webcam registry scan, PDH counters, process enumeration) are refreshed
+    // off the 1-second tick. If one of those OS calls stalls, the tick keeps using its last values instead of
+    // blocking with it, so live readouts and sleep decisions never freeze behind a wedged Windows component.
+    private sealed record AudioCache(
+        IReadOnlyList<string> PlayingApps,
+        double MaxPeak,
+        IReadOnlyList<string> MicApps,
+        IReadOnlyList<string> WebcamApps);
+
+    private readonly BackgroundRefresher _audioRefresher = new("Audio/mic/webcam");
+    private readonly BackgroundRefresher _resourceRefresher = new("GPU/disk counters");
+    private readonly BackgroundRefresher _topCpuRefresher = new("Top CPU process");
+
     private DateTimeOffset _lastAudioSampleUtc = DateTimeOffset.MinValue;
-    private IReadOnlyList<string> _cachedAudioApps = [];
-    private double _cachedMaxAudioPeak;
-    private IReadOnlyList<string> _cachedMicApps = [];
-    private IReadOnlyList<string> _cachedWebcamApps = [];
+    private volatile AudioCache _audioCache = new([], 0, [], []);
 
     private DateTimeOffset _lastResourceSampleUtc = DateTimeOffset.MinValue;
     private double _cachedGpuPercent;
@@ -135,7 +145,7 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
             _hasNetBaseline = false;
             _hasCursorBaseline = false;
             _prevAdapterBytes.Clear();
-            _prevProcCpuMs.Clear();
+            _prevProcCpuMs = new(); // replaced, not cleared: a background top-CPU sample may be reading it
             _cachedTopCpuProcessName = null;
             _lastTopCpuSampleUtc = DateTimeOffset.MinValue;
             _pdhDiskHasBaseline = false;
@@ -169,16 +179,21 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
         IReadOnlyList<string> webcamApps = [];
         if (pollAudioPlayback)
         {
-            if (nowUtc - _lastAudioSampleUtc >= TimeSpan.FromSeconds(2))
+            if (nowUtc - _lastAudioSampleUtc >= TimeSpan.FromSeconds(2)
+                && _audioRefresher.TryStart(() =>
+                {
+                    var (playing, peak, mics) = SampleAudibleAudioAndMicApps();
+                    _audioCache = new AudioCache(playing, peak, mics, _webcamProvider.GetActiveWebcamApps());
+                }))
             {
-                (_cachedAudioApps, _cachedMaxAudioPeak, _cachedMicApps) = SampleAudibleAudioAndMicApps();
-                _cachedWebcamApps = _webcamProvider.GetActiveWebcamApps();
                 _lastAudioSampleUtc = nowUtc;
             }
-            audioApps = _cachedAudioApps;
-            maxPeak = _cachedMaxAudioPeak;
-            micApps = _cachedMicApps;
-            webcamApps = _cachedWebcamApps;
+
+            var audio = _audioCache;
+            audioApps = audio.PlayingApps;
+            maxPeak = audio.MaxPeak;
+            micApps = audio.MicApps;
+            webcamApps = audio.WebcamApps;
         }
 
         var (isFullscreen, fullscreenApp, foregroundApp, qunsText, isSessionLocked) = pollFullscreen
@@ -196,15 +211,19 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
 
         if (pollSystemResources)
         {
-            if (nowUtc - _lastResourceSampleUtc >= TimeSpan.FromSeconds(3))
+            if (nowUtc - _lastResourceSampleUtc >= TimeSpan.FromSeconds(3)
+                && _resourceRefresher.TryStart(() => SampleSystemResources(nowUtc)))
             {
-                SampleSystemResources(nowUtc);
                 _lastResourceSampleUtc = nowUtc;
             }
             if (cpu >= 8.0 && nowUtc - _lastTopCpuSampleUtc >= TimeSpan.FromSeconds(6))
             {
-                _cachedTopCpuProcessName = SampleTopCpuProcessName(nowUtc);
-                _lastTopCpuSampleUtc = nowUtc;
+                var previousSampleUtc = _lastTopCpuSampleUtc;
+                if (_topCpuRefresher.TryStart(() =>
+                        _cachedTopCpuProcessName = SampleTopCpuProcessName(nowUtc, previousSampleUtc)))
+                {
+                    _lastTopCpuSampleUtc = nowUtc;
+                }
             }
             else if (cpu < 5.0)
             {
@@ -929,10 +948,11 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
         }
     }
 
-    private string? SampleTopCpuProcessName(DateTimeOffset nowUtc)
+    private string? SampleTopCpuProcessName(DateTimeOffset nowUtc, DateTimeOffset previousSampleUtc)
     {
-        var isStaleBaseline = _lastTopCpuSampleUtc == DateTimeOffset.MinValue
-            || (nowUtc - _lastTopCpuSampleUtc) > TimeSpan.FromSeconds(20);
+        var isStaleBaseline = previousSampleUtc == DateTimeOffset.MinValue
+            || (nowUtc - previousSampleUtc) > TimeSpan.FromSeconds(20);
+        var prevProcCpuMs = _prevProcCpuMs;
         var current = new Dictionary<int, (string Name, double CpuMs)>();
         string? topName = null;
         double topDeltaMs = 0;
@@ -958,7 +978,7 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
                     current[p.Id] = (name, totalMs);
 
                     if (!isStaleBaseline
-                        && _prevProcCpuMs.TryGetValue(p.Id, out var prev)
+                        && prevProcCpuMs.TryGetValue(p.Id, out var prev)
                         && string.Equals(prev.Name, name, StringComparison.OrdinalIgnoreCase))
                     {
                         var deltaMs = totalMs - prev.CpuMs;
@@ -1237,9 +1257,80 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
         }
 
         _disposed = true;
+        if (_resourceRefresher.IsBusy)
+        {
+            // A PDH collect is still running on these handles; closing them under it is unsafe, and the
+            // process is shutting down anyway.
+            return;
+        }
+
         CloseQuery(ref _pdhDiskQuery, ref _pdhDiskCounter);
         CloseQuery(ref _pdhGpuQuery, ref _pdhGpuCounter);
         CloseQuery(ref _pdhGpuStagingQuery, ref _pdhGpuStagingCounter);
+    }
+
+    /// <summary>
+    /// Runs one slow sample at a time on the thread pool without ever blocking the caller. While a run is
+    /// still in flight no new one starts, so a wedged OS call costs one stuck worker rather than a frozen
+    /// tick or a pile-up of threads; a stall past 30 s is logged once, naming the source.
+    /// </summary>
+    private sealed class BackgroundRefresher(string name)
+    {
+        private static readonly TimeSpan StallThreshold = TimeSpan.FromSeconds(30);
+
+        private Task? _inflight;
+        private long _startedMs;
+        private bool _stallReported;
+        private bool _errorReported;
+
+        public bool IsBusy => _inflight is { IsCompleted: false };
+
+        public bool TryStart(Action work)
+        {
+            if (IsBusy)
+            {
+                ReportIfStalled();
+                return false;
+            }
+
+            if (_stallReported)
+            {
+                _stallReported = false;
+                CrashLogger.LogMessage("Telemetry.Watchdog", $"{name} sampling recovered after a stall.");
+            }
+
+            _startedMs = Environment.TickCount64;
+            _inflight = Task.Run(() =>
+            {
+                try
+                {
+                    work();
+                }
+                catch (Exception ex)
+                {
+                    if (!_errorReported)
+                    {
+                        _errorReported = true;
+                        CrashLogger.LogException($"Telemetry.{name}", ex);
+                    }
+                }
+            });
+            return true;
+        }
+
+        private void ReportIfStalled()
+        {
+            var runningFor = TimeSpan.FromMilliseconds(Environment.TickCount64 - _startedMs);
+            if (_stallReported || runningFor < StallThreshold)
+            {
+                return;
+            }
+
+            _stallReported = true;
+            CrashLogger.LogMessage(
+                "Telemetry.Watchdog",
+                $"{name} sampling has not returned for {runningFor.TotalSeconds:0}s; using its last values until it does.");
+        }
     }
 
     private const uint PdhFmtDouble = 0x00000200;

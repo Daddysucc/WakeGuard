@@ -561,4 +561,41 @@ public sealed class KeepAwakeAndAutoSleepTests
         Assert.Equal("True", entry.NewValue, ignoreCase: true);
         Assert.Equal(ChangeInitiator.User, entry.Initiator);
     }
+
+    [Fact]
+    public void Coordinator_UpdateSettings_SwapsInEditedCopy_AndKeepsOwnWrites()
+    {
+        using var db = new TempDatabaseFixture();
+        var configStore = new SleepControlConfigStore(db.Store);
+        var plan = new ActivePowerPlanInfo(PowerBroadcastConstants.SchemeBalanced, "Balanced", 600, 1800);
+        using var coord = new SleepControlCoordinator(
+            configStore,
+            db.Store,
+            new FakeTelemetryProvider(),
+            new FakePowerController(),
+            () => [],
+            () => plan,
+            _ => Task.FromResult(CountdownOutcome.Cancelled),
+            initialNowUtc: T0);
+
+        coord.StartKeepAwake(30, ChangeInitiator.User, nowOverrideUtc: T0);
+        var before = coord.Settings;
+
+        coord.UpdateSettings(s => s.GameFilters.Allowlist = ["game"], nowOverrideUtc: T0.AddSeconds(1));
+
+        // The object a background tick may still be reading is never mutated by a UI edit.
+        Assert.NotSame(before, coord.Settings);
+        Assert.Empty(before.GameFilters.Allowlist);
+        Assert.Equal(new List<string> { "game" }, coord.Settings.GameFilters.Allowlist);
+
+        // The coordinator's own earlier writes carry over into the swapped-in copy...
+        Assert.Equal(SleepControlMode.KeepAwake, coord.Settings.Mode);
+        Assert.Equal(30, coord.Settings.KeepAwake.TimerDurationMinutes);
+
+        // ...and later ones land on the current copy and are what gets persisted.
+        coord.ExtendKeepAwakeTimer(15, nowOverrideUtc: T0.AddSeconds(2));
+        var persisted = configStore.Load();
+        Assert.Equal(45, persisted.KeepAwake.TimerDurationMinutes);
+        Assert.Equal(new List<string> { "game" }, persisted.GameFilters.Allowlist);
+    }
 }

@@ -14,8 +14,14 @@ public sealed class SleepControlService : IDisposable
     private readonly SleepControlCoordinator _coordinator;
     private readonly ISystemTelemetryProvider _telemetry;
     private readonly CancellationTokenSource _cts = new();
+    private static readonly TimeSpan StallCheckInterval = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan StallThreshold = TimeSpan.FromSeconds(30);
+
     private Task? _loopTask;
     private bool _disposed;
+    private long _tickStartedMs;
+    private int _consecutiveTickFailures;
+    private volatile bool _stallReported;
 
     public SleepControlService(
         SleepControlConfigStore configStore,
@@ -83,14 +89,9 @@ public sealed class SleepControlService : IDisposable
 
     private async Task RunLoopAsync(CancellationToken ct)
     {
-        try
-        {
-            await TickAsync(DateTimeOffset.UtcNow).ConfigureAwait(false);
-        }
-        catch
-        {
-            // Keep background loop resilient on startup tick
-        }
+        using var watchdog = new Timer(_ => CheckForStalledTick(), null, StallCheckInterval, StallCheckInterval);
+
+        await SafeTickAsync("startup").ConfigureAwait(false);
 
         using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
         try
@@ -99,7 +100,7 @@ public sealed class SleepControlService : IDisposable
             {
                 if (!_coordinator.IsPromptOpen)
                 {
-                    await TickAsync(DateTimeOffset.UtcNow).ConfigureAwait(false);
+                    await SafeTickAsync("loop").ConfigureAwait(false);
                 }
             }
         }
@@ -109,8 +110,67 @@ public sealed class SleepControlService : IDisposable
         }
     }
 
+    /// <summary>
+    /// Runs one tick and never lets an exception escape: a single faulted tick must not end the
+    /// 1-second loop, or every live readout and auto-sleep decision freezes until restart.
+    /// </summary>
+    private async Task SafeTickAsync(string source, bool trackStall = true)
+    {
+        if (trackStall)
+        {
+            Interlocked.Exchange(ref _tickStartedMs, Environment.TickCount64);
+        }
+
+        try
+        {
+            await TickAsync(DateTimeOffset.UtcNow).ConfigureAwait(false);
+            _consecutiveTickFailures = 0;
+        }
+        catch (OperationCanceledException) when (_cts.IsCancellationRequested)
+        {
+            // Shutdown
+        }
+        catch (Exception ex)
+        {
+            var failures = ++_consecutiveTickFailures;
+            // Log the first few failures in a row, then only every 60th, to keep a persistent fault from flooding the log.
+            if (failures <= 3 || failures % 60 == 0)
+            {
+                CrashLogger.LogException($"SleepControlService.Tick ({source}, consecutive failure #{failures})", ex);
+            }
+        }
+        finally
+        {
+            if (trackStall)
+            {
+                Interlocked.Exchange(ref _tickStartedMs, 0);
+                _stallReported = false;
+            }
+        }
+    }
+
+    private void CheckForStalledTick()
+    {
+        var started = Interlocked.Read(ref _tickStartedMs);
+        if (started == 0 || _stallReported || _coordinator.IsPromptOpen)
+        {
+            return;
+        }
+
+        var runningFor = TimeSpan.FromMilliseconds(Environment.TickCount64 - started);
+        if (runningFor < StallThreshold)
+        {
+            return;
+        }
+
+        _stallReported = true;
+        CrashLogger.LogMessage(
+            "SleepControlService.Watchdog",
+            $"Sleep-control tick has not completed for {runningFor.TotalSeconds:0}s; live readouts are frozen until it returns.");
+    }
+
     private void ScheduleImmediateTick() =>
-        _ = Task.Run(() => TickAsync(DateTimeOffset.UtcNow));
+        _ = Task.Run(() => SafeTickAsync("immediate", trackStall: false));
 
     public void NotifySystemSuspending() =>
         _coordinator.NotifySystemSuspending();
