@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.6
+
+- What Heuristic learns from your reactions to sleeps now fades as it's meant to. When you cancel a sleep, or leave the PC asleep without objecting, WakeGuard adjusts how much it trusts CPU, GPU, network and disk activity. Those lessons were supposed to fade back to neutral over about two months, but a lesson only faded the next time that signal got new feedback. Now it fades steadily over time.
+- Credit and blame are now shared by how busy each signal actually was. Before, every signal that was busy around a sleep moved by the same amount. Now the busiest one moves by the full step and the others by a share that matches their activity, so a barely busy signal no longer counts the same as the one that was really working.
+
 ## 1.0.5
 
 - Apps now show by the name they give themselves, read from the program's own file: for example "Microsoft Edge" instead of "msedge", and "Visual Studio Code" instead of "Code". This works for any app on any PC. Before, names came from a short built-in list, and every other app showed by its program name.
