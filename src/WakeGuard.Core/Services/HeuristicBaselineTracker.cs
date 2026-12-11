@@ -178,6 +178,23 @@ public sealed class PendingAwayEpisode
 
 public sealed record RecordedAway(DateTimeOffset StartUtc, TimeSpan Duration, AwayContext Context);
 
+/// <summary>What WakeGuard has learned about whether you care when an app keeps working while you're away.</summary>
+public enum AppCareVerdict
+{
+    Unknown = 0,
+    /// <summary>You came back or cancelled when it was busy: its work holds the PC awake.</summary>
+    Protected = 1,
+    /// <summary>It has kept running through sleeps you never objected to: its work stops holding while you're away.</summary>
+    Background = 2
+}
+
+public sealed class AppCareRecord
+{
+    public double Care { get; set; }
+    public double Ignore { get; set; }
+    public DateTimeOffset LastUpdatedUtc { get; set; }
+}
+
 /// <summary>A learned wait before sleep for an absence, from how long absences like it usually last.</summary>
 public sealed record LearnedAwayTarget(
     double TargetMinutes,
@@ -199,6 +216,9 @@ public sealed class HeuristicBaselineState
     public List<HourlyUsageProfile> DayOfWeekRoutines { get; set; } = [];
 
     public PendingAwayEpisode? PendingAway { get; set; }
+
+    /// <summary>Per app (normalized process name): evidence that you care, or don't, when it works while you're away.</summary>
+    public Dictionary<string, AppCareRecord> AppCare { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
     public void EnsureRoutinesNormalized()
     {
@@ -306,6 +326,7 @@ public sealed class HeuristicBaselineTracker
         _state = initialState ?? CreateDefaultState(nowUtc ?? DateTimeOffset.UtcNow);
         _state.Signals.Remove("RamChurn");
         _state.EnsureRoutinesNormalized();
+        _state.AppCare = new Dictionary<string, AppCareRecord>(_state.AppCare ?? [], StringComparer.OrdinalIgnoreCase);
         EnsureAllSignalsPresent(nowUtc ?? DateTimeOffset.UtcNow);
     }
 
@@ -1219,6 +1240,81 @@ public sealed class HeuristicBaselineTracker
     }
 
     // ------------------------------------------------------------------------------------------------------------
+    // Apps: which background work you care about
+    // ------------------------------------------------------------------------------------------------------------
+
+    private const double AppCareMemoryDays = 30.0;
+    private const double ProtectedCareEvidence = 1.8; // ~2 objections, allowing for fade between them
+    private const double BackgroundIgnoreEvidence = 2.5; // ~5–6 unchallenged sleeps within a few weeks
+
+    /// <summary>"C:\Games\steam.exe", "process:Steam.exe" and "steam" all become "steam".</summary>
+    public static string AppKey(string? nameOrPath)
+    {
+        if (string.IsNullOrWhiteSpace(nameOrPath)) return string.Empty;
+        var s = nameOrPath.Trim().Trim('"');
+        var cut = s.LastIndexOfAny(['\\', '/', ':']);
+        if (cut >= 0) s = s[(cut + 1)..];
+        if (s.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) s = s[..^4];
+        return s.Trim().ToLowerInvariant();
+    }
+
+    private static void DecayAppRecord(AppCareRecord rec, DateTimeOffset nowUtc)
+    {
+        if (rec.LastUpdatedUtc != default && nowUtc > rec.LastUpdatedUtc)
+        {
+            var f = Math.Exp(-(nowUtc - rec.LastUpdatedUtc).TotalDays / AppCareMemoryDays);
+            rec.Care *= f;
+            rec.Ignore *= f;
+        }
+        rec.LastUpdatedUtc = nowUtc;
+    }
+
+    /// <summary>
+    /// Feedback about apps that were busy around a sleep decision. <paramref name="cared"/>: you came straight back or
+    /// cancelled (strong evidence). Otherwise the sleep went unchallenged (weaker evidence that their work didn't matter).
+    /// </summary>
+    public IReadOnlyList<string> RecordAppFeedback(IEnumerable<string> apps, bool cared, DateTimeOffset nowUtc)
+    {
+        var changed = new List<string>();
+        foreach (var app in apps.Select(AppKey).Where(a => a.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            if (!_state.AppCare.TryGetValue(app, out var rec))
+            {
+                rec = new AppCareRecord { LastUpdatedUtc = nowUtc };
+                _state.AppCare[app] = rec;
+            }
+
+            var before = Verdict(rec);
+            DecayAppRecord(rec, nowUtc);
+            if (cared) rec.Care += 1.0;
+            else rec.Ignore += 0.5;
+            if (Verdict(rec) != before) changed.Add(app);
+        }
+        _state.LastSavedUtc = nowUtc;
+        return changed;
+    }
+
+    public AppCareVerdict GetAppCare(string? nameOrPath)
+    {
+        var key = AppKey(nameOrPath);
+        return key.Length > 0 && _state.AppCare.TryGetValue(key, out var rec) ? Verdict(rec) : AppCareVerdict.Unknown;
+    }
+
+    private static AppCareVerdict Verdict(AppCareRecord rec) =>
+        rec.Care >= ProtectedCareEvidence && rec.Care >= 2.0 * rec.Ignore
+            ? AppCareVerdict.Protected
+            : rec.Ignore >= BackgroundIgnoreEvidence && rec.Care < 0.5
+                ? AppCareVerdict.Background
+                : AppCareVerdict.Unknown;
+
+    public static string DescribeAppCare(string app, AppCareVerdict verdict) => verdict switch
+    {
+        AppCareVerdict.Protected => $"Learned that you care about {app} working: it now holds the PC awake",
+        AppCareVerdict.Background => $"Learned that {app} working in the background doesn't matter to you: it no longer holds the PC while you're away",
+        _ => $"No longer sure about {app}: back to judging it like any other app"
+    };
+
+    // ------------------------------------------------------------------------------------------------------------
     // Human-readable report of everything learned (technical details)
     // ------------------------------------------------------------------------------------------------------------
 
@@ -1276,6 +1372,27 @@ public sealed class HeuristicBaselineTracker
         if (!any)
         {
             sb.AppendLine("    none recorded yet (a break starts after 2m without input)");
+        }
+
+        var apps = _state.AppCare
+            .Select(kv => (App: kv.Key, Rec: kv.Value, Verdict: Verdict(kv.Value)))
+            .Where(x => x.Rec.Care + x.Rec.Ignore >= 0.5)
+            .OrderBy(x => x.App, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        sb.AppendLine("  Apps working while you're away (evidence fades over ~30 days):");
+        if (apps.Count == 0)
+        {
+            sb.AppendLine("    nothing learned yet");
+        }
+        foreach (var (app, rec, verdict) in apps)
+        {
+            var label = verdict switch
+            {
+                AppCareVerdict.Protected => "you care — holds awake",
+                AppCareVerdict.Background => "background — ignored while away",
+                _ => "undecided"
+            };
+            sb.AppendLine($"    {app,-24} {label,-32} (came back/cancelled {rec.Care:0.#} · slept fine {rec.Ignore * 2:0.#})");
         }
 
         if (_state.PendingAway is { } pending)

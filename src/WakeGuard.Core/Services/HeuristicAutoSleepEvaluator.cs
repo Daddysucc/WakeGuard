@@ -138,6 +138,15 @@ public sealed class HeuristicAutoSleepEvaluator
     private bool _osMaintenanceDampenedLogged;
     private LearnedRoutineBand? _lastLoggedRoutineBand;
     private int? _lastLoggedAwayTargetMinutes;
+
+    // Apps seen working recently (top CPU process, wakelock owners) and those busy when Heuristic last slept the PC.
+    // The latter survive Reset so the outcome of that sleep (came straight back, or not) can be credited to them.
+    private static readonly TimeSpan BusyAppWindow = TimeSpan.FromMinutes(15);
+    private static readonly TimeSpan BackgroundAppGrace = TimeSpan.FromMinutes(5);
+    private readonly Dictionary<string, DateTimeOffset> _recentBusyApps = new(StringComparer.OrdinalIgnoreCase);
+    private List<string> _appsBusyAtSleep = [];
+    private TimeSpan _backgroundAppHoldElapsed = TimeSpan.Zero;
+    private readonly List<string> _deferredAdaptationEvents = [];
     private TimeSpan _nonGameFullscreenQuietElapsed = TimeSpan.Zero;
     private TimeSpan _silentCaptureQuietElapsed = TimeSpan.Zero;
     private PostWakeObservationWindow? _postWakeObs;
@@ -228,6 +237,12 @@ public sealed class HeuristicAutoSleepEvaluator
             _prematureSleepResumedUtc = resumedUtc;
             _prematureSleepCheckUntilUtc = resumedUtc + TimeSpan.FromMinutes(2);
         }
+        else if (_lastSleepExecutedUtc is not null && _appsBusyAtSleep.Count > 0)
+        {
+            // Slept for a good while with these apps working and nobody objected: weak evidence their work didn't matter
+            CreditApps(_appsBusyAtSleep, cared: false, resumedUtc, _deferredAdaptationEvents);
+            _appsBusyAtSleep = [];
+        }
         _lastSleepExecutedUtc = null;
     }
 
@@ -235,6 +250,18 @@ public sealed class HeuristicAutoSleepEvaluator
     public void NoteSleepExecuted(DateTimeOffset nowUtc)
     {
         _lastSleepExecutedUtc = nowUtc;
+        _appsBusyAtSleep = RecentBusyApps(nowUtc);
+    }
+
+    private List<string> RecentBusyApps(DateTimeOffset nowUtc) =>
+        _recentBusyApps.Where(kv => nowUtc - kv.Value <= BusyAppWindow).Select(kv => kv.Key).ToList();
+
+    private void CreditApps(IEnumerable<string> apps, bool cared, DateTimeOffset nowUtc, List<string> events)
+    {
+        foreach (var app in _tracker.RecordAppFeedback(apps.Where(a => !IsKeyAlwaysAllowed(a)), cared, nowUtc))
+        {
+            events.Add(HeuristicBaselineTracker.DescribeAppCare(app, _tracker.GetAppCare(app)) + ".");
+        }
     }
 
     /// <summary>
@@ -359,6 +386,7 @@ public sealed class HeuristicAutoSleepEvaluator
         _nonGameFullscreenQuietElapsed = TimeSpan.Zero;
         _silentCaptureQuietElapsed = TimeSpan.Zero;
         _tracker.RecordRoutineCancelOrDelay(nowUtc);
+        CreditApps(RecentBusyApps(nowUtc), cared: true, nowUtc, _deferredAdaptationEvents);
     }
 
     public void RecordDisplayOnlyActionCompleted(TimeSpan cooldown, DateTimeOffset nowUtc)
@@ -382,7 +410,8 @@ public sealed class HeuristicAutoSleepEvaluator
         SystemTelemetrySnapshot telemetry,
         DateTimeOffset nowUtc)
     {
-        var adaptationEvents = new List<string>();
+        var adaptationEvents = new List<string>(_deferredAdaptationEvents);
+        _deferredAdaptationEvents.Clear();
         var mitigationEvents = new List<HeuristicMitigationEvent>();
         var profile = Profiles.TryGetValue(config.Sensitivity, out var p) ? p : Profiles[HeuristicSensitivity.Conservative];
 
@@ -718,6 +747,54 @@ public sealed class HeuristicAutoSleepEvaluator
         {
             _osMaintenanceHoldElapsed = TimeSpan.Zero;
             _osMaintenanceDampenedLogged = false;
+        }
+
+        // Learned per-app care: which apps working while you're away you care about. Explicit Allowed choices win.
+        var topApp = HeuristicBaselineTracker.AppKey(telemetry.TopCpuProcessName);
+        if (topApp.Length > 0 && cpuScore.ActivityScore > 0)
+        {
+            _recentBusyApps[topApp] = nowUtc;
+        }
+        foreach (var r in extRequests)
+        {
+            if (r.CallerType == CallerType.Process && !IsRequestExplicitlyAllowed(r))
+            {
+                var app = HeuristicBaselineTracker.AppKey(r.CallerName);
+                if (app.Length > 0) _recentBusyApps[app] = nowUtc;
+            }
+        }
+        foreach (var stale in _recentBusyApps.Where(kv => nowUtc - kv.Value > BusyAppWindow).Select(kv => kv.Key).ToList())
+        {
+            _recentBusyApps.Remove(stale);
+        }
+
+        var topAppCare = config.EnableAdaptiveRoutineLearning && topApp.Length > 0 && cpuScore.ActivityScore > 0 && !isOsMaintenanceDampened
+            ? _tracker.GetAppCare(topApp)
+            : AppCareVerdict.Unknown;
+        if (topAppCare == AppCareVerdict.Protected)
+        {
+            cpuScore = cpuScore with
+            {
+                EffectiveContribution = Math.Max(cpuScore.EffectiveContribution, Math.Round(profile.HoldThreshold / 0.85 + 0.05, 2)),
+                ReasonText = $"{cpuScore.ReasonText} · {telemetry.TopCpuProcessName} (learned: you care when it works)"
+            };
+        }
+        if (topAppCare == AppCareVerdict.Background && combinedInputIdle >= TimeSpan.FromMinutes(5))
+        {
+            _backgroundAppHoldElapsed += TimeSpan.FromSeconds(elapsedSec);
+            if (_backgroundAppHoldElapsed >= BackgroundAppGrace)
+            {
+                var bgLabel = $"{telemetry.TopCpuProcessName} working in the background (learned: doesn't matter while you're away)";
+                cpuScore = cpuScore with { ActivityScore = 0, EffectiveContribution = 0, IsRelativeSurge = false, ReasonText = bgLabel };
+                if (diskScore.Status != SignalReliabilityStatus.Unavailable)
+                {
+                    diskScore = diskScore with { ActivityScore = 0, EffectiveContribution = 0, IsRelativeSurge = false, ReasonText = bgLabel };
+                }
+            }
+        }
+        else
+        {
+            _backgroundAppHoldElapsed = TimeSpan.Zero;
         }
 
         signalScores.Add(cpuScore);
@@ -2112,6 +2189,17 @@ public sealed class HeuristicAutoSleepEvaluator
     /// </summary>
     private TimeSpan AdjustCutoffForHistory(string key, TimeSpan baseCutoff, DateTimeOffset nowUtc)
     {
+        var learned = AdjustCutoffForWakelockHistory(key, baseCutoff, nowUtc);
+        return _tracker.GetAppCare(key) switch
+        {
+            AppCareVerdict.Protected => TimeSpan.FromMinutes(Math.Min(learned.TotalMinutes * 2.0, 240.0)),
+            AppCareVerdict.Background => TimeSpan.FromMinutes(Math.Max(10.0, learned.TotalMinutes * 0.5)),
+            _ => learned
+        };
+    }
+
+    private TimeSpan AdjustCutoffForWakelockHistory(string key, TimeSpan baseCutoff, DateTimeOffset nowUtc)
+    {
         if (!_mitigationState.WakelockHistory.TryGetValue(key, out var h))
         {
             return baseCutoff;
@@ -2177,10 +2265,15 @@ public sealed class HeuristicAutoSleepEvaluator
             if (nowUtc > checkUntil)
             {
                 _prematureSleepCheckUntilUtc = null;
+                // A quick wake without you at the PC (e.g. a wake timer): the sleep itself stood unchallenged
+                CreditApps(_appsBusyAtSleep, cared: false, nowUtc, adaptationEvents);
+                _appsBusyAtSleep = [];
             }
             else if (hasInput && lastInputUtc >= _prematureSleepResumedUtc + WakeInputGrace)
             {
                 _prematureSleepCheckUntilUtc = null;
+                CreditApps(_appsBusyAtSleep, cared: true, nowUtc, adaptationEvents);
+                _appsBusyAtSleep = [];
                 var asleepFor = _prematureSleepResumedUtc - _prematureSleepAtUtc;
                 _sessionExtraPatienceMinutes = Math.Min(MaxSessionPatienceMinutes, _sessionExtraPatienceMinutes + PrematureSleepPatienceMinutes);
                 _tracker.RecordRoutineCancelOrDelay(_prematureSleepAtUtc);
