@@ -502,7 +502,12 @@ public sealed record HeuristicEvaluationResult(
     bool IsPostJobCooldownActive = false,
     bool IsOsMaintenanceDampened = false,
     string ActivityContextLabel = "Quiet Idle",
-    bool IsLearningQuietBaselineNow = false);
+    bool IsLearningQuietBaselineNow = false,
+    // Per wakelock (keyed by its canonical key): a readable name and what's happening to it, for the dashboard
+    IReadOnlyDictionary<string, WakelockNote>? WakelockNotes = null);
+
+/// <summary>A wakelock described for people: its readable name, a one-line summary, and the full explanation.</summary>
+public sealed record WakelockNote(string Name, string Summary, string Full);
 
 public sealed record RuleEvaluationDetail(
     string RuleName,

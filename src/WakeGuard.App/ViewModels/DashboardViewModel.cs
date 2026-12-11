@@ -25,6 +25,8 @@ public sealed class ActiveRequestRowViewModel : ActiveRequestRowViewModelLike
         _ => CallerTypeText
     };
     public required string DisplayName { get; init; }
+    /// <summary>The name Windows overrides are keyed on (DisplayName may be friendlier).</summary>
+    public string? OverrideName { get; init; }
     public required string RawCallerName { get; init; }
     public required string CanonicalKey { get; init; }
     public required PowerRequestTypeFlags RequestFlags { get; init; }
@@ -35,6 +37,8 @@ public sealed class ActiveRequestRowViewModel : ActiveRequestRowViewModelLike
         : RequestTypesText.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
     public required string RequestTypesToolTip { get; init; }
     public required string ReasonText { get; init; }
+    /// <summary>The full explanation behind <see cref="ReasonText"/> (what it is, what it keeps on, what's happening).</summary>
+    public string? ReasonToolTip { get; init; }
     public string? AudioAttributionText { get; init; }
     public AudioDriverAttribution? AudioAttribution { get; init; }
     public bool HasAudioAttribution => !string.IsNullOrWhiteSpace(AudioAttributionText);
@@ -118,6 +122,13 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
     }
 
     public ObservableCollection<ActiveRequestRowViewModel> ActiveRequests { get; } = [];
+
+    /// <summary>What's happening right now, in plain words: who or what keeps the PC awake, what no longer counts, when it sleeps.</summary>
+    public ObservableCollection<StatusItem> WhatsHappening { get; } = [];
+    public bool HasWhatsHappening => WhatsHappening.Count > 0;
+
+    private SleepControlLiveState? _latestLive;
+    private string _ownHoldReason = "keeping the PC awake on purpose";
 
     [ObservableProperty] private string _statusBannerText = "Initializing WakeGuard...";
     [ObservableProperty] private string _statusSubtext = "Running initial Windows power request inspection";
@@ -386,7 +397,14 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
         }
 
         CurrentMode = live.Mode;
+        _latestLive = live;
         UpdateHeadline(live);
+        if (_latest is { } poll)
+        {
+            // Re-describe the request rows with what the latest evaluation knows about each of them
+            SyncActiveRequestRows(poll.Evaluation);
+            OnPropertyChanged(nameof(HasActiveRequests));
+        }
         ManualOverrideNotice = UiRuntimePolicy.GetManualOverridePrecedenceNotice(live.Mode);
 
         if (live.Mode == SleepControlMode.KeepAwake)
@@ -416,33 +434,140 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
             _ => "Monitor only"
         };
 
+        var items = new List<StatusItem>();
         switch (live.Mode)
         {
             case SleepControlMode.Heuristic when live.HeuristicEval is { } h:
-                HeadlineText = h.Phase switch
-                {
-                    HeuristicPhase.ActiveUse => "In use",
-                    HeuristicPhase.BackgroundWork => "Working",
-                    HeuristicPhase.QuietObservation => "Quiet",
-                    HeuristicPhase.DisplayDimmed => "Display off",
-                    HeuristicPhase.PreSleepCountdown => "Sleeping soon",
-                    _ => "Standing by"
-                };
-                HeadlineDetailText = h.PlainEnglishSummary;
+                var narrated = HeuristicStatusNarrator.Narrate(h, live.Telemetry);
+                HeadlineText = narrated.Headline;
+                HeadlineDetailText = narrated.Detail;
+                items.AddRange(narrated.Items);
+                _ownHoldReason = $"keeping the PC awake on purpose: {narrated.Detail}";
                 break;
             case SleepControlMode.KeepAwake:
                 HeadlineText = "Kept awake";
                 HeadlineDetailText = live.KeepAwakeEval?.SummaryStatusText ?? "WakeGuard is keeping the PC awake.";
+                if (live.KeepAwakeEval is { } ka)
+                {
+                    items.Add(new StatusItem("Keep Awake", ka.SummaryStatusText, ka.HoldingExplanationText, true));
+                    if (ka.RemainingTimer is { } left)
+                    {
+                        items.Add(new StatusItem("Timer", $"{HeuristicStatusNarrator.Duration(left)} left, then the PC can sleep again", null, true));
+                    }
+                    foreach (var rule in ka.RuleDetails.Where(r => r.IsEnabled))
+                    {
+                        items.Add(new StatusItem(
+                            rule.RuleName,
+                            $"{rule.CurrentReadingText} (releases at {rule.ThresholdText}) · {rule.HoldingReasonText}",
+                            string.IsNullOrWhiteSpace(rule.SustainProgressText) ? null : rule.SustainProgressText,
+                            !rule.IsSatisfied));
+                    }
+                }
+                _ownHoldReason = "Keep Awake is on, so WakeGuard keeps the PC awake";
                 break;
             case SleepControlMode.AutoSleep:
                 HeadlineText = "Guarding";
                 HeadlineDetailText = live.AutoSleepEval?.SummaryStatusText ?? "Auto-Sleep Guard is watching for idle time.";
+                if (live.AutoSleepEval is { } a)
+                {
+                    if (!string.IsNullOrWhiteSpace(a.SuppressedByReason))
+                    {
+                        items.Add(new StatusItem("Holding", $"Not counting idle time: {a.SuppressedByReason}", null, true));
+                    }
+                    items.Add(new StatusItem("Idle input", a.EffectiveInputSourceText, null, false));
+                    var timing = string.Join(" · ", new[]
+                    {
+                        a.DisplayRemaining is { } dr ? $"screen off in {HeuristicStatusNarrator.Duration(dr)}" : null,
+                        a.SleepRemaining is { } sr ? $"sleep in {HeuristicStatusNarrator.Duration(sr)}" : null,
+                    }.Where(x => x is not null));
+                    if (timing.Length > 0)
+                    {
+                        items.Add(new StatusItem("Sleep", char.ToUpperInvariant(timing[0]) + timing[1..], null, false));
+                    }
+                    if (!string.IsNullOrWhiteSpace(a.GameStatusNote)) items.Add(new StatusItem("Game", a.GameStatusNote, null, true));
+                    if (!string.IsNullOrWhiteSpace(a.RdpStatusNote)) items.Add(new StatusItem("Remote", a.RdpStatusNote, null, true));
+                    if (!string.IsNullOrWhiteSpace(a.PowerPlanConflictNote)) items.Add(new StatusItem("Windows timer", a.PowerPlanConflictNote, null, false));
+                }
+                _ownHoldReason = "Auto-Sleep Guard is holding the PC awake while something above is in use";
                 break;
             case SleepControlMode.MonitorOnly:
                 HeadlineText = "Watching";
                 HeadlineDetailText = "WakeGuard logs what keeps the PC awake but leaves sleep to Windows.";
+                items.Add(new StatusItem("Windows", $"Windows' own timers decide when to sleep ({PlanChipText})", null, false));
+                if (_latest is { } snap && snap.Evaluation.EvaluatedRequests.Any(r => r.Classification == RequestClassification.Blocking))
+                {
+                    var names = snap.Evaluation.EvaluatedRequests
+                        .Where(r => r.Classification == RequestClassification.Blocking)
+                        .Select(r => HeuristicAutoSleepEvaluator.FriendlyRequestName(new ExternalRequestInfo(r.Identity.CanonicalName, PowerRequestTypeFlags.System, false, r.Identity.CallerType, r.Identity.CanonicalKey, r.Request.RawCallerName, r.Request.Reason)))
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .ToList();
+                    items.Add(new StatusItem("Blocked", $"Windows can't sleep while {string.Join(", ", names.Take(3))}{(names.Count > 3 ? $" +{names.Count - 3}" : string.Empty)} {(names.Count == 1 ? "asks" : "ask")} it to stay awake (listed below)", null, true));
+                }
+                _ownHoldReason = "keeping the PC awake on purpose";
                 break;
         }
+        SyncStatusItems(items);
+    }
+
+    /// <summary>Updates the list in place (same titles in the same order) so open tooltips survive the 1 s refresh.</summary>
+    private void SyncStatusItems(IReadOnlyList<StatusItem> items)
+    {
+        if (WhatsHappening.Count == items.Count
+            && WhatsHappening.Select(i => i.Title).SequenceEqual(items.Select(i => i.Title), StringComparer.Ordinal))
+        {
+            for (var i = 0; i < items.Count; i++)
+            {
+                if (WhatsHappening[i] != items[i])
+                {
+                    WhatsHappening[i] = items[i];
+                }
+            }
+        }
+        else
+        {
+            WhatsHappening.Clear();
+            foreach (var item in items)
+            {
+                WhatsHappening.Add(item);
+            }
+        }
+        OnPropertyChanged(nameof(HasWhatsHappening));
+    }
+
+    /// <summary>
+    /// What a request row says: Heuristic's note on it when there is one; otherwise Windows' reason, plus what
+    /// WakeGuard can tell it's doing (or a best guess when Windows gave no reason).
+    /// </summary>
+    private (string Name, string Reason, string? ToolTip) DescribeRequestRow(
+        ExternalRequestInfo info, string windowsReason, bool isOwnHold)
+    {
+        var friendly = HeuristicAutoSleepEvaluator.FriendlyRequestName(info);
+        // "Microsoft Edge (msedge.exe)", "Audio output (Legacy Kernel Caller)"; plain names stay as Windows gives them
+        var plain = info.CallerType == CallerType.Process
+            ? System.IO.Path.GetFileNameWithoutExtension(info.CallerName.Trim())
+            : info.CallerName.Trim();
+        var name = !string.Equals(friendly, plain, StringComparison.OrdinalIgnoreCase)
+            ? $"{friendly} ({info.CallerName})"
+            : info.CallerName;
+        if (isOwnHold)
+        {
+            var own = $"WakeGuard itself, {_ownHoldReason}";
+            return (name, own, own);
+        }
+        var live = _latestLive;
+        if (live is { Mode: SleepControlMode.Heuristic, HeuristicEval.WakelockNotes: { } notes }
+            && notes.TryGetValue(info.CanonicalKey ?? info.CallerName, out var note))
+        {
+            return (name, note.Summary, note.Full);
+        }
+        var seems = live?.Telemetry is { } t ? HeuristicAutoSleepEvaluator.InferRequestActivity(info, t) : null;
+        if (!string.IsNullOrWhiteSpace(windowsReason))
+        {
+            var text = seems is null ? windowsReason : $"{windowsReason} · {char.ToUpperInvariant(seems[0])}{seems[1..]}";
+            return (name, text, text);
+        }
+        var guess = seems is null ? "No reason given" : $"No reason given · what WakeGuard can see: {seems}";
+        return (name, guess, guess);
     }
 
     private void NotifyPresetProperties()
@@ -485,19 +610,29 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
                 .Distinct(StringComparer.Ordinal));
 
             eval.AudioAttributions.TryGetValue(first.Request.RawCallerName, out var audioAttr);
+            var isBlockingRow = group.Any(x => x.Classification == RequestClassification.Blocking);
+            var isOwnHoldRow = !isBlockingRow && group.Any(x => x.Classification == RequestClassification.WakeGuardHold);
+            var described = DescribeRequestRow(
+                new ExternalRequestInfo(
+                    first.Identity.CanonicalName, allFlags, false, first.Identity.CallerType, first.Identity.CanonicalKey,
+                    first.Request.RawCallerName, string.IsNullOrWhiteSpace(reason) ? null : reason),
+                reason,
+                isOwnHoldRow);
 
             desired.Add(new ActiveRequestRowViewModel
             {
                 CallerType = first.Identity.CallerType,
                 CallerTypeText = first.Identity.CallerType.ToPowerCfgToken(),
-                DisplayName = first.Identity.CanonicalName,
+                DisplayName = described.Name,
+                OverrideName = first.Identity.CanonicalName,
                 RawCallerName = first.Request.RawCallerName,
                 CanonicalKey = first.Identity.CanonicalKey,
                 RequestFlags = allFlags,
                 OverridableFlags = overridableFlags,
                 RequestTypesText = PowerRequestTypeHelper.FormatFlags(allFlags).Replace(",", ", "),
                 RequestTypesToolTip = PlainEnglishTooltips.ExplainRequestFlags(allFlags),
-                ReasonText = string.IsNullOrWhiteSpace(reason) ? "—" : reason,
+                ReasonText = described.Reason,
+                ReasonToolTip = described.ToolTip,
                 AudioAttributionText = audioAttr?.Summary,
                 AudioAttribution = audioAttr,
                 Classification = isBlocking ? RequestClassification.Blocking
@@ -520,6 +655,8 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
                 || cur.Classification != next.Classification
                 || !string.Equals(cur.RequestTypesText, next.RequestTypesText, StringComparison.Ordinal)
                 || !string.Equals(cur.ReasonText, next.ReasonText, StringComparison.Ordinal)
+                || !string.Equals(cur.ReasonToolTip, next.ReasonToolTip, StringComparison.Ordinal)
+                || !string.Equals(cur.DisplayName, next.DisplayName, StringComparison.Ordinal)
                 || !string.Equals(cur.AudioAttributionText, next.AudioAttributionText, StringComparison.Ordinal))
             {
                 ActiveRequests[i] = next;
@@ -711,7 +848,7 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
                     return;
                 }
 
-                var targetName = row.CallerType == CallerType.Driver ? row.RawCallerName : row.DisplayName;
+                var targetName = row.CallerType == CallerType.Driver ? row.RawCallerName : row.OverrideName ?? row.DisplayName;
                 var cmd = CommandBuilder.BuildSetOverride(row.CallerType, targetName, row.OverridableFlags);
                 if (!await _dialogService.ConfirmWriteCommandsAsync(
                         $"Ignore {row.DisplayName}",
@@ -742,7 +879,7 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
             {
                 var entity = _store.GetEntityByCanonicalKey(row.CanonicalKey, includeInstances: true);
                 var isExternal = entity?.Status == EntityStatus.External;
-                var targetName = row.CallerType == CallerType.Driver ? row.RawCallerName : row.DisplayName;
+                var targetName = row.CallerType == CallerType.Driver ? row.RawCallerName : row.OverrideName ?? row.DisplayName;
                 var cmd = CommandBuilder.BuildRemoveOverride(row.CallerType, targetName);
 
                 if (!await _dialogService.ConfirmWriteCommandsAsync(

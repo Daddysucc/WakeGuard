@@ -90,7 +90,7 @@ public static class PlainEnglishTooltips
             o.CallerType == row.CallerType
             && (o.CallerType == CallerType.Driver
                 ? string.Equals(o.RawCallerName.Trim(), row.RawCallerName.Trim(), StringComparison.OrdinalIgnoreCase)
-                : string.Equals(o.RawCallerName.Trim(), row.DisplayName.Trim(), StringComparison.OrdinalIgnoreCase)
+                : string.Equals(o.RawCallerName.Trim(), (row.OverrideName ?? row.DisplayName).Trim(), StringComparison.OrdinalIgnoreCase)
                   || string.Equals(o.RawCallerName.Trim(), row.RawCallerName.Trim(), StringComparison.OrdinalIgnoreCase)))
             .ToList();
 
@@ -353,6 +353,7 @@ public interface ActiveRequestRowViewModelLike
     CallerType CallerType { get; }
     string CallerTypeText { get; }
     string DisplayName { get; }
+    string? OverrideName => null;
     string RawCallerName { get; }
     string CanonicalKey { get; }
     string RequestTypesText { get; }

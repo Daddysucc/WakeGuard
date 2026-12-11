@@ -333,7 +333,8 @@ public partial class App : Application
                 {
                     SleepControlMode.KeepAwake => $"WakeGuard (Keep Awake) — {live.KeepAwakeEval?.SummaryStatusText}",
                     SleepControlMode.AutoSleep => $"WakeGuard (Auto-Sleep) — {live.AutoSleepEval?.SummaryStatusText}",
-                    SleepControlMode.Heuristic => $"WakeGuard (Heuristic) — {live.HeuristicEval?.PlainEnglishSummary}",
+                    SleepControlMode.Heuristic when live.HeuristicEval is { } h => $"WakeGuard — {HeuristicStatusNarrator.Narrate(h, live.Telemetry).TitleLine}",
+                    SleepControlMode.Heuristic => "WakeGuard (Heuristic) — starting",
                     _ => null
                 };
                 _trayIcon?.UpdateSleepControlState(live.Mode, summary);

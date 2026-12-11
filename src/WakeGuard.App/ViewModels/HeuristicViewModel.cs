@@ -26,9 +26,13 @@ public sealed class HeuristicSignalRowViewModel : ObservableObject
     public string CurrentReadingText => Score.CurrentReadingText;
     public string BaselineText => Score.BaselineText;
     public string FloorEdgeText => FormatFloorEdge(Score.BaselineText);
-    public string WeightText => $"{Score.ReliabilityWeight:F2}";
-    public string ScoreText => Score.IsRelativeSurge ? $"{Score.ActivityScore:F2}*" : $"{Score.ActivityScore:F2}";
-    public string StatusText => Score.Status switch
+    /// <summary>Media, calls, screen, game, remote, Allowed, scheduled job: rows that explain, with no weight or score.</summary>
+    public bool IsContextRow => Score.SignalKey.StartsWith(HeuristicAutoSleepEvaluator.ContextRowPrefix, StringComparison.Ordinal);
+    public string WeightText => IsContextRow ? "—" : $"{Score.ReliabilityWeight:F2}";
+    public string ScoreText => IsContextRow ? "—" : Score.IsRelativeSurge ? $"{Score.ActivityScore:F2}*" : $"{Score.ActivityScore:F2}";
+    public string StatusText => !IsLearnedLoadSignal(Score.SignalKey)
+        ? Score.Status == SignalReliabilityStatus.Active ? "Keeping the PC awake" : "Present, not keeping the PC awake"
+        : Score.Status switch
     {
         SignalReliabilityStatus.WarmingUp => "Learning",
         SignalReliabilityStatus.Active => "Active",
@@ -41,6 +45,10 @@ public sealed class HeuristicSignalRowViewModel : ObservableObject
     {
         get
         {
+            if (!IsLearnedLoadSignal(Score.SignalKey))
+            {
+                return Score.Status == SignalReliabilityStatus.Active ? "Holding" : "Ignored";
+            }
             return Score.Status switch
             {
                 SignalReliabilityStatus.Active => "Active",

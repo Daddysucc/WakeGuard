@@ -9,7 +9,7 @@ namespace WakeGuard.Core.Services;
 /// hysteresis anti-flapping, stricter stuck-DISPLAY guardrails, post-wake ghost-wake detection,
 /// and finite-TTL reversible mitigations with automatic Re-Observation Probes.
 /// </summary>
-public sealed class HeuristicAutoSleepEvaluator
+public sealed partial class HeuristicAutoSleepEvaluator
 {
     private sealed record SensitivityProfile(
         double QuietMinutesAc,
@@ -219,6 +219,7 @@ public sealed class HeuristicAutoSleepEvaluator
         _unattendedWorkDuration = TimeSpan.Zero;
         _osMaintenanceHoldElapsed = TimeSpan.Zero;
         _delayUntilUtc = null;
+        _jobWait = null;
         _sessionExtraPatienceMinutes = 0;
         _displayTurnedOffSinceActivity = false;
         _ghostWakeFastSleepActive = false;
@@ -499,6 +500,23 @@ public sealed class HeuristicAutoSleepEvaluator
     public double DisplayExtraPatienceMinutes => _displayExtraPatienceMinutes;
 
     public HeuristicEvaluationResult Evaluate(
+        HeuristicConfig config,
+        SystemTelemetrySnapshot telemetry,
+        DateTimeOffset nowUtc)
+    {
+        _tickFacts = null;
+        _wakelockNotes.Clear();
+        var result = EvaluateCore(config, telemetry, nowUtc);
+        // Explain the decision: plainer notes on the load signals, and a row for everything else that's involved
+        var signals = result.Signals.Select(s => DescribeLoadRow(s, telemetry)).Concat(BuildContextRows()).ToList();
+        return result with
+        {
+            Signals = signals,
+            WakelockNotes = new Dictionary<string, WakelockNote>(_wakelockNotes, StringComparer.OrdinalIgnoreCase),
+        };
+    }
+
+    private HeuristicEvaluationResult EvaluateCore(
         HeuristicConfig config,
         SystemTelemetrySnapshot telemetry,
         DateTimeOffset nowUtc)
@@ -1243,6 +1261,8 @@ public sealed class HeuristicAutoSleepEvaluator
                 {
                     _jobWaitKey = waitKey;
                     var until = dueJob.ExpectedUtc + TimeSpan.FromMinutes(15);
+                    _jobWait = dueJob;
+                    _jobWaitUntilUtc = until;
                     if (!_delayUntilUtc.HasValue || _delayUntilUtc.Value < until)
                     {
                         _delayUntilUtc = until;
@@ -1344,6 +1364,14 @@ public sealed class HeuristicAutoSleepEvaluator
 
         var isLearningQuietNow = nonDisplayVeto is null && combinedInputIdle >= TimeSpan.FromMinutes(5);
         var tier1VetoReason = nonDisplayVeto;
+        _tickFacts = new TickFacts(
+            config, telemetry, nowUtc, combinedInputIdle, nonDisplayVeto,
+            game, gamePastFallbackTimeout, isUnattendedGameFallback, gameLeftBehindLock, fallbackMinutes,
+            learnedGameBreak is { Confidence: >= 0.5 },
+            remoteSession, rdpWithinHold,
+            telemetry.ActiveAudioPlaybackApps.Where(a => !MatchesGameProcess(a, game?.ProcessName)).ToList(),
+            mediaCutoffMinutes, learnedMediaBreak is { Confidence: >= 0.7 }, mediaPatience, mediaLeftPlaying,
+            allowedRequests, nonAllowedDisplayRequests);
         if (tier1VetoReason is not null)
         {
             _phase = HeuristicPhase.ActiveUse;
@@ -2105,6 +2133,9 @@ public sealed class HeuristicAutoSleepEvaluator
         var sleepRem = sleepBlockedByWakelock && pendingWakelock!.Remaining > quietRem
             ? pendingWakelock.Remaining
             : quietRem;
+        // A post-wake delay can outlast the quiet window; sleep still waits for it
+        if (_delayUntilUtc.HasValue && _delayUntilUtc.Value - nowUtc > sleepRem)
+            sleepRem = _delayUntilUtc.Value - nowUtc;
         TimeSpan? displayRem = config.TurnOffDisplaysBeforeSleep
             ? (displayTarget > effectiveQuiet ? displayTarget - effectiveQuiet : TimeSpan.Zero)
             : null;
@@ -2351,7 +2382,7 @@ public sealed class HeuristicAutoSleepEvaluator
             && (string.IsNullOrWhiteSpace(t.FullscreenAppName) || MatchesGameProcess(t.FullscreenAppName, game?.ProcessName));
         var hasFullscreenVisual = allowVisualVetoes && t.IsFullscreenAppActive && !fullscreenIsOnlyGame && !mediaLeftPlaying;
         var isForegroundVideoApp = !string.IsNullOrWhiteSpace(t.ForegroundAppName)
-            && (VideoPlayerOrBrowserProcesses.Contains(t.ForegroundAppName) || _tracker.IsLearnedVideoApp(t.ForegroundAppName));
+            && (VideoPlayerOrBrowserProcesses.Contains(HeuristicBaselineTracker.AppKey(t.ForegroundAppName)) || _tracker.IsLearnedVideoApp(t.ForegroundAppName));
         var hasWindowedVideoDecode = allowVisualVetoes
             && !mediaLeftPlaying
             && !hasFullscreenVisual
@@ -2495,19 +2526,19 @@ public sealed class HeuristicAutoSleepEvaluator
         string reasonText;
         if (isRelativeSurge)
         {
-            reasonText = $"Relative surge (45s avg {smoothedReadingText})";
+            reasonText = $"Ignored as idle noise, but surging now: {smoothedReadingText} on average over the last 45s";
         }
         else if (rec.IsPruned)
         {
-            reasonText = $"Pruned for idle noise (45s avg {smoothedReadingText})";
+            reasonText = $"Ignored: too noisy at idle to judge by ({smoothedReadingText} on average over the last 45s)";
         }
         else
         {
-            var workPart = workAvgText is not null ? $" · Work {workAvgText}" : string.Empty;
+            var workPart = workAvgText is not null ? $" · usually {workAvgText} when busy" : string.Empty;
             var quietPart = HeuristicBaselineTracker.LearningConfidence(rec.QuietSampleMinutes) < 0.5
-                ? " · learning quiet level"
+                ? " · still learning its idle level"
                 : string.Empty;
-            reasonText = $"45s avg {smoothedReadingText}{workPart}{quietPart}";
+            reasonText = $"{smoothedReadingText} on average over the last 45s{workPart}{quietPart}";
         }
 
         return new HeuristicSignalScore(
@@ -2813,7 +2844,7 @@ public sealed class HeuristicAutoSleepEvaluator
             || r.CallerName.Contains("audio", StringComparison.OrdinalIgnoreCase));
 
     /// <summary>A short, readable name for whoever holds a wakelock: the app's name, or what a driver is for.</summary>
-    internal static string FriendlyRequestName(ExternalRequestInfo r)
+    public static string FriendlyRequestName(ExternalRequestInfo r)
     {
         var isUnnamedDriver = r.CallerType == CallerType.Driver
             && string.Equals(r.CallerName.Trim(), LegacyKernelCaller, StringComparison.OrdinalIgnoreCase);
@@ -2827,14 +2858,14 @@ public sealed class HeuristicAutoSleepEvaluator
         }
         if (r.CallerType == CallerType.Process)
         {
-            var name = Path.GetFileNameWithoutExtension(r.CallerName.Trim());
-            return name.Length > 0 ? name : r.CallerName;
+            var name = FriendlyAppName(r.CallerName);
+            return name.Length > 0 && name != "an app" ? name : r.CallerName;
         }
         return r.CallerName.Trim();
     }
 
     /// <summary>One plain-English line about a wakelock: what holds it, what it keeps on, why, and what's happening.</summary>
-    internal static string DescribeRequest(ExternalRequestInfo r, SystemTelemetrySnapshot telemetry, string state)
+    internal static string DescribeRequest(ExternalRequestInfo r, SystemTelemetrySnapshot telemetry, string state, HeuristicBaselineTracker? tracker = null)
     {
         var kind = r.CallerType switch
         {
@@ -2864,11 +2895,15 @@ public sealed class HeuristicAutoSleepEvaluator
             var reason = r.Reason.Trim();
             parts.Add($"reason given: \"{(reason.Length > 90 ? reason[..87] + "..." : reason)}\"");
         }
+        else if (!IsAudioDriverRequest(r) && InferRequestActivity(r, telemetry, tracker) is { } seems && seems != DisplayOnlyActivity)
+        {
+            parts.Add($"no reason given; what WakeGuard can see: {seems}");
+        }
         parts.Add($"now: {state}");
         return string.Join(" · ", parts);
     }
 
-    private static HeuristicSignalScore MakeExternalSystemSignalRow(
+    private HeuristicSignalScore MakeExternalSystemSignalRow(
         IReadOnlyList<ExternalRequestInfo> reqs,
         int thresholdMinutes,
         bool isDownWeighted,
@@ -2886,7 +2921,11 @@ public sealed class HeuristicAutoSleepEvaluator
             ? "None"
             : string.Join(", ", names.Take(2)) + (names.Count > 2 ? $" +{names.Count - 2}" : "");
 
-        var details = reqs.Select(r => DescribeRequest(r, telemetry, StateOf(r))).ToList();
+        var details = reqs.Select(r => DescribeRequest(r, telemetry, StateOf(r), _tracker)).ToList();
+        foreach (var r in reqs)
+        {
+            NoteWakelock(r, telemetry, StateOf(r));
+        }
         var description = "Apps, services and drivers asking Windows to keep the PC awake (what powercfg /requests lists). "
             + (config.DownWeightStuckNonAllowedRequests
                 ? $"While you're away, one whose owner shows no activity of its own for {thresholdMinutes} min is judged stuck and stops keeping the PC awake for a while. To always respect one, add it to Allowed in Blockers & Overrides."

@@ -5,6 +5,7 @@
     xmlns:vm="using:WakeGuard.App.ViewModels"
     xmlns:controls="using:WakeGuard.App.Controls"
     xmlns:conv="using:WakeGuard.App.Converters"
+    xmlns:core="using:WakeGuard.Core.Services"
     x:CompileBindings="True"
     x:DataType="vm:DashboardViewModel">
     <!-- Laid out like Afterglow's dashboard: a headline, one chart card, one controls card -->
@@ -136,9 +137,9 @@
             </StackPanel>
         </Border>
 
-        <!-- Right now: the live power requests -->
+        <!-- Right now: what's happening, then the live power requests -->
         <Border Classes="card" Padding="14,12">
-            <StackPanel Spacing="8">
+            <StackPanel Spacing="8" Grid.IsSharedSizeScope="True">
                 <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="10">
                     <TextBlock
                         Grid.Column="0"
@@ -166,6 +167,43 @@
                     </Border>
                 </Grid>
 
+                <!-- What's happening, in plain words; hover a line for the details behind it -->
+                <ItemsControl ItemsSource="{Binding WhatsHappening}" IsVisible="{Binding HasWhatsHappening}">
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate x:DataType="core:StatusItem">
+                            <Grid
+                                ColumnDefinitions="Auto,Auto,*"
+                                ColumnSpacing="8"
+                                Margin="0,2"
+                                Background="Transparent"
+                                ToolTip.Tip="{Binding ToolTip, Converter={x:Static conv:NonEmptyToolTipConverter.Instance}}">
+                                <Ellipse
+                                    Grid.Column="0"
+                                    Classes="status-dot"
+                                    Classes.accent="{Binding Holding}"
+                                    VerticalAlignment="Top"
+                                    Margin="0,6,0,0" />
+                                <TextBlock
+                                    Grid.Column="1"
+                                    Text="{Binding Title}"
+                                    Width="96"
+                                    FontSize="12"
+                                    FontWeight="SemiBold"
+                                    Foreground="{DynamicResource TextPrimaryBrush}"
+                                    TextTrimming="CharacterEllipsis" />
+                                <TextBlock
+                                    Grid.Column="2"
+                                    Text="{Binding Text}"
+                                    FontSize="12"
+                                    Foreground="{DynamicResource TextSecondaryBrush}"
+                                    TextWrapping="Wrap"
+                                    MaxLines="2"
+                                    TextTrimming="CharacterEllipsis" />
+                            </Grid>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+
                 <TextBlock
                     Text="Nothing is asking Windows to stay awake."
                     FontSize="12"
@@ -176,7 +214,15 @@
                     <ItemsControl.ItemTemplate>
                         <DataTemplate x:DataType="vm:ActiveRequestRowViewModel">
                             <Border BorderBrush="{DynamicResource InsetDividerBrush}" BorderThickness="0,1,0,0" Padding="0,7">
-                                <Grid ColumnDefinitions="1.3*,Auto,1.6*,Auto,Auto" ColumnSpacing="10">
+                                <!-- Shared column sizes keep tags, notes and buttons lined up across rows -->
+                                <Grid ColumnSpacing="10">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="1.3*" />
+                                        <ColumnDefinition Width="Auto" SharedSizeGroup="ReqTag" />
+                                        <ColumnDefinition Width="1.6*" />
+                                        <ColumnDefinition Width="Auto" SharedSizeGroup="ReqStatus" />
+                                        <ColumnDefinition Width="Auto" SharedSizeGroup="ReqAction" />
+                                    </Grid.ColumnDefinitions>
                                     <Grid
                                         Grid.Column="0"
                                         ColumnDefinitions="Auto,*"
@@ -222,7 +268,7 @@
                                         MaxLines="1"
                                         TextTrimming="CharacterEllipsis"
                                         VerticalAlignment="Center"
-                                        ToolTip.Tip="{Binding ReasonText, Converter={x:Static conv:NonEmptyToolTipConverter.Instance}}" />
+                                        ToolTip.Tip="{Binding ReasonToolTip, Converter={x:Static conv:NonEmptyToolTipConverter.Instance}}" />
 
                                     <Border
                                         Grid.Column="3"

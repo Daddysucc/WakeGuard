@@ -126,12 +126,16 @@ public sealed class TrayIconService : IDisposable
         AttachToApplication(_application, _trayIcon);
     }
 
+    // What the active mode says is happening; preferred over the request monitor's line in the tooltip
+    private string? _modeSummary;
+
     public void UpdateSleepControlState(SleepControlMode mode, string? shortSummary)
     {
         if (_disposed)
         {
             return;
         }
+        _modeSummary = string.IsNullOrWhiteSpace(shortSummary) ? null : shortSummary;
 
         _modeStatusItem.Header = mode switch
         {
@@ -160,7 +164,7 @@ public sealed class TrayIconService : IDisposable
         try
         {
             _trayIcon.Icon = _icons[color];
-            _trayIcon.ToolTipText = ClampTooltip(statusLine);
+            _trayIcon.ToolTipText = ClampTooltip(isPaused || _modeSummary is null ? statusLine : _modeSummary);
             _resumeItem.IsVisible = isPaused;
         }
         catch (Exception ex)

@@ -1029,7 +1029,7 @@ public sealed class HeuristicPassBTests
         Assert.True(activeCpu.WorkSampleMinutes >= 1.0);
         Assert.False(string.IsNullOrWhiteSpace(activeCpu.WorkAverageText));
         Assert.False(string.IsNullOrWhiteSpace(activeCpu.EffectiveThresholdText));
-        Assert.Contains("Work ", activeCpu.ReasonText, StringComparison.Ordinal);
+        Assert.Contains("when busy", activeCpu.ReasonText, StringComparison.Ordinal);
 
         // Transition to >= 5m idle with quiet signals -> IsLearningQuietBaselineNow becomes true & quiet samples grow
         var idleProvider = new PassBTelemetryProvider

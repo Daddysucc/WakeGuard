@@ -1672,7 +1672,9 @@ public sealed class HeuristicBaselineTracker
                     {
                         break;
                     }
-                    return new RecurringJob(app, match.Pattern, expected, match.Occurrences);
+                    // Describe the pattern at the job's usual start, not the scan step that found it
+                    var pattern = MatchRecurrence(rec.StartsUtc, expected.ToLocalTime()) ?? match;
+                    return new RecurringJob(app, pattern.Pattern, expected, pattern.Occurrences);
                 }
             }
         }

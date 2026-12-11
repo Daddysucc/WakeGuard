@@ -445,7 +445,9 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         {
             IsPaused = snapshot.IsPaused;
             TrayColor = snapshot.StatusColor;
-            HeaderStatusText = snapshot.StatusLine;
+            _monitorStatusLine = snapshot.StatusLine;
+            _monitorPaused = snapshot.IsPaused;
+            HeaderStatusText = _monitorPaused || _modeStatusLine is null ? _monitorStatusLine : _modeStatusLine;
 
             if (!string.IsNullOrWhiteSpace(snapshot.PollError))
             {
@@ -461,9 +463,32 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         });
     }
 
+    private string _monitorStatusLine = string.Empty;
+    private bool _monitorPaused;
+    private string? _modeStatusLine;
+
     private void OnSleepControlStateChanged(object? sender, SleepControlLiveState live)
     {
-        Dispatcher.UIThread.Post(() => ApplySleepModeHeader(live.Mode));
+        Dispatcher.UIThread.Post(() =>
+        {
+            ApplySleepModeHeader(live.Mode);
+            // The window title says what the active mode is doing; Monitor Only keeps the request monitor's line
+            _modeStatusLine = live.Mode switch
+            {
+                SleepControlMode.Heuristic when live.HeuristicEval is { } h => HeuristicStatusNarrator.Narrate(h, live.Telemetry).TitleLine,
+                SleepControlMode.KeepAwake when live.KeepAwakeEval is { } ka => $"Kept awake — {ka.SummaryStatusText}",
+                SleepControlMode.AutoSleep when live.AutoSleepEval is { } a => $"Guarding — {a.SummaryStatusText}",
+                _ => null,
+            };
+            if (_modeStatusLine is not null && !_monitorPaused)
+            {
+                HeaderStatusText = _modeStatusLine;
+            }
+            else if (_monitorStatusLine.Length > 0)
+            {
+                HeaderStatusText = _monitorStatusLine;
+            }
+        });
     }
 
     private void ApplySleepModeHeader(SleepControlMode mode)

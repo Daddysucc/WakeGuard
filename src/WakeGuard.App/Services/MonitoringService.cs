@@ -607,14 +607,18 @@ public sealed class MonitoringService : IDisposable
                             && string.Equals(r.Identity.CanonicalKey, first.Identity.CanonicalKey, StringComparison.OrdinalIgnoreCase))
                 .Aggregate(PowerRequestTypeFlags.None, (acc, r) => acc | PowerRequestTypeHelper.ToFlag(r.Request.Category));
 
-            var tokenText = PowerRequestTypeHelper.FormatFlags(flags).Replace(",", " + ");
-            var prefix = eval.IsDisplayViolating && !eval.IsSleepViolating && flags == PowerRequestTypeFlags.Display
-                ? "Display blocked by"
-                : "Blocked by";
+            var screenOnly = eval.IsDisplayViolating && !eval.IsSleepViolating && flags == PowerRequestTypeFlags.Display;
+            var name = first.Identity.CallerType == CallerType.Process
+                ? HeuristicAutoSleepEvaluator.FriendlyAppName(first.Identity.CanonicalName)
+                : HeuristicAutoSleepEvaluator.FriendlyRequestName(new ExternalRequestInfo(
+                    first.Identity.CanonicalName, flags, false, first.Identity.CallerType, first.Identity.CanonicalKey,
+                    first.Request.RawCallerName, first.Request.Reason));
 
             var extra = blocking.Select(b => b.Identity.CanonicalKey).Distinct(StringComparer.OrdinalIgnoreCase).Count() - 1;
             var suffix = extra > 0 ? $" (+{extra} more)" : string.Empty;
-            return (TrayStatusColor.Red, $"{prefix} {first.Identity.CanonicalName} ({tokenText}){suffix}");
+            return (TrayStatusColor.Red, screenOnly
+                ? $"Screen kept on by {name}{suffix}"
+                : $"Sleep blocked by {name}{suffix}");
         }
 
         var count = eval.EvaluatedRequests.Count(r => r.Classification == RequestClassification.Ignored);
