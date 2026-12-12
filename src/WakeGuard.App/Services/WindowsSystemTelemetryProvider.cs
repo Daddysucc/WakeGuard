@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
 using System.Text;
 using WakeGuard.Core.Interop;
@@ -95,6 +94,17 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
     private DateTimeOffset _lastAudioSampleUtc = DateTimeOffset.MinValue;
     private volatile AudioCache _audioCache = new([], 0, [], []);
 
+    private static readonly TimeSpan ResourceInterval = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan TopCpuInterval = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan LiveTopCpuInterval = TimeSpan.FromSeconds(6);
+    private static readonly TimeSpan TopIoInterval = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan LiveTopIoInterval = TimeSpan.FromSeconds(10);
+    // Readings further apart than this (the PC was quiet or asleep in between) start afresh
+    private static readonly TimeSpan TopCpuStaleAfter = TimeSpan.FromSeconds(90);
+    // 4% of one core: the old 250 ms over a 6 s window
+    private const double TopCpuMinMsPerSecond = 40.0;
+    private static readonly TimeSpan LiveResourceInterval = TimeSpan.FromSeconds(3);
+    private volatile bool _liveUiActive;
     private DateTimeOffset _lastResourceSampleUtc = DateTimeOffset.MinValue;
     private double _cachedGpuPercent;
     private double _cachedGpuVideoDecodePercent;
@@ -102,7 +112,7 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
     private double _cachedDiskMBps;
     private bool _cachedDiskAvailable;
     private DateTimeOffset _lastTopCpuSampleUtc = DateTimeOffset.MinValue;
-    private Dictionary<int, (string Name, double CpuMs)> _prevProcCpuMs = new();
+    private Dictionary<int, ProcessCounters> _prevProcCpuMs = new();
     private string? _cachedTopCpuProcessName;
     private readonly RequestOwnerActivitySampler _requestOwnerSampler;
     private readonly InputIdleFilter.PhysicalKeyTransitionTracker _physicalKeyTracker = new();
@@ -134,6 +144,13 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
         _remoteSessionProvider = remoteSessionProvider ?? new WindowsRemoteSessionProvider();
         _webcamProvider = webcamProvider ?? new WindowsWebcamUsageProvider();
         _displayStateProvider = displayStateProvider;
+    }
+
+    /// <summary>Whether a WakeGuard window is showing live readouts, which want the GPU and disk read more often.</summary>
+    public bool LiveUiActive
+    {
+        get => _liveUiActive;
+        set => _liveUiActive = value;
     }
 
     public void NotifySystemResumed()
@@ -229,15 +246,16 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
 
         if (pollSystemResources)
         {
-            // GPU/disk counters every 3 s while anything is busy; every 6 s while the PC is quiet
-            var resourcesQuiet = cpu < 8.0 && totalNetKBps < 100.0 && _cachedGpuPercent < 5.0 && _cachedDiskMBps < 1.0;
-            var resourceInterval = TimeSpan.FromSeconds(resourcesQuiet ? 6 : 3);
+            // Both counters are averages over the time since they were last read, so reading them less often loses only
+            // promptness: every 30 s, or every 3 s while a window shows them live
+            var resourceInterval = _liveUiActive ? LiveResourceInterval : ResourceInterval;
             if (nowUtc - _lastResourceSampleUtc >= resourceInterval
                 && _resourceRefresher.TryStart(() => SampleSystemResources(nowUtc)))
             {
                 _lastResourceSampleUtc = nowUtc;
             }
-            if (cpu >= 8.0 && nowUtc - _lastTopCpuSampleUtc >= TimeSpan.FromSeconds(6))
+            // CPU time used since the last reading, so a longer interval still covers all of it
+            if (cpu >= 8.0 && nowUtc - _lastTopCpuSampleUtc >= (_liveUiActive ? LiveTopCpuInterval : TopCpuInterval))
             {
                 var previousSampleUtc = _lastTopCpuSampleUtc;
                 if (_topCpuRefresher.TryStart(() =>
@@ -260,7 +278,8 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
             // Which app is moving the data, while disk or network is busy (downloads, uploads, sync, backups)
             if (totalNetKBps >= 100.0 || diskMBps >= 1.0)
             {
-                if (nowUtc - _lastTopIoSampleUtc >= TimeSpan.FromSeconds(10)
+                // Bytes moved since the last reading, so a longer interval still covers all of it
+                if (nowUtc - _lastTopIoSampleUtc >= (_liveUiActive ? LiveTopIoInterval : TopIoInterval)
                     && _topIoRefresher.TryStart(() => _topIoSampler.Sample(nowUtc)))
                 {
                     _lastTopIoSampleUtc = nowUtc;
@@ -304,9 +323,8 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
         if (pollRemoteSession)
         {
             // Remote streaming hosts run all the time; a background sample measures whether one is actually streaming
-            // Every 5 s while a streaming host is running; with none running, only a slow check for one starting
-            var streamingInterval = TimeSpan.FromSeconds(_streamingSampler.AnyHostRunning ? 5 : 30);
-            if (nowUtc - _lastStreamingSampleUtc >= streamingInterval
+            // Once a minute, reading only the hosts already found (see StreamingHostSampler)
+            if (nowUtc - _lastStreamingSampleUtc >= StreamingHostSampler.SampleEvery
                 && _streamingRefresher.TryStart(() => _streamingSampler.Sample(nowUtc)))
             {
                 _lastStreamingSampleUtc = nowUtc;
@@ -371,10 +389,8 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
     {
         try
         {
-            return NetworkInterface.GetAllNetworkInterfaces()
-                .Where(n => n.OperationalStatus == OperationalStatus.Up
-                            && n.NetworkInterfaceType is not NetworkInterfaceType.Loopback and not NetworkInterfaceType.Tunnel)
-                .Select(n => n.Name)
+            return (ReadAdapterCounters() ?? [])
+                .Select(a => a.Name)
                 .Where(n => !string.IsNullOrWhiteSpace(n))
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .OrderBy(n => n, StringComparer.OrdinalIgnoreCase)
@@ -461,33 +477,16 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
         var physicalOrVirtualNics = new List<(string Name, long Bytes, bool IsVirtual)>();
         var splitBytes = new Dictionary<string, (long Sent, long Received, bool IsVirtual)>(StringComparer.OrdinalIgnoreCase);
         var currentBytes = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
-        try
-        {
-            foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
-            {
-                if (nic.OperationalStatus != OperationalStatus.Up
-                    || nic.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel)
-                {
-                    continue;
-                }
-
-                try
-                {
-                    var stats = nic.GetIPStatistics();
-                    var bytes = Math.Max(0, stats.BytesReceived) + Math.Max(0, stats.BytesSent);
-                    splitBytes[nic.Name] = (Math.Max(0, stats.BytesSent), Math.Max(0, stats.BytesReceived), IsVirtualAdapter(nic));
-                    currentBytes[nic.Name] = bytes;
-                    physicalOrVirtualNics.Add((nic.Name, bytes, IsVirtualAdapter(nic)));
-                }
-                catch
-                {
-                    // Skip unreadable adapter stats
-                }
-            }
-        }
-        catch
+        var adapters = ReadCountedAdapters();
+        if (adapters is null)
         {
             return (0.0, new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase));
+        }
+        foreach (var (name, sent, received, isVirtual) in adapters)
+        {
+            splitBytes[name] = (sent, received, isVirtual);
+            currentBytes[name] = sent + received;
+            physicalOrVirtualNics.Add((name, sent + received, isVirtual));
         }
 
         if (!_hasNetBaseline)
@@ -543,9 +542,130 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
         return (hasAnyPhysical ? physicalKBps : allKBps, result);
     }
 
-    private static bool IsVirtualAdapter(NetworkInterface nic)
+    // MIB_IF_ROW2 (netioapi.h): field offsets, and the row size; rows start 8 bytes into MIB_IF_TABLE2
+    private const int IfRowSize = 1352;
+    private const int IfTableRowsOffset = 8;
+    private const int IfRowLuidOffset = 0;
+    private const int IfRowAliasOffset = 28;
+    private const int IfRowDescriptionOffset = 542;
+    private const int IfRowTypeOffset = 1128;
+    private const int IfRowFlagsOffset = 1152;
+    private const int IfRowOperStatusOffset = 1156;
+    private const int IfRowInOctetsOffset = 1208;
+    private const int IfRowOutOctetsOffset = 1280;
+    private const byte IfFlagHardwareInterface = 0x01;
+    private const byte IfFlagFilterInterface = 0x02;
+    private const int IfOperStatusUp = 1;
+    private const int IfTypeSoftwareLoopback = 24;
+    private const int IfTypeTunnel = 131;
+
+    /// <summary>How often every adapter is listed, which is what notices one that has just come up.</summary>
+    private const long AdapterListEveryMs = 60_000;
+
+    private long[] _countedAdapterLuids = [];
+    private long _nextAdapterListMs;
+    private readonly byte[] _ifRow = GC.AllocateArray<byte>(IfRowSize, pinned: true);
+
+    /// <summary>
+    /// The adapters' counters for a sample: every adapter is listed once a minute (about 1.3 ms, as the table holds every
+    /// filter layer too, 54 rows on a typical PC), and in between only the few that were counted are read (about 30 µs
+    /// each). One that's gone or down has everything listed again on the next sample. Null if nothing can be read.
+    /// </summary>
+    private List<(string Name, long Sent, long Received, bool IsVirtual)>? ReadCountedAdapters()
     {
-        var label = $"{nic.Name} {nic.Description}";
+        var nowMs = Environment.TickCount64;
+        if (nowMs >= _nextAdapterListMs)
+        {
+            var luids = new List<long>();
+            var listed = ReadAdapterCounters(luids);
+            _countedAdapterLuids = [.. luids];
+            _nextAdapterListMs = nowMs + AdapterListEveryMs;
+            return listed;
+        }
+
+        var result = new List<(string, long, long, bool)>(_countedAdapterLuids.Length);
+        var row = Marshal.UnsafeAddrOfPinnedArrayElement(_ifRow, 0);
+        foreach (var luid in _countedAdapterLuids)
+        {
+            Array.Clear(_ifRow);
+            Marshal.WriteInt64(row, 0, luid);
+            if (GetIfEntry2(row) != 0 || !TryReadAdapterRow(row, out var adapter))
+            {
+                // Gone or no longer up: list every adapter again next time
+                _nextAdapterListMs = 0;
+                continue;
+            }
+            result.Add(adapter);
+        }
+        return result;
+    }
+
+    /// <summary>
+    /// Bytes sent and received by each adapter that's up, from one GetIfTable2 call (far cheaper than querying each
+    /// adapter through NetworkInterface, which also lists every filter driver bound to an adapter, such as the WFP and QoS
+    /// layers, as an adapter of its own with the same traffic, counting it several times over). Filter layers, loopback
+    /// and tunnels are left out. Adds the LUID of each adapter counted to <paramref name="countedLuids"/>. Null if the
+    /// table can't be read.
+    /// </summary>
+    private static List<(string Name, long Sent, long Received, bool IsVirtual)>? ReadAdapterCounters(List<long>? countedLuids = null)
+    {
+        if (GetIfTable2(out var table) != 0 || table == IntPtr.Zero)
+        {
+            return null;
+        }
+        try
+        {
+            var count = Marshal.ReadInt32(table);
+            var result = new List<(string, long, long, bool)>();
+            for (var i = 0; i < count; i++)
+            {
+                var row = table + IfTableRowsOffset + i * IfRowSize;
+                if (TryReadAdapterRow(row, out var adapter))
+                {
+                    result.Add(adapter);
+                    countedLuids?.Add(Marshal.ReadInt64(row, IfRowLuidOffset));
+                }
+            }
+            return result;
+        }
+        finally
+        {
+            FreeMibTable(table);
+        }
+    }
+
+    /// <summary>One MIB_IF_ROW2, if it's an adapter that's up and counted (not a filter layer, loopback or tunnel).</summary>
+    private static bool TryReadAdapterRow(IntPtr row, out (string Name, long Sent, long Received, bool IsVirtual) adapter)
+    {
+        adapter = default;
+        var flags = Marshal.ReadByte(row, IfRowFlagsOffset);
+        var type = Marshal.ReadInt32(row, IfRowTypeOffset);
+        if (Marshal.ReadInt32(row, IfRowOperStatusOffset) != IfOperStatusUp
+            || (flags & IfFlagFilterInterface) != 0
+            || type is IfTypeSoftwareLoopback or IfTypeTunnel)
+        {
+            return false;
+        }
+        var name = Marshal.PtrToStringUni(row + IfRowAliasOffset) ?? string.Empty;
+        var description = Marshal.PtrToStringUni(row + IfRowDescriptionOffset) ?? string.Empty;
+        // Not a hardware adapter (a Hyper-V switch, a VPN, a WAN miniport): its traffic is carried by a real one too
+        var isVirtual = (flags & IfFlagHardwareInterface) == 0 || IsVirtualAdapter(name, description);
+        adapter = (name, Math.Max(0, Marshal.ReadInt64(row, IfRowOutOctetsOffset)), Math.Max(0, Marshal.ReadInt64(row, IfRowInOctetsOffset)), isVirtual);
+        return true;
+    }
+
+    [LibraryImport("iphlpapi.dll")]
+    private static partial uint GetIfEntry2(IntPtr row);
+
+    [LibraryImport("iphlpapi.dll")]
+    private static partial uint GetIfTable2(out IntPtr table);
+
+    [LibraryImport("iphlpapi.dll")]
+    private static partial void FreeMibTable(IntPtr memory);
+
+    private static bool IsVirtualAdapter(string name, string description)
+    {
+        var label = $"{name} {description}";
         return label.Contains("vEthernet", StringComparison.OrdinalIgnoreCase)
             || label.Contains("Hyper-V", StringComparison.OrdinalIgnoreCase)
             || label.Contains("WSL", StringComparison.OrdinalIgnoreCase)
@@ -778,6 +898,11 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
         return (false, null, foregroundApp, stateText, isSessionLocked);
     }
 
+    // The last foreground window and its process's name; only the sampling thread touches these
+    private static IntPtr _foregroundHwnd;
+    private static uint _foregroundPid;
+    private static string? _foregroundProcessName;
+
     private static string? TryGetForegroundFullscreenOrActiveApp(out bool coversEntireMonitor, out bool hasCaptionBar)
     {
         coversEntireMonitor = false;
@@ -805,7 +930,13 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
 
         string? procName = null;
         _ = GetWindowThreadProcessId(hwnd, out var pid);
-        if (pid != 0)
+        if (pid != 0 && hwnd == _foregroundHwnd && pid == _foregroundPid)
+        {
+            // Same window of the same process as last time (a window dies with its process): looking the name up takes
+            // a snapshot of every process, so it's done only when the foreground window changes
+            procName = _foregroundProcessName;
+        }
+        else if (pid != 0)
         {
             try
             {
@@ -816,6 +947,9 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
             {
                 // Ignored
             }
+            _foregroundHwnd = hwnd;
+            _foregroundPid = pid;
+            _foregroundProcessName = procName;
         }
 
         if (GetWindowRect(hwnd, out var winRect))
@@ -1031,12 +1165,19 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
 
     private string? SampleTopCpuProcessName(DateTimeOffset nowUtc, DateTimeOffset previousSampleUtc)
     {
+        var elapsedSec = (nowUtc - previousSampleUtc).TotalSeconds;
         var isStaleBaseline = previousSampleUtc == DateTimeOffset.MinValue
-            || (nowUtc - previousSampleUtc) > TimeSpan.FromSeconds(20);
+            || elapsedSec > TopCpuStaleAfter.TotalSeconds
+            || elapsedSec <= 0;
         var prevProcCpuMs = _prevProcCpuMs;
-        var current = new Dictionary<int, (string Name, double CpuMs)>();
-        string? topName = null;
-        double topDeltaMs = 0;
+        var current = new Dictionary<int, ProcessCounters>();
+
+        if (ProcessSnapshot.TryReadChecked(current))
+        {
+            _prevProcCpuMs = current;
+            return isStaleBaseline ? null : BusiestProcess(current, prevProcCpuMs, elapsedSec);
+        }
+        current.Clear();
 
         try
         {
@@ -1055,20 +1196,7 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
                         continue;
                     }
 
-                    var totalMs = p.TotalProcessorTime.TotalMilliseconds;
-                    current[p.Id] = (name, totalMs);
-
-                    if (!isStaleBaseline
-                        && prevProcCpuMs.TryGetValue(p.Id, out var prev)
-                        && string.Equals(prev.Name, name, StringComparison.OrdinalIgnoreCase))
-                    {
-                        var deltaMs = totalMs - prev.CpuMs;
-                        if (deltaMs > topDeltaMs && deltaMs > 250.0)
-                        {
-                            topDeltaMs = deltaMs;
-                            topName = name;
-                        }
-                    }
+                    current[p.Id] = new ProcessCounters(name, p.TotalProcessorTime.TotalMilliseconds, 0, 0);
                 }
                 catch
                 {
@@ -1086,7 +1214,37 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
         }
 
         _prevProcCpuMs = current;
-        return isStaleBaseline ? null : topName;
+        return isStaleBaseline ? null : BusiestProcess(current, prevProcCpuMs, elapsedSec);
+    }
+
+    /// <summary>
+    /// The process that used the most CPU since the previous reading, if it used at least
+    /// <see cref="TopCpuMinMsPerSecond"/> (a rate, so it means the same at any sampling interval).
+    /// </summary>
+    private static string? BusiestProcess(
+        Dictionary<int, ProcessCounters> current,
+        Dictionary<int, ProcessCounters> previous,
+        double elapsedSec)
+    {
+        string? topName = null;
+        var topRate = TopCpuMinMsPerSecond;
+        foreach (var (pid, (name, cpuMs, _, _)) in current)
+        {
+            if (pid <= 4
+                || string.IsNullOrWhiteSpace(name)
+                || !previous.TryGetValue(pid, out var prev)
+                || !string.Equals(prev.Name, name, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            var rate = (cpuMs - prev.CpuMs) / elapsedSec;
+            if (rate > topRate)
+            {
+                topRate = rate;
+                topName = name;
+            }
+        }
+        return topName;
     }
 
     private void SamplePdhDiskCounter()

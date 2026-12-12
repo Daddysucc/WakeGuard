@@ -125,8 +125,13 @@ public sealed class DecisionLog
             eval.ShouldHoldSystemAwake,
             eval.SleepRemaining is { } rem ? Math.Round(rem.TotalMinutes, 2) : null,
             eval.HoldOrQuietReason);
-        // Which processes are running isn't used by Heuristic and would dominate the log
-        var snap = telemetry with { RunningProcessNames = new HashSet<string>(), SampledUtc = nowUtc };
+        // Which processes are running, and each adapter's traffic, aren't used by Heuristic and would dominate the log
+        var snap = telemetry with
+        {
+            RunningProcessNames = new HashSet<string>(),
+            AdapterNetworkKBps = new Dictionary<string, double>(),
+            SampledUtc = nowUtc
+        };
         Write(new DecisionLogEntry(nowUtc, DecisionLogEntry.Tick, snap, decision));
         return true;
     }

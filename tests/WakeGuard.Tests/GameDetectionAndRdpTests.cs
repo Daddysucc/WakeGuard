@@ -753,6 +753,77 @@ public sealed class GameDetectionAndRdpTests
     }
 
     [Fact]
+    public void StreamingHostLogState_FollowsSteamRemotePlaySessions()
+    {
+        var log = new StreamingHostLogState(StreamingHostLogFormat.Steam);
+        Assert.Null(log.IsConnected);
+
+        // Lines as Steam writes them to logs\streaming_log.txt
+        log.ObserveLine("[2026-12-12 01:40:02] Client version: 1765000000");
+        Assert.Null(log.IsConnected);
+        log.ObserveLine("[2026-12-12 01:46:53] Streaming started to Laptop at 192.0.2.10:27036, audio channels = 2, MTU = 1468\r");
+        Assert.True(log.IsConnected);
+
+        // Capture changes within the session aren't its end
+        log.ObserveLine("[2026-12-12 01:47:10] >>> Stopped desktop stream");
+        log.ObserveLine("[2026-12-12 01:47:10] >>> Switching video stream from DESKTOP to NONE");
+        log.ObserveLine("[2026-12-12 01:47:11] Lost Video Stream");
+        log.ObserveLine("[2026-12-12 01:47:12] Game Recording - game stopped");
+        Assert.True(log.IsConnected);
+
+        log.ObserveLine("[2026-12-12 01:56:18] Encoding complete");
+        Assert.False(log.IsConnected);
+
+        // A session the last run left open (Steam crashed or was killed) is forgotten when Steam starts again
+        log.ObserveLine("[2026-12-12 02:00:00] Streaming started to Laptop at 192.0.2.10:27036, audio channels = 2, MTU = 1468");
+        Assert.True(log.IsConnected);
+        log.ObserveLine("[2026-12-12 03:00:00] Client version: 1765000000");
+        Assert.Null(log.IsConnected);
+
+        // Sunshine's markers mean nothing in Steam's log, and the reverse
+        log.ObserveLine("[2026-12-12 03:01:00]: Info: CLIENT CONNECTED");
+        Assert.Null(log.IsConnected);
+        var sunshine = new StreamingHostLogState();
+        sunshine.ObserveLine("[2026-12-12 03:01:00] Streaming started to Laptop at 192.0.2.10:27036, audio channels = 2, MTU = 1468");
+        Assert.Null(sunshine.IsConnected);
+    }
+
+    [Fact]
+    public void StreamingHostDetector_JudgesSteamOnlyByItsLog_SoGameDownloadsArentStreams()
+    {
+        var d = new StreamingHostDetector();
+        var t = T0;
+
+        // Steam downloading a game: heavy traffic, no word from the log (or the log says no client)
+        for (var i = 0; i < 10; i++)
+        {
+            Assert.Null(d.Update(new Dictionary<string, double> { ["Steam"] = 40_000 }, t = t.AddSeconds(5)));
+            Assert.Null(d.Update(
+                new Dictionary<string, double> { ["Steam"] = 40_000 },
+                t = t.AddSeconds(5),
+                new Dictionary<string, bool> { ["Steam"] = false }));
+        }
+
+        // Streaming per the log: live whatever the traffic, and over the moment the log says so
+        var connected = new Dictionary<string, bool> { ["Steam"] = true };
+        Assert.Equal("Steam", d.Update(new Dictionary<string, double> { ["Steam"] = 0 }, t = t.AddSeconds(5), connected));
+        Assert.Equal("Steam", d.Update(new Dictionary<string, double> { ["Steam"] = 0 }, t = t.AddMinutes(10), connected));
+        Assert.Null(d.Update(
+            new Dictionary<string, double> { ["Steam"] = 0 },
+            t = t.AddSeconds(5),
+            new Dictionary<string, bool> { ["Steam"] = false }));
+
+        // Steam quitting ends it too
+        Assert.Equal("Steam", d.Update(new Dictionary<string, double> { ["Steam"] = 0 }, t = t.AddSeconds(5), connected));
+        Assert.Null(d.Update(new Dictionary<string, double>(), t.AddSeconds(5)));
+
+        // The laptop side of Steam Remote Play is a streaming client
+        Assert.True(StreamingClients.IsClient("streaming_client.exe"));
+        Assert.Equal("Steam Remote Play", StreamingClients.DisplayName("streaming_client"));
+        Assert.False(StreamingClients.IsClient("steam"));
+    }
+
+    [Fact]
     public void StreamEndTracker_RemembersTheEndUntilLocalInputOrANewStream()
     {
         var tracker = new StreamEndTracker();
@@ -962,6 +1033,119 @@ public sealed class GameDetectionAndRdpTests
         Assert.True(StreamingClients.IsClient("mstsc.exe"));
         Assert.Equal("Remote Desktop", StreamingClients.DisplayName("msrdc"));
         Assert.False(StreamingClients.IsClient("parsecd")); // host and viewer in one: judged as a host
+    }
+
+    [Fact]
+    public void StreamLeftOpenWithNoInput_StopsHoldingAfterItsOwnIdleLimit_WhileRdpKeepsItsOwn()
+    {
+        var cfg = new HeuristicConfig { Sensitivity = HeuristicSensitivity.Balanced, RdpIdleFallbackMinutes = 0 };
+        Assert.Equal(120, cfg.StreamIdleFallbackMinutes);
+        var rdp = new RemoteSessionSnapshot(true, "RDP", "LAPTOP", 1);
+
+        var eval = new HeuristicAutoSleepEvaluator(new HeuristicBaselineTracker(null, T0));
+        eval.Reset(T0);
+        Assert.Equal(HeuristicPhase.ActiveUse, eval.Evaluate(cfg, MakeTelemetry(inputIdle: TimeSpan.FromMinutes(119), rdp: SunshineLive), T0.AddMinutes(1)).Phase);
+        var past = eval.Evaluate(cfg, MakeTelemetry(inputIdle: TimeSpan.FromMinutes(121), rdp: SunshineLive), T0.AddMinutes(2));
+        Assert.NotEqual(HeuristicPhase.ActiveUse, past.Phase);
+        Assert.Contains("idle past 120m fallback", past.RdpStatusNote, StringComparison.Ordinal);
+
+        // Remote Desktop keeps its own setting (0 = hold while connected)
+        var rdpRes = eval.Evaluate(cfg, MakeTelemetry(inputIdle: TimeSpan.FromMinutes(300), rdp: rdp), T0.AddMinutes(3));
+        Assert.Equal(HeuristicPhase.ActiveUse, rdpRes.Phase);
+
+        // Auto-Sleep too
+        var auto = new AutoSleepEvaluator();
+        auto.Reset(T0);
+        var asCfg = new AutoSleepConfig { SleepIdleMinutes = 15, RdpIdleFallbackMinutes = 0 };
+        Assert.Contains("Sunshine", auto.Evaluate(asCfg, MakeTelemetry(inputIdle: TimeSpan.FromMinutes(100), rdp: SunshineLive), T0.AddMinutes(100)).SuppressedByReason, StringComparison.Ordinal);
+        Assert.True(auto.Evaluate(asCfg, MakeTelemetry(inputIdle: TimeSpan.FromMinutes(121), rdp: SunshineLive), T0.AddMinutes(121)).ShouldTriggerSleepWarning);
+    }
+
+    [Fact]
+    public void HostAndViewerApp_ViewingAnotherPc_IsAClientNotARemoteSession()
+    {
+        var parsecLive = new RemoteSessionSnapshot(false, null, null, 0, StreamingHost: "Parsec");
+        SystemTelemetrySnapshot Viewing(TimeSpan idle) =>
+            MakeTelemetry(inputIdle: idle, gpu: 30.0, netKBps: 5000, audioApps: ["parsecd.exe"], isFullscreen: true, fullscreenApp: "parsecd", rdp: parsecLive) with
+            {
+                ForegroundAppName = "parsecd",
+                TopNetworkProcessName = "parsecd",
+                TopNetworkKBps = 5000,
+                NetworkDownloadKBps = 5000,
+                NetworkUploadKBps = 60,
+                GpuVideoDecodePercent = 30
+            };
+        var cfg = new HeuristicConfig { Sensitivity = HeuristicSensitivity.Balanced, RdpIdleFallbackMinutes = 0, StreamIdleFallbackMinutes = 0 };
+
+        // Viewing: not "this PC used remotely", but a streaming client, let go after its idle limit
+        var eval = new HeuristicAutoSleepEvaluator(new HeuristicBaselineTracker(null, T0));
+        eval.Reset(T0);
+        var watching = eval.Evaluate(cfg, Viewing(TimeSpan.FromMinutes(30)), T0.AddMinutes(1));
+        Assert.Null(watching.RdpStatusNote);
+        Assert.Contains(watching.Signals, s => s.SignalKey == HeuristicAutoSleepEvaluator.ContextRowPrefix + "StreamClient");
+        var left = eval.Evaluate(cfg, Viewing(TimeSpan.FromMinutes(61)), T0.AddMinutes(2));
+        Assert.False(left.ShouldHoldSystemAwake);
+        Assert.Contains("left streaming", left.GameStatusNote, StringComparison.Ordinal);
+
+        // Hosting (the app isn't on screen here, traffic goes out): a remote session, and the decision sticks for the
+        // session even if the app comes to the front later
+        var host = new HeuristicAutoSleepEvaluator(new HeuristicBaselineTracker(null, T0));
+        host.Reset(T0);
+        var hosting = MakeTelemetry(inputIdle: TimeSpan.FromMinutes(30), rdp: parsecLive) with
+        {
+            ForegroundAppName = "game", TopNetworkProcessName = "parsecd", TopNetworkKBps = 3000, NetworkDownloadKBps = 40, NetworkUploadKBps = 3000
+        };
+        Assert.Contains("Parsec", host.Evaluate(cfg, hosting, T0.AddMinutes(1)).RdpStatusNote, StringComparison.Ordinal);
+        Assert.Contains("Parsec", host.Evaluate(cfg, Viewing(TimeSpan.FromMinutes(70)), T0.AddMinutes(2)).RdpStatusNote, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void UnknownAppThatStreamsLikeAClient_IsRecognisedByBehaviour_ButNeverADownload()
+    {
+        SystemTelemetrySnapshot CloudGaming(TimeSpan idle, DateTimeOffset now, double diskMBps = 0.2) =>
+            MakeTelemetry(inputIdle: idle, gpu: 25.0, netKBps: 8000, diskMBps: diskMBps, audioApps: ["chrome.exe"], isFullscreen: true, fullscreenApp: "chrome") with
+            {
+                SampledUtc = now,
+                ForegroundAppName = "chrome",
+                TopNetworkProcessName = "chrome",
+                TopNetworkKBps = 8000,
+                NetworkDownloadKBps = 8000,
+                NetworkUploadKBps = 120,
+                GpuVideoDecodePercent = 30,
+                IsDiskTelemetryAvailable = true
+            };
+
+        var tracker = new StreamingClientTracker();
+        Assert.Null(tracker.Observe(CloudGaming(TimeSpan.Zero, T0), null, T0).Client);
+        Assert.Null(tracker.Observe(CloudGaming(TimeSpan.Zero, T0.AddMinutes(1)), null, T0.AddMinutes(1)).Client);
+        var seen = tracker.Observe(CloudGaming(TimeSpan.Zero, T0.AddMinutes(2)), null, T0.AddMinutes(2));
+        Assert.Equal("chrome", seen.Client);
+        Assert.True(seen.RecognisedByBehaviour);
+        // Off screen: no longer the client
+        Assert.Null(tracker.Observe(CloudGaming(TimeSpan.Zero, T0.AddMinutes(3)) with { IsFullscreenAppActive = false, ForegroundAppName = "explorer" }, null, T0.AddMinutes(3)).Client);
+
+        // The same traffic written to disk is a download: never a stream
+        var dl = new StreamingClientTracker();
+        for (var i = 0; i <= 5; i++)
+        {
+            Assert.Null(dl.Observe(CloudGaming(TimeSpan.Zero, T0.AddMinutes(i), diskMBps: 7.5), null, T0.AddMinutes(i)).Client);
+        }
+
+        // In Heuristic it waits as long as media left playing does (4h by default), not the 60m for named clients
+        var cfg = new HeuristicConfig { Sensitivity = HeuristicSensitivity.Balanced };
+        var eval = new HeuristicAutoSleepEvaluator(new HeuristicBaselineTracker(null, T0));
+        eval.Reset(T0);
+        for (var i = 0; i <= 2; i++)
+        {
+            eval.Evaluate(cfg, CloudGaming(TimeSpan.FromSeconds(30), T0.AddMinutes(i)), T0.AddMinutes(i));
+        }
+        var at90 = eval.Evaluate(cfg, CloudGaming(TimeSpan.FromMinutes(90), T0.AddMinutes(3)), T0.AddMinutes(3));
+        Assert.True(at90.ShouldHoldSystemAwake);
+        Assert.Contains(at90.Signals, s => s.SignalKey == HeuristicAutoSleepEvaluator.ContextRowPrefix + "StreamClient"
+            && s.ReasonText.Contains("recognised from how it streams", StringComparison.Ordinal)
+            && s.ReasonText.Contains("240 min", StringComparison.Ordinal));
+        var at241 = eval.Evaluate(cfg, CloudGaming(TimeSpan.FromMinutes(241), T0.AddMinutes(4)), T0.AddMinutes(4));
+        Assert.False(at241.ShouldHoldSystemAwake);
     }
 
     [Fact]

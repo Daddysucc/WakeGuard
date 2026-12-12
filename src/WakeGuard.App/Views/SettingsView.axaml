@@ -140,7 +140,7 @@
                             ColumnDefinitions="*,Auto"
                             ColumnSpacing="12"
                             Background="Transparent"
-                            ToolTip.Tip="How frequently WakeGuard polls powercfg /requests, idle time, and power plan state.">
+                            ToolTip.Tip="How often WakeGuard checks for wakelocks (powercfg /requests) and the power plan while you're away or a WakeGuard window is open. While you're using the PC and no window is open, it checks every 2 minutes at most, as nothing is decided from wakelocks then.">
                             <StackPanel Grid.Column="0" Spacing="1" VerticalAlignment="Center">
                                 <TextBlock
                                     Text="Poll interval"

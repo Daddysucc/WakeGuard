@@ -23,11 +23,19 @@ public sealed class StreamingHostDetector
         ["remoting_host"] = "Chrome Remote Desktop",
         ["SRServer"] = "Splashtop",
         ["nvstreamer"] = "GeForce GameStream",
+        ["steam"] = "Steam",
         ["VirtualDesktop.Streamer"] = "Virtual Desktop",
         ["tvnserver"] = "TightVNC",
         ["winvnc"] = "VNC",
         ["vncserver"] = "RealVNC"
     };
+
+    /// <summary>
+    /// Hosts judged only by their own log, never by traffic: Steam moves far more data downloading games than streaming
+    /// them. With no word from the log they never count as streaming. (A missed end is still released by the stream
+    /// idle limit.)
+    /// </summary>
+    public static readonly IReadOnlySet<string> LogOnlyHosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "Steam" };
 
     public const double StartKBps = 250.0;
     public const double StayKBps = 30.0;
@@ -72,6 +80,13 @@ public sealed class StreamingHostDetector
             }
             st.LastKBps = kbps;
 
+            if (LogOnlyHosts.Contains(host))
+            {
+                st.BusySamples = 0;
+                st.QuietSinceUtc = null;
+                st.Active = connectedByHost is not null && connectedByHost.TryGetValue(host, out var logSays) && logSays;
+                continue;
+            }
             if (connectedByHost is not null && connectedByHost.TryGetValue(host, out var connected))
             {
                 UpdateFromLog(st, connected, kbps, nowUtc);

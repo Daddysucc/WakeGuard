@@ -86,7 +86,12 @@ public partial class App : Application
             _updateService = new UpdateService(store, ExitApplication);
 
             _powerListener = new PowerBroadcastListener();
-            _powerListener.SessionEnding += (_, _) => Dispatcher.UIThread.Post(ExitApplication);
+            _powerListener.SessionEnding += (_, _) =>
+            {
+                // Saved here, not only on exit: Windows can end the process before the posted exit runs
+                _sleepControl?.SaveLearningNow();
+                Dispatcher.UIThread.Post(ExitApplication);
+            };
             _powerListener.Start();
 
             _monitoring = new MonitoringService(

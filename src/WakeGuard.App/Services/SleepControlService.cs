@@ -6,8 +6,10 @@ using WakeGuard.Core.Storage;
 namespace WakeGuard.App.Services;
 
 /// <summary>
-/// Background 1-second timer wrapper around <see cref="SleepControlCoordinator"/>.
-/// Runs telemetry sampling and evaluation off the UI thread even while MainWindow is hidden in the tray.
+/// Background timer wrapper around <see cref="SleepControlCoordinator"/>.
+/// Runs telemetry sampling and evaluation off the UI thread even while MainWindow is hidden in the tray, as often as
+/// <see cref="TickCadence"/> says: every second while a window shows live readouts, every 5 s while you're away and
+/// the PC is being judged, and every 30 s otherwise.
 /// </summary>
 public sealed class SleepControlService : IDisposable
 {
@@ -17,6 +19,8 @@ public sealed class SleepControlService : IDisposable
     private static readonly TimeSpan StallCheckInterval = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan StallThreshold = TimeSpan.FromSeconds(30);
 
+    private PeriodicTimer? _loopTimer;
+    private volatile bool _liveUiActive;
     private Task? _loopTask;
     private bool _disposed;
     private long _tickStartedMs;
@@ -64,6 +68,9 @@ public sealed class SleepControlService : IDisposable
     public bool IsHibernateAvailable => _coordinator.IsHibernateAvailable;
     public bool IsModernStandbyS0ix => _coordinator.IsModernStandbyS0ix;
 
+    /// <inheritdoc cref="SleepControlCoordinator.SaveLearningNow"/>
+    public void SaveLearningNow() => _coordinator.SaveLearningNow();
+
     public bool PollMediaPreview
     {
         get => _coordinator.PollMediaPreview;
@@ -74,6 +81,51 @@ public sealed class SleepControlService : IDisposable
     {
         get => _coordinator.PollHeuristicPreview;
         set => _coordinator.PollHeuristicPreview = value;
+    }
+
+    /// <summary>
+    /// Whether a WakeGuard window is showing live readouts: they refresh every second, and tick at once when one opens.
+    /// </summary>
+    public bool LiveUiActive
+    {
+        get => _liveUiActive;
+        set
+        {
+            if (_liveUiActive == value)
+            {
+                return;
+            }
+            _liveUiActive = value;
+            if (_telemetry is WindowsSystemTelemetryProvider windowsTelemetry)
+            {
+                windowsTelemetry.LiveUiActive = value;
+            }
+            _coordinator.LiveUiActive = value;
+            UpdateTickPeriod();
+            if (value)
+            {
+                ScheduleImmediateTick();
+            }
+        }
+    }
+
+    private void UpdateTickPeriod()
+    {
+        try
+        {
+            if (_loopTimer is { } timer)
+            {
+                var period = TickCadence.Next(_coordinator.LatestState, _liveUiActive);
+                if (timer.Period != period)
+                {
+                    timer.Period = period;
+                }
+            }
+        }
+        catch (ObjectDisposedException)
+        {
+            // Shutting down
+        }
     }
 
     public event EventHandler<SleepControlLiveState>? StateChanged;
@@ -94,7 +146,8 @@ public sealed class SleepControlService : IDisposable
 
         await SafeTickAsync("startup").ConfigureAwait(false);
 
-        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
+        using var timer = new PeriodicTimer(TickCadence.Next(_coordinator.LatestState, _liveUiActive));
+        _loopTimer = timer;
         try
         {
             while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
@@ -103,17 +156,22 @@ public sealed class SleepControlService : IDisposable
                 {
                     await SafeTickAsync("loop").ConfigureAwait(false);
                 }
+                UpdateTickPeriod();
             }
         }
         catch (OperationCanceledException)
         {
             // Normal shutdown
         }
+        finally
+        {
+            _loopTimer = null;
+        }
     }
 
     /// <summary>
     /// Runs one tick and never lets an exception escape: a single faulted tick must not end the
-    /// 1-second loop, or every live readout and auto-sleep decision freezes until restart.
+    /// loop, or every live readout and auto-sleep decision freezes until restart.
     /// </summary>
     private async Task SafeTickAsync(string source, bool trackStall = true)
     {

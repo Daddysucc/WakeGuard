@@ -37,7 +37,7 @@ internal sealed class TopIoProcessSampler(IoAttribution attribution)
         {
             if (_lastDiskUtc != DateTimeOffset.MinValue && nowUtc > _lastDiskUtc)
             {
-                var seconds = Math.Min((nowUtc - _lastDiskUtc).TotalSeconds, 30.0);
+                var seconds = Math.Min((nowUtc - _lastDiskUtc).TotalSeconds, MaxWindowSeconds);
                 // Trapezoid between the two readings
                 _diskMB += (_lastDiskMBps + diskMBps) / 2.0 * seconds;
                 _diskSeconds += seconds;
@@ -54,38 +54,34 @@ internal sealed class TopIoProcessSampler(IoAttribution attribution)
         var current = new Dictionary<int, (string Name, ulong ReadWrite, ulong Other)>();
         var samples = new List<ProcessIoSample>();
 
-        foreach (var p in Process.GetProcesses())
+        // One kernel snapshot of every process; asking each one in turn is the fallback
+        var snapshot = new Dictionary<int, ProcessCounters>();
+        if (ProcessSnapshot.TryReadChecked(snapshot))
         {
-            try
+            foreach (var (pid, counters) in snapshot)
             {
-                if (p.Id <= 4 || !RequestOwnerActivitySampler.TryReadCounters(p.Id, out _, out _, out var readWrite, out var other))
-                {
-                    continue;
-                }
+                current[pid] = (counters.Name, counters.ReadWrite, counters.Other);
+            }
+        }
+        else
+        {
+            ReadEachProcess(current);
+        }
 
-                var name = p.ProcessName;
-                current[p.Id] = (name, readWrite, other);
-                if (elapsedSec is > 0 and < 60
-                    && _previous.TryGetValue(p.Id, out var prev)
-                    && string.Equals(prev.Name, name, StringComparison.OrdinalIgnoreCase)
-                    && readWrite >= prev.ReadWrite
-                    && other >= prev.Other)
-                {
-                    samples.Add(new ProcessIoSample(
-                        p.Id,
-                        name,
-                        (readWrite - prev.ReadWrite) / 1024.0 / elapsedSec,
-                        (other - prev.Other) / 1024.0 / elapsedSec,
-                        connected.Contains(p.Id)));
-                }
-            }
-            catch
+        foreach (var (pid, (name, readWrite, other)) in current)
+        {
+            if (elapsedSec is > 0 and < MaxWindowSeconds
+                && _previous.TryGetValue(pid, out var prev)
+                && string.Equals(prev.Name, name, StringComparison.OrdinalIgnoreCase)
+                && readWrite >= prev.ReadWrite
+                && other >= prev.Other)
             {
-                // Exited or protected
-            }
-            finally
-            {
-                p.Dispose();
+                samples.Add(new ProcessIoSample(
+                    pid,
+                    name,
+                    (readWrite - prev.ReadWrite) / 1024.0 / elapsedSec,
+                    (other - prev.Other) / 1024.0 / elapsedSec,
+                    connected.Contains(pid)));
             }
         }
 
@@ -101,5 +97,30 @@ internal sealed class TopIoProcessSampler(IoAttribution attribution)
         _previous = current;
         _previousUtc = nowUtc;
         _result = samples.Count > 0 ? attribution.Attribute(samples, diskKBps) : Empty;
+    }
+
+    /// <summary>Readings further apart than this (the PC was quiet or asleep in between) start afresh.</summary>
+    private const double MaxWindowSeconds = 90;
+
+    private static void ReadEachProcess(Dictionary<int, (string Name, ulong ReadWrite, ulong Other)> into)
+    {
+        foreach (var p in Process.GetProcesses())
+        {
+            try
+            {
+                if (p.Id > 4 && RequestOwnerActivitySampler.TryReadCounters(p.Id, out _, out _, out var readWrite, out var other))
+                {
+                    into[p.Id] = (p.ProcessName, readWrite, other);
+                }
+            }
+            catch
+            {
+                // Exited or protected
+            }
+            finally
+            {
+                p.Dispose();
+            }
+        }
     }
 }

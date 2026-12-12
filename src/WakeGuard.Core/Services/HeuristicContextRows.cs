@@ -31,6 +31,8 @@ public sealed partial class HeuristicAutoSleepEvaluator
         bool StreamLeftUntouched,
         string? StreamClient,
         bool StreamClientLeft,
+        int StreamClientMinutes,
+        bool StreamClientLearned,
         IReadOnlyList<string> MediaApps,
         double MediaCutoffMinutes,
         bool MediaCutoffLearned,
@@ -527,7 +529,7 @@ public sealed partial class HeuristicAutoSleepEvaluator
         if (f.Remote is { IsRemoteActive: true } remote)
         {
             var lines = new List<string>();
-            var fallback = f.Config.RdpIdleFallbackMinutes;
+            var fallback = RemoteSessionSnapshot.IdleLimitMinutes(remote, f.Config.RdpIdleFallbackMinutes, f.Config.StreamIdleFallbackMinutes);
             var state = !f.Config.RespectActiveRdpSession
                 ? "remote sessions are set not to keep the PC awake"
                 : f.RemoteHolding
@@ -568,17 +570,18 @@ public sealed partial class HeuristicAutoSleepEvaluator
         // ---- Streaming clients: this PC showing another one's screen
         if (f.StreamClient is { } client)
         {
-            var limit = Math.Clamp(f.Config.StreamClientIdleMinutes, 0, 480);
+            var limit = f.StreamClientMinutes;
             var name = StreamingClients.DisplayName(client);
+            var how = f.StreamClientLearned ? "recognised from how it streams" : "showing another computer's screen here";
             var clientIdle = KeepAwakeRuleEvaluator.FormatTimeSpanCompact(f.InputIdle);
             var line = limit <= 0
-                ? $"{name}: showing another computer's screen here · set to keep this PC awake while it streams"
+                ? $"{name}: {how} · set to keep this PC awake while it streams"
                 : f.StreamClientLeft
-                    ? $"{name}: showing another computer's screen here · no input for {clientIdle}, so the stream no longer keeps this PC awake"
-                    : $"{name}: showing another computer's screen here · with no input for {limit} min, the stream stops keeping this PC awake";
+                    ? $"{name}: {how} · no input for {clientIdle}, so the stream no longer keeps this PC awake"
+                    : $"{name}: {how} · with no input for {limit} min, the stream stops keeping this PC awake";
             rows.Add(ContextRow(
                 "StreamClient", "Streaming", name, limit <= 0 ? "Off" : $"Idle limit {limit}m", !f.StreamClientLeft, line,
-                "An app showing another computer's screen on this one (Moonlight, Remote Desktop, GeForce NOW, a VNC viewer). Its video, sound and download count as you using this PC, until nobody has touched it for the idle limit.",
+                "An app showing another computer's screen on this one (Moonlight, Steam Remote Play, Remote Desktop, GeForce NOW, a VNC viewer). Its video, sound and download count as you using this PC, until nobody has touched it for the idle limit.",
                 [line]));
         }
 

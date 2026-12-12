@@ -52,6 +52,8 @@ public sealed class MonitoringService : IDisposable
 
     private PeriodicTimer? _loopTimer;
     private int _pollIntervalSeconds = 30;
+    private volatile bool _liveUiActive;
+    private DateTimeOffset _lastPollUtc = DateTimeOffset.MinValue;
     private bool _toastNotificationsEnabled = true;
 
     private Task? _loopTask;
@@ -320,6 +322,27 @@ public sealed class MonitoringService : IDisposable
         }
     }
 
+    /// <summary>
+    /// Whether a WakeGuard window is showing live readouts: timed scans then run at the configured interval even while
+    /// you're at the PC, and one runs at once if the last is older than that.
+    /// </summary>
+    public bool LiveUiActive
+    {
+        get => _liveUiActive;
+        set
+        {
+            if (_liveUiActive == value)
+            {
+                return;
+            }
+            _liveUiActive = value;
+            if (value && DateTimeOffset.UtcNow - _lastPollUtc >= TimeSpan.FromSeconds(_pollIntervalSeconds))
+            {
+                _ = TriggerRefreshAsync(forceOverrideRefresh: false);
+            }
+        }
+    }
+
     public Task TriggerRefreshAsync(bool forceOverrideRefresh = true) =>
         ExecutePollOnceAsync(forceOverrideRefresh, _cts.Token);
 
@@ -334,6 +357,10 @@ public sealed class MonitoringService : IDisposable
         {
             while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
             {
+                if (!ShouldRunTimedPoll())
+                {
+                    continue;
+                }
                 await SafePollAsync(forceOverrideRefresh: false, ct).ConfigureAwait(false);
             }
         }
@@ -345,6 +372,22 @@ public sealed class MonitoringService : IDisposable
         {
             _loopTimer = null;
         }
+    }
+
+    /// <summary>Timed scans thin out to every two minutes while you're at the PC (see TickCadence).</summary>
+    private bool ShouldRunTimedPoll()
+    {
+        var now = DateTimeOffset.UtcNow;
+        TimeSpan inputIdle;
+        try
+        {
+            inputIdle = _idleProvider.GetIdleSnapshot(now, _powerListener.LastResumeUtc).RawIdleTime;
+        }
+        catch
+        {
+            return true;
+        }
+        return TickCadence.ShouldScanWakelocks(inputIdle, _liveUiActive, now - _lastPollUtc);
     }
 
     /// <summary>
@@ -382,6 +425,7 @@ public sealed class MonitoringService : IDisposable
         try
         {
             var now = DateTimeOffset.UtcNow;
+            _lastPollUtc = now;
 
             if (_isPaused)
             {

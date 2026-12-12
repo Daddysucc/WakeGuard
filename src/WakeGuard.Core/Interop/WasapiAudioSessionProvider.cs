@@ -14,7 +14,8 @@ public interface IAudioSessionProvider
 /// <summary>
 /// Lightweight, read-only Windows Core Audio (WASAPI) COM interop for enumerating
 /// currently active render audio sessions and peak levels without third-party dependencies.
-/// All COM references are deterministically released.
+/// Devices and their sessions are kept between samples and listed again only when Windows reports a change (see
+/// <c>Endpoint</c>), so a sample costs a few calls per known session rather than a full listing.
 /// </summary>
 public sealed partial class WasapiAudioSessionProvider : IAudioSessionProvider
 {
@@ -36,94 +37,453 @@ public sealed partial class WasapiAudioSessionProvider : IAudioSessionProvider
     private static readonly PropertyKey PkeyDeviceInstanceId = new(
         new Guid("78C34FC8-104A-4ACA-9EA4-524D52996E57"), 256);
 
+    private const int AudioSessionStateExpired = 2;
+
+    /// <summary>
+    /// How often everything is listed afresh even though Windows reports no change: a safety net for a missed
+    /// notification or a restarted audio service, and it lets go of sessions whose apps have closed. A listing costs a
+    /// few milliseconds, so this bounds a missed new session to two minutes for next to nothing.
+    /// </summary>
+    private const long RelistEveryMs = 2 * 60 * 1000;
+
+    /// <summary>How often each known session is asked for its state, in case a state notification went missing.</summary>
+    private const long StatePollEveryMs = 30 * 1000;
+
+    /// <summary>How soon to list everything afresh after a call into a session fails.</summary>
+    private const long RelistAfterFailureMs = 30 * 1000;
+
     public IReadOnlyList<AudioSessionInfo> GetActiveRenderSessions() =>
         EnumerateActiveSessions(ERender);
 
     public IReadOnlyList<AudioSessionInfo> GetActiveCaptureSessions() =>
         EnumerateActiveSessions(ECapture);
 
+    /// <summary>
+    /// What's kept per audio device between samples: listing devices and their sessions is the costly part of a
+    /// sample (about 10 ms with many virtual devices), so it's done only when Windows reports that a device or session
+    /// appeared, and every <see cref="RelistEveryMs"/> regardless. A sample then just asks each known session whether
+    /// it's playing. Guarded by <see cref="Gate"/>.
+    /// </summary>
+    private sealed class Endpoint
+    {
+        public required int DataFlow { get; init; }
+        public required string FriendlyName { get; init; }
+        public string? InstanceId { get; init; }
+        public IAudioSessionManager2? Manager { get; init; }
+        public object? ManagerObject { get; init; }
+        public IAudioEndpointVolume? Volume { get; init; }
+        public object? VolumeObject { get; init; }
+        public SessionWatcher? Watcher { get; set; }
+        public List<Session>? Sessions { get; set; }
+
+        public void ReleaseSessions()
+        {
+            if (Sessions is null)
+            {
+                return;
+            }
+            foreach (var session in Sessions)
+            {
+                session.Release();
+            }
+            Sessions = null;
+        }
+
+        public void Release()
+        {
+            if (Watcher is not null && Manager is not null)
+            {
+                try
+                {
+                    Manager.UnregisterSessionNotification(Watcher);
+                }
+                catch (Exception ex) when (ex is COMException or InvalidCastException)
+                {
+                    // The audio service is gone; nothing left to unregister from
+                }
+            }
+            Watcher = null;
+            ReleaseSessions();
+            ReleaseCom(Manager);
+            if (!ReferenceEquals(ManagerObject, Manager))
+            {
+                ReleaseCom(ManagerObject);
+            }
+            ReleaseCom(Volume);
+            if (!ReferenceEquals(VolumeObject, Volume))
+            {
+                ReleaseCom(VolumeObject);
+            }
+        }
+    }
+
+    /// <summary>
+    /// One audio session as listed, with what never changes for it read once. Windows tells it when the session starts
+    /// or stops playing (on an audio service thread, so it only records the state), which means a sample makes no calls
+    /// at all for the many sessions that sit idle.
+    /// </summary>
+    [ComVisible(true)]
+    private sealed class Session : IAudioSessionEvents
+    {
+        private volatile int _state = -1;
+        private volatile bool _disconnected;
+
+        public required IAudioSessionControl Control { get; init; }
+        public IAudioMeterInformation? Meter { get; init; }
+        public ISimpleAudioVolume? SimpleVolume { get; init; }
+        public required uint ProcessId { get; init; }
+        public required bool IsSystemSounds { get; init; }
+        public string? ProcessName { get; set; }
+        public string? ExecutablePath { get; set; }
+
+        /// <summary>Whether Windows reports state changes; if not, the state is asked for every sample.</summary>
+        public bool Watched { get; set; }
+
+        public int State
+        {
+            get => _state;
+            set => _state = value;
+        }
+
+        /// <summary>The device went away, the audio service stopped, or similar.</summary>
+        public bool Disconnected => _disconnected;
+
+        /// <summary>Expired, disconnected or no longer answering: skipped until the next listing drops it.</summary>
+        public bool Gone { get; set; }
+
+        public void Release()
+        {
+            if (Watched)
+            {
+                try
+                {
+                    Control.UnregisterAudioSessionNotification(this);
+                }
+                catch (Exception ex) when (ex is COMException or InvalidCastException)
+                {
+                    // The audio service is gone; nothing left to unregister from
+                }
+                Watched = false;
+            }
+            ReleaseCom(Control);
+        }
+
+        public int OnStateChanged(int newState)
+        {
+            _state = newState;
+            return 0;
+        }
+
+        public int OnSessionDisconnected(int disconnectReason)
+        {
+            _disconnected = true;
+            return 0;
+        }
+
+        public int OnDisplayNameChanged(IntPtr newDisplayName, IntPtr eventContext) => 0;
+
+        public int OnIconPathChanged(IntPtr newIconPath, IntPtr eventContext) => 0;
+
+        public int OnSimpleVolumeChanged(float newVolume, int newMute, IntPtr eventContext) => 0;
+
+        public int OnChannelVolumeChanged(uint channelCount, IntPtr newChannelVolumes, uint changedChannel, IntPtr eventContext) => 0;
+
+        public int OnGroupingParamChanged(IntPtr newGroupingParam, IntPtr eventContext) => 0;
+    }
+
+    /// <summary>
+    /// Told by Windows when a session appears on a device. Runs on an audio service thread, so it only raises a flag
+    /// for the next sample to act on.
+    /// </summary>
+    [ComVisible(true)]
+    private sealed class SessionWatcher : IAudioSessionNotification
+    {
+        private volatile bool _sessionCreated;
+
+        public bool SessionCreated
+        {
+            get => _sessionCreated;
+            set => _sessionCreated = value;
+        }
+
+        public int OnSessionCreated(IntPtr newSession)
+        {
+            _sessionCreated = true;
+            return 0;
+        }
+    }
+
+    /// <summary>Told by Windows when an audio device is added, removed, enabled or disabled; raises a flag only.</summary>
+    [ComVisible(true)]
+    private sealed class DeviceWatcher : IMMNotificationClient
+    {
+        public int OnDeviceStateChanged(IntPtr deviceId, uint newState) => MarkDevicesChanged();
+
+        public int OnDeviceAdded(IntPtr deviceId) => MarkDevicesChanged();
+
+        public int OnDeviceRemoved(IntPtr deviceId) => MarkDevicesChanged();
+
+        public int OnDefaultDeviceChanged(int dataFlow, int role, IntPtr defaultDeviceId) => 0;
+
+        public int OnPropertyValueChanged(IntPtr deviceId, PropertyKey key) => 0;
+
+        private static int MarkDevicesChanged()
+        {
+            Interlocked.Or(ref _devicesChanged, (1 << ERender) | (1 << ECapture));
+            return 0;
+        }
+    }
+
+    private static readonly object Gate = new();
+    private static IMMDeviceEnumerator? _enumerator;
+    private static DeviceWatcher? _deviceWatcher;
+    private static readonly Dictionary<string, Endpoint> Endpoints = new(StringComparer.Ordinal);
+
+    /// <summary>When each kind of device (render, capture) is next listed afresh; 0 = never listed yet.</summary>
+    private static readonly long[] NextRelistMs = new long[2];
+
+    /// <summary>When each kind of device next has every session's state asked for directly.</summary>
+    private static readonly long[] NextStatePollMs = new long[2];
+
+    /// <summary>One bit per kind of device, set by <see cref="DeviceWatcher"/>.</summary>
+    private static int _devicesChanged;
+
     private static List<AudioSessionInfo> EnumerateActiveSessions(int dataFlow)
     {
         var results = new List<AudioSessionInfo>();
-        IMMDeviceEnumerator? enumerator = null;
-        IMMDeviceCollection? collection = null;
-
-        try
+        lock (Gate)
         {
-            var enumType = Type.GetTypeFromCLSID(ClsidMmDeviceEnumerator, throwOnError: true)!;
-            enumerator = (IMMDeviceEnumerator)Activator.CreateInstance(enumType)!;
-
-            var hr = enumerator.EnumAudioEndpoints(dataFlow, DeviceStateActive, out collection);
-            if (hr != 0 || collection is null)
+            try
             {
-                return results;
-            }
-
-            if (collection.GetCount(out var deviceCount) != 0)
-            {
-                return results;
-            }
-
-            for (uint i = 0; i < deviceCount; i++)
-            {
-                IMMDevice? device = null;
-                try
+                if (_enumerator is null)
                 {
-                    if (collection.Item(i, out device) != 0 || device is null)
+                    var enumType = Type.GetTypeFromCLSID(ClsidMmDeviceEnumerator, throwOnError: true)!;
+                    _enumerator = (IMMDeviceEnumerator)Activator.CreateInstance(enumType)!;
+                    var watcher = new DeviceWatcher();
+                    if (_enumerator.RegisterEndpointNotificationCallback(watcher) == 0)
+                    {
+                        _deviceWatcher = watcher;
+                    }
+                }
+
+                var nowMs = Environment.TickCount64;
+                var flowBit = 1 << dataFlow;
+                // Cleared before listing, so a change that lands while listing is picked up next time
+                var devicesChanged = (Interlocked.And(ref _devicesChanged, ~flowBit) & flowBit) != 0;
+                if (nowMs >= NextRelistMs[dataFlow] || _deviceWatcher is null)
+                {
+                    ReleaseEndpoints(dataFlow);
+                    NextRelistMs[dataFlow] = nowMs + RelistEveryMs;
+                    devicesChanged = true;
+                }
+                if (devicesChanged)
+                {
+                    ListDevices(dataFlow);
+                }
+
+                // Session states come from Windows' notifications; asking every session directly now and then
+                // covers a notification that never arrives
+                var pollStates = nowMs >= NextStatePollMs[dataFlow];
+                if (pollStates)
+                {
+                    NextStatePollMs[dataFlow] = nowMs + StatePollEveryMs;
+                }
+
+                List<string>? failed = null;
+                foreach (var (endpointId, endpoint) in Endpoints)
+                {
+                    if (endpoint.DataFlow != dataFlow)
                     {
                         continue;
                     }
+                    try
+                    {
+                        ReadDeviceSessions(endpoint, endpointId, results, nowMs, pollStates);
+                    }
+                    catch (COMException)
+                    {
+                        // Endpoint disconnected or inaccessible: open it afresh next time
+                        (failed ??= []).Add(endpointId);
+                    }
+                }
+                if (failed is not null)
+                {
+                    foreach (var endpointId in failed)
+                    {
+                        if (Endpoints.Remove(endpointId, out var stale))
+                        {
+                            stale.Release();
+                        }
+                    }
+                    Interlocked.Or(ref _devicesChanged, flowBit);
+                }
+            }
+            catch (Exception ex) when (ex is COMException or InvalidCastException)
+            {
+                // Audio service unavailable, stopped or restarted: start over next time
+                ReleaseAll();
+            }
+        }
 
-                    ReadDeviceSessions(device, results);
+        return results;
+    }
+
+    /// <summary>Lists the connected devices of one kind, opening new ones and letting go of ones that are gone.</summary>
+    private static void ListDevices(int dataFlow)
+    {
+        IMMDeviceCollection? collection = null;
+        try
+        {
+            var hr = _enumerator!.EnumAudioEndpoints(dataFlow, DeviceStateActive, out collection);
+            if (hr != 0)
+            {
+                // Audio service unavailable: start over from a new enumerator next time
+                throw new COMException("Listing audio devices failed", hr);
+            }
+            if (collection is null || collection.GetCount(out var deviceCount) != 0)
+            {
+                return;
+            }
+
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            for (uint i = 0; i < deviceCount; i++)
+            {
+                IMMDevice? device = null;
+                string? endpointId = null;
+                try
+                {
+                    if (collection.Item(i, out device) != 0 || device is null || device.GetId(out endpointId) != 0 || endpointId is null)
+                    {
+                        continue;
+                    }
+                    seen.Add(endpointId);
+                    if (!Endpoints.ContainsKey(endpointId))
+                    {
+                        Endpoints[endpointId] = OpenEndpoint(device, endpointId, dataFlow);
+                    }
                 }
                 catch (COMException)
                 {
-                    // Endpoint disconnected or inaccessible; skip cleanly.
+                    // Device vanished while being opened; the removal notification lists again
                 }
                 finally
                 {
                     ReleaseCom(device);
                 }
             }
-        }
-        catch (COMException)
-        {
-            // Audio service unavailable or stopped.
+
+            // Devices of this kind that are gone
+            foreach (var gone in Endpoints.Where(kv => kv.Value.DataFlow == dataFlow && !seen.Contains(kv.Key)).ToList())
+            {
+                gone.Value.Release();
+                Endpoints.Remove(gone.Key);
+            }
         }
         finally
         {
             ReleaseCom(collection);
-            ReleaseCom(enumerator);
         }
-
-        return results;
     }
 
-    private static void ReadDeviceSessions(IMMDevice device, List<AudioSessionInfo> results)
+    private static void ReleaseEndpoints(int dataFlow)
     {
-        device.GetId(out var endpointId);
+        foreach (var kv in Endpoints.Where(kv => kv.Value.DataFlow == dataFlow).ToList())
+        {
+            kv.Value.Release();
+            Endpoints.Remove(kv.Key);
+        }
+    }
+
+    private static void ReleaseAll()
+    {
+        foreach (var endpoint in Endpoints.Values)
+        {
+            endpoint.Release();
+        }
+        Endpoints.Clear();
+        if (_enumerator is not null && _deviceWatcher is not null)
+        {
+            try
+            {
+                _enumerator.UnregisterEndpointNotificationCallback(_deviceWatcher);
+            }
+            catch (Exception ex) when (ex is COMException or InvalidCastException)
+            {
+                // The audio service is gone; nothing left to unregister from
+            }
+        }
+        _deviceWatcher = null;
+        ReleaseCom(_enumerator);
+        _enumerator = null;
+        Array.Clear(NextRelistMs);
+        Array.Clear(NextStatePollMs);
+    }
+
+    private static Endpoint OpenEndpoint(IMMDevice device, string endpointId, int dataFlow)
+    {
         var (friendlyName, instanceId) = ReadEndpointProperties(device, endpointId);
-        var endpointMuted = IsEndpointMuted(device);
 
-        object? managerObj = null;
-        IAudioSessionManager2? manager = null;
-        IAudioSessionEnumerator? sessionEnum = null;
-
+        object? volumeObj = null;
         try
         {
-            var hr = device.Activate(in IidIAudioSessionManager2, ClsCtxAll, IntPtr.Zero, out managerObj);
-            if (hr != 0 || managerObj is not IAudioSessionManager2 sessionManager)
+            if (device.Activate(in IidIAudioEndpointVolume, ClsCtxAll, IntPtr.Zero, out volumeObj) != 0)
             {
-                return;
+                volumeObj = null;
             }
+        }
+        catch (COMException)
+        {
+            // Virtual endpoints may not expose IAudioEndpointVolume
+            volumeObj = null;
+        }
 
-            manager = sessionManager;
-            if (manager.GetSessionEnumerator(out sessionEnum) != 0 || sessionEnum is null)
+        object? managerObj = null;
+        if (device.Activate(in IidIAudioSessionManager2, ClsCtxAll, IntPtr.Zero, out managerObj) != 0)
+        {
+            managerObj = null;
+        }
+
+        return new Endpoint
+        {
+            DataFlow = dataFlow,
+            FriendlyName = friendlyName,
+            InstanceId = instanceId,
+            ManagerObject = managerObj,
+            Manager = managerObj as IAudioSessionManager2,
+            VolumeObject = volumeObj,
+            Volume = volumeObj as IAudioEndpointVolume
+        };
+    }
+
+    /// <summary>
+    /// Lists a device's sessions afresh, letting go of the previous listing. Registers for new-session notifications
+    /// first: Windows sends them only to a client that has listed sessions since registering.
+    /// </summary>
+    private static void ListSessions(Endpoint endpoint, IAudioSessionManager2 manager)
+    {
+        if (endpoint.Watcher is null)
+        {
+            var watcher = new SessionWatcher();
+            if (manager.RegisterSessionNotification(watcher) == 0)
             {
-                return;
+                endpoint.Watcher = watcher;
             }
+        }
+        else
+        {
+            // Lowered before listing, so a session that appears while listing is listed next time
+            endpoint.Watcher.SessionCreated = false;
+        }
 
-            if (sessionEnum.GetCount(out var sessionCount) != 0)
+        endpoint.ReleaseSessions();
+        var sessions = new List<Session>();
+        endpoint.Sessions = sessions;
+
+        IAudioSessionEnumerator? sessionEnum = null;
+        try
+        {
+            if (manager.GetSessionEnumerator(out sessionEnum) != 0 || sessionEnum is null
+                || sessionEnum.GetCount(out var sessionCount) != 0)
             {
                 return;
             }
@@ -131,20 +491,16 @@ public sealed partial class WasapiAudioSessionProvider : IAudioSessionProvider
             for (var s = 0; s < sessionCount; s++)
             {
                 IAudioSessionControl? control = null;
+                Session? session = null;
                 try
                 {
                     if (sessionEnum.GetSession(s, out control) != 0 || control is null)
                     {
                         continue;
                     }
-
-                    if (control.GetState(out var state) != 0 || state != AudioSessionStateActive)
-                    {
-                        continue;
-                    }
-
                     if (control is not IAudioSessionControl2 control2)
                     {
+                        ReleaseCom(control);
                         continue;
                     }
 
@@ -154,97 +510,128 @@ public sealed partial class WasapiAudioSessionProvider : IAudioSessionProvider
                     {
                         control2.GetProcessId(out pid);
                     }
-
-                    var peak = 0f;
-                    if (control is IAudioMeterInformation meter)
+                    session = new Session
                     {
-                        try
-                        {
-                            meter.GetPeakValue(out peak);
-                        }
-                        catch (COMException)
-                        {
-                            peak = 0f;
-                        }
-                    }
-
-                    var sessionMuted = endpointMuted;
-                    var sessionVol = 1.0f;
-                    if (control is ISimpleAudioVolume simpleVol)
+                        Control = control,
+                        Meter = control as IAudioMeterInformation,
+                        SimpleVolume = control as ISimpleAudioVolume,
+                        ProcessId = pid,
+                        IsSystemSounds = isSystemSounds
+                    };
+                    // Registered before reading the state, so no change between the two is missed
+                    session.Watched = control.RegisterAudioSessionNotification(session) == 0;
+                    if (control.GetState(out var state) == 0)
                     {
-                        try
-                        {
-                            if (simpleVol.GetMute(out var muted) == 0 && muted)
-                            {
-                                sessionMuted = true;
-                            }
-                            if (simpleVol.GetMasterVolume(out var vol) == 0)
-                            {
-                                sessionVol = vol;
-                            }
-                        }
-                        catch (COMException)
-                        {
-                            // Keep default unmuted state
-                        }
+                        session.State = state;
                     }
-
-                    var (procName, exePath) = ResolveProcessInfo(pid, isSystemSounds);
-                    results.Add(new AudioSessionInfo(
-                        pid,
-                        procName,
-                        exePath,
-                        endpointId ?? string.Empty,
-                        friendlyName,
-                        instanceId,
-                        peak,
-                        IsMuted: sessionMuted,
-                        SessionVolume: sessionVol,
-                        IsSystemSounds: isSystemSounds));
+                    sessions.Add(session);
                 }
-                catch (COMException)
+                catch (Exception ex) when (ex is COMException or InvalidCastException)
                 {
-                    // Transient session closed mid-enumeration.
-                }
-                finally
-                {
-                    ReleaseCom(control);
+                    // Session closed mid-listing
+                    if (session is not null)
+                    {
+                        session.Release();
+                    }
+                    else
+                    {
+                        ReleaseCom(control);
+                    }
                 }
             }
         }
         finally
         {
             ReleaseCom(sessionEnum);
-            ReleaseCom(manager);
-            if (!ReferenceEquals(managerObj, manager))
-            {
-                ReleaseCom(managerObj);
-            }
         }
     }
 
-    private static bool IsEndpointMuted(IMMDevice device)
+    private static void ReadDeviceSessions(Endpoint endpoint, string endpointId, List<AudioSessionInfo> results, long nowMs, bool pollStates)
     {
-        object? epVolObj = null;
-        try
+        if (endpoint.Manager is not { } manager)
         {
-            if (device.Activate(in IidIAudioEndpointVolume, ClsCtxAll, IntPtr.Zero, out epVolObj) == 0
-                && epVolObj is IAudioEndpointVolume epVol
-                && epVol.GetMute(out var muted) == 0)
-            {
-                return muted;
-            }
+            return;
         }
-        catch (COMException)
+        if (endpoint.Sessions is null || endpoint.Watcher is null || endpoint.Watcher.SessionCreated)
         {
-            // Ignore on virtual endpoints that don't expose IAudioEndpointVolume
-        }
-        finally
-        {
-            ReleaseCom(epVolObj);
+            ListSessions(endpoint, manager);
         }
 
-        return false;
+        bool? endpointMuted = null;
+        foreach (var session in endpoint.Sessions!)
+        {
+            if (session.Gone)
+            {
+                continue;
+            }
+
+            if (pollStates || !session.Watched)
+            {
+                if (session.Control.GetState(out var polled) != 0)
+                {
+                    // Not answering: the audio service may have restarted, so list everything again soon
+                    session.Gone = true;
+                    NextRelistMs[endpoint.DataFlow] = Math.Min(NextRelistMs[endpoint.DataFlow], nowMs + RelistAfterFailureMs);
+                    continue;
+                }
+                session.State = polled;
+            }
+            if (session.Disconnected)
+            {
+                session.Gone = true;
+                NextRelistMs[endpoint.DataFlow] = Math.Min(NextRelistMs[endpoint.DataFlow], nowMs + RelistAfterFailureMs);
+                continue;
+            }
+
+            var state = session.State;
+            if (state == AudioSessionStateExpired)
+            {
+                session.Gone = true;
+                continue;
+            }
+            if (state != AudioSessionStateActive)
+            {
+                continue;
+            }
+
+            endpointMuted ??= endpoint.Volume is { } volume && volume.GetMute(out var endpointMute) == 0 && endpointMute;
+
+            var peak = 0f;
+            if (session.Meter is { } meter && meter.GetPeakValue(out peak) != 0)
+            {
+                peak = 0f;
+            }
+
+            var sessionMuted = endpointMuted.Value;
+            var sessionVol = 1.0f;
+            if (session.SimpleVolume is { } simpleVol)
+            {
+                if (simpleVol.GetMute(out var muted) == 0 && muted)
+                {
+                    sessionMuted = true;
+                }
+                if (simpleVol.GetMasterVolume(out var vol) == 0)
+                {
+                    sessionVol = vol;
+                }
+            }
+
+            if (session.ProcessName is null)
+            {
+                (session.ProcessName, session.ExecutablePath) = ResolveProcessInfo(session.ProcessId, session.IsSystemSounds);
+            }
+            results.Add(new AudioSessionInfo(
+                session.ProcessId,
+                session.ProcessName,
+                session.ExecutablePath,
+                endpointId,
+                endpoint.FriendlyName,
+                endpoint.InstanceId,
+                peak,
+                IsMuted: sessionMuted,
+                SessionVolume: sessionVol,
+                IsSystemSounds: session.IsSystemSounds));
+        }
     }
 
     private static (string FriendlyName, string? InstanceId) ReadEndpointProperties(IMMDevice device, string? fallbackId)
@@ -396,6 +783,48 @@ public sealed partial class WasapiAudioSessionProvider : IAudioSessionProvider
     {
         [PreserveSig]
         int EnumAudioEndpoints(int dataFlow, uint dwStateMask, out IMMDeviceCollection? ppDevices);
+
+        [PreserveSig]
+        int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice? ppEndpoint);
+
+        [PreserveSig]
+        int GetDevice([MarshalAs(UnmanagedType.LPWStr)] string pwstrId, out IMMDevice? ppDevice);
+
+        [PreserveSig]
+        int RegisterEndpointNotificationCallback(IMMNotificationClient pClient);
+
+        [PreserveSig]
+        int UnregisterEndpointNotificationCallback(IMMNotificationClient pClient);
+    }
+
+    [ComImport]
+    [Guid("7991EEC9-7E89-4D85-8390-6C703CEC60C0")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IMMNotificationClient
+    {
+        [PreserveSig]
+        int OnDeviceStateChanged(IntPtr pwstrDeviceId, uint dwNewState);
+
+        [PreserveSig]
+        int OnDeviceAdded(IntPtr pwstrDeviceId);
+
+        [PreserveSig]
+        int OnDeviceRemoved(IntPtr pwstrDeviceId);
+
+        [PreserveSig]
+        int OnDefaultDeviceChanged(int flow, int role, IntPtr pwstrDefaultDeviceId);
+
+        [PreserveSig]
+        int OnPropertyValueChanged(IntPtr pwstrDeviceId, PropertyKey key);
+    }
+
+    [ComImport]
+    [Guid("641DD20B-4D41-49CC-ABA3-174B9477BB08")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IAudioSessionNotification
+    {
+        [PreserveSig]
+        int OnSessionCreated(IntPtr newSession);
     }
 
     [ComImport]
@@ -457,6 +886,12 @@ public sealed partial class WasapiAudioSessionProvider : IAudioSessionProvider
 
         [PreserveSig]
         int GetSessionEnumerator(out IAudioSessionEnumerator? sessionEnum);
+
+        [PreserveSig]
+        int RegisterSessionNotification(IAudioSessionNotification sessionNotification);
+
+        [PreserveSig]
+        int UnregisterSessionNotification(IAudioSessionNotification sessionNotification);
     }
 
     [ComImport]
@@ -469,6 +904,33 @@ public sealed partial class WasapiAudioSessionProvider : IAudioSessionProvider
 
         [PreserveSig]
         int GetSession(int sessionCount, out IAudioSessionControl? session);
+    }
+
+    [ComImport]
+    [Guid("24918ACC-64B3-37C1-8CA9-74A66E9957A8")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IAudioSessionEvents
+    {
+        [PreserveSig]
+        int OnDisplayNameChanged(IntPtr newDisplayName, IntPtr eventContext);
+
+        [PreserveSig]
+        int OnIconPathChanged(IntPtr newIconPath, IntPtr eventContext);
+
+        [PreserveSig]
+        int OnSimpleVolumeChanged(float newVolume, int newMute, IntPtr eventContext);
+
+        [PreserveSig]
+        int OnChannelVolumeChanged(uint channelCount, IntPtr newChannelVolumes, uint changedChannel, IntPtr eventContext);
+
+        [PreserveSig]
+        int OnGroupingParamChanged(IntPtr newGroupingParam, IntPtr eventContext);
+
+        [PreserveSig]
+        int OnStateChanged(int newState);
+
+        [PreserveSig]
+        int OnSessionDisconnected(int disconnectReason);
     }
 
     [ComImport]
@@ -498,10 +960,10 @@ public sealed partial class WasapiAudioSessionProvider : IAudioSessionProvider
         int SetGroupingParam(in Guid @override, in Guid eventContext);
 
         [PreserveSig]
-        int RegisterAudioSessionNotification(IntPtr newNotifications);
+        int RegisterAudioSessionNotification(IAudioSessionEvents newNotifications);
 
         [PreserveSig]
-        int UnregisterAudioSessionNotification(IntPtr newNotifications);
+        int UnregisterAudioSessionNotification(IAudioSessionEvents newNotifications);
     }
 
     [ComImport]

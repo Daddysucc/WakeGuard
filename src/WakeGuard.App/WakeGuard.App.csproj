@@ -12,6 +12,10 @@
     <BuiltInComInteropSupport>true</BuiltInComInteropSupport>
     <CopyOutputSymbolsToPublishDirectory>false</CopyOutputSymbolsToPublishDirectory>
     <IncludeNativeLibrariesForSelfExtract Condition="'$(PublishSingleFile)' == 'true'">true</IncludeNativeLibrariesForSelfExtract>
+    <!-- A tray app with a small heap: no background GC thread or the headroom it keeps; collections stay short -->
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+    <!-- Precompiled for the published runtime: less JIT work at startup and less JIT-compiled code held in memory -->
+    <PublishReadyToRun Condition="'$(RuntimeIdentifier)' != ''">true</PublishReadyToRun>
   </PropertyGroup>
 
   <Target Name="ExcludeNativeSymbolsFromPublish" AfterTargets="ComputeResolvedFilesToPublishList">

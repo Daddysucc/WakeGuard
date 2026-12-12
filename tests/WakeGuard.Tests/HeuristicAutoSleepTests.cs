@@ -177,6 +177,31 @@ public sealed class HeuristicAutoSleepTests
     }
 
     [Fact]
+    public async Task SaveLearningNow_WritesTheBaselineAtOnce_ForAWindowsShutdown()
+    {
+        using var db = new TempDatabaseFixture();
+        var configStore = new SleepControlConfigStore(db.Store);
+        var cfg = configStore.Load();
+        cfg.Mode = SleepControlMode.Heuristic;
+        configStore.Save(cfg, T0);
+        var plan = new ActivePowerPlanInfo(PowerBroadcastConstants.SchemeBalanced, "Balanced", 600, 1800);
+        using var coord = new SleepControlCoordinator(
+            configStore, db.Store, new FakeTelemetryProvider(), new FakePowerController(), () => [], () => plan,
+            _ => Task.FromResult(CountdownOutcome.Cancelled), initialNowUtc: T0);
+        await coord.TickAsync(T0.AddSeconds(5));
+
+        // Nothing saved since (the periodic save is hourly)
+        db.Store.SetAppSetting(SleepControlConfigStore.HeuristicBaselineKey, "", T0);
+        Assert.Null(configStore.LoadHeuristicBaseline());
+
+        coord.SaveLearningNow();
+
+        var saved = configStore.LoadHeuristicBaseline();
+        Assert.NotNull(saved);
+        Assert.True(DateTimeOffset.UtcNow - saved.LastSavedUtc < TimeSpan.FromMinutes(1));
+    }
+
+    [Fact]
     public void BaselineTracker_WarmupGatingWinsorizationBoundsAndSqliteRoundTrip()
     {
         using var db = new TempDatabaseFixture();
@@ -393,6 +418,8 @@ public sealed class HeuristicAutoSleepTests
             var cfg = configStore.Load();
             cfg.Mode = SleepControlMode.Heuristic;
             cfg.Heuristic.Sensitivity = HeuristicSensitivity.Responsive;
+            Assert.False(cfg.Heuristic.KeepDecisionLog); // off unless asked for
+            cfg.Heuristic.KeepDecisionLog = true;
             configStore.Save(cfg, T0);
 
             using var coord = new SleepControlCoordinator(

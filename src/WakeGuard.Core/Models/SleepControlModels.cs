@@ -106,6 +106,13 @@ public sealed record RemoteSessionSnapshot(
         s is { IsRdpSessionActive: false, StreamingHost: { Length: > 0 } host }
             ? $"remote streaming session ({host})"
             : $"Remote Desktop (RDP) session{(string.IsNullOrWhiteSpace(s?.ClientName) ? string.Empty : $" ({s!.ClientName})")}";
+
+    /// <summary>
+    /// The idle limit (minutes of no input, 0 = none) that applies to this session: Remote Desktop's, or a stream's
+    /// when only a streaming host is live (a game stream to a TV or handheld that never lets this PC go otherwise).
+    /// </summary>
+    public static int IdleLimitMinutes(RemoteSessionSnapshot? s, int rdpMinutes, int streamMinutes) =>
+        Math.Clamp(s is { IsRdpSessionActive: false, StreamingHost: { Length: > 0 } } ? streamMinutes : rdpMinutes, 0, 480);
 }
 
 public sealed class GameFilterLists
@@ -322,6 +329,8 @@ public sealed class AutoSleepConfig
     public int StreamEndedGraceMinutes { get; set; } = 5;
     // As HeuristicConfig.StreamClientIdleMinutes. 0 = off.
     public int StreamClientIdleMinutes { get; set; } = 60;
+    // As HeuristicConfig.StreamIdleFallbackMinutes. 0 = hold while connected.
+    public int StreamIdleFallbackMinutes { get; set; } = 120;
 }
 
 public sealed class HeuristicConfig
@@ -358,6 +367,11 @@ public sealed class HeuristicConfig
     // Minutes with no input on this PC before a streaming client showing another PC here (Moonlight, Remote Desktop,
     // ...) stops keeping it awake: its download, video, sound, window and wakelocks. 0 = off: it holds while it streams.
     public int StreamClientIdleMinutes { get; set; } = 60;
+    // Minutes with no input through a live stream of this PC (Sunshine, Parsec, ...) before the stream stops holding it
+    // awake: a stream left open on a TV, phone or handheld that can't let this PC go itself. Remote Desktop keeps
+    // RdpIdleFallbackMinutes. Sound playing here (a movie over the stream) still holds through the media rules. 0 = hold
+    // while connected.
+    public int StreamIdleFallbackMinutes { get; set; } = 120;
 
     // Use the active plan's own sleep / display-off timeouts (battery values on battery) as the base quiet and display
     // targets; learning, locks, wakelock judgement and low battery still adjust them. A "Never" timer falls back.
@@ -383,9 +397,9 @@ public sealed class HeuristicConfig
 
     /// <summary>
     /// Keep a local log of what Heuristic saw and decided (14 days, never sent anywhere), so its judgement can be
-    /// replayed and measured.
+    /// replayed and measured. Off by default: it's for tuning, and writes to disk all day.
     /// </summary>
-    public bool KeepDecisionLog { get; set; } = true;
+    public bool KeepDecisionLog { get; set; }
     public int MediaLeftPlayingMinutes { get; set; } = 240;
 }
 

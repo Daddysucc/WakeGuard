@@ -289,6 +289,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     private void ApplyChildUiActive()
     {
         var active = IsAnyUiActive;
+        _sleepControl.LiveUiActive = active;
+        _monitoring.LiveUiActive = active;
         Dashboard.SetUiActive(active);
         Heuristic.SetUiActive(active);
         AutoSleep.SetUiActive(active);

@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices;
 using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
 using WakeGuard.Core.Services;
 
 namespace WakeGuard.App.Services;
@@ -10,12 +12,79 @@ namespace WakeGuard.App.Services;
 /// ConsentStore in HKCU (checks <c>LastUsedTimeStart &gt; 0</c> and <c>LastUsedTimeStop == 0</c>,
 /// bounded to the current OS boot and active processes for non-packaged apps)
 /// without touching camera hardware or triggering the webcam indicator LED.
+/// The store is read again only when Windows reports a change to it, or while some app is using the camera.
 /// </summary>
-public sealed class WindowsWebcamUsageProvider : IWebcamUsageProvider
+public sealed partial class WindowsWebcamUsageProvider : IWebcamUsageProvider
 {
     private const string WebcamConsentSubKey = @"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\webcam";
+    private const uint RegNotifyChangeName = 0x1;
+    private const uint RegNotifyChangeLastSet = 0x4;
+    private const uint RegNotifyThreadAgnostic = 0x10000000;
 
+    private readonly object _gate = new();
+    private readonly AutoResetEvent _storeChanged = new(false);
+    private RegistryKey? _watchedStore;
+    private bool _watching;
+    private IReadOnlyList<string> _lastResult = [];
+    private long _nextBackstopReadMs;
+
+    /// <summary>The store is read at least this often even without a change notice, in case one goes missing.</summary>
+    private const long BackstopReadEveryMs = 2 * 60 * 1000;
+
+    /// <summary>
+    /// Windows writes the store whenever an app starts or stops using the camera, so while no app is using it, the
+    /// last result stands until the store changes. While one is, the store is read every time: an app that crashed
+    /// mid-call leaves its entry looking in use, and only its process being gone shows otherwise.
+    /// </summary>
     public IReadOnlyList<string> GetActiveWebcamApps()
+    {
+        lock (_gate)
+        {
+            var changed = _storeChanged.WaitOne(0);
+            var nowMs = Environment.TickCount64;
+            if (_watching && !changed && _lastResult.Count == 0 && nowMs < _nextBackstopReadMs)
+            {
+                return _lastResult;
+            }
+            _nextBackstopReadMs = nowMs + BackstopReadEveryMs;
+            if (!_watching || changed)
+            {
+                // Watched again before reading, so a change made while reading is seen next time
+                _watching = WatchStore();
+            }
+            _lastResult = ReadActiveWebcamApps();
+            return _lastResult;
+        }
+    }
+
+    private bool WatchStore()
+    {
+        try
+        {
+            _watchedStore ??= Registry.CurrentUser.OpenSubKey(WebcamConsentSubKey, writable: false);
+            return _watchedStore is not null
+                && RegNotifyChangeKeyValue(
+                    _watchedStore.Handle,
+                    watchSubtree: true,
+                    RegNotifyChangeName | RegNotifyChangeLastSet | RegNotifyThreadAgnostic,
+                    _storeChanged.SafeWaitHandle,
+                    asynchronous: true) == 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    [LibraryImport("advapi32.dll")]
+    private static partial int RegNotifyChangeKeyValue(
+        SafeRegistryHandle key,
+        [MarshalAs(UnmanagedType.Bool)] bool watchSubtree,
+        uint notifyFilter,
+        SafeWaitHandle eventHandle,
+        [MarshalAs(UnmanagedType.Bool)] bool asynchronous);
+
+    private static IReadOnlyList<string> ReadActiveWebcamApps()
     {
         var active = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var bootFileTimeUtc = DateTime.UtcNow.AddMilliseconds(-Environment.TickCount64).AddMinutes(-1).ToFileTimeUtc();

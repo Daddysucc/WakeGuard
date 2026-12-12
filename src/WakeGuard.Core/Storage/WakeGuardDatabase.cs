@@ -72,6 +72,9 @@ public sealed class WakeGuardDatabase
         conn.Open();
         ExecuteNonQuery(conn, "PRAGMA busy_timeout=5000;");
         ExecuteNonQuery(conn, "PRAGMA foreign_keys=ON;");
+        // With WAL, NORMAL is as safe against a crash and flushes to disk only at checkpoints, not on every commit;
+        // only a power cut can lose the last few writes
+        ExecuteNonQuery(conn, "PRAGMA synchronous=NORMAL;");
         return conn;
     }
 

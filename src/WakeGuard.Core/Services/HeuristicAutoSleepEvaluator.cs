@@ -165,6 +165,7 @@ public sealed partial class HeuristicAutoSleepEvaluator
     private string? _jobWaitKey;
     private DateTimeOffset _learnedStreamUntilUtc;
     private readonly StreamEndTracker _streamEnd = new();
+    private readonly StreamingClientTracker _streamClients = new();
     private bool _mediaLeftPlayingNow;
     private bool _mediaCutoffAtSleep;
     private string? _departureApp;
@@ -245,6 +246,7 @@ public sealed partial class HeuristicAutoSleepEvaluator
         _previousNonAllowedSystemKeys.Clear();
         _smoothedSignals.Clear();
         _streamEnd.Reset();
+        _streamClients.Reset();
     }
 
     public void BeginPostWakeObservation(
@@ -784,6 +786,11 @@ public sealed partial class HeuristicAutoSleepEvaluator
             remoteSession = (remoteSession ?? new RemoteSessionSnapshot(false, null, null, 0)) with { StreamingHost = $"{host}, learned" };
         }
 
+        // A host-and-viewer app (Parsec, AnyDesk, ...) viewing another PC from here isn't this PC being used from
+        // elsewhere; this also finds the streaming client this PC is showing another one through, if any
+        var clientObs = _streamClients.Observe(telemetry, remoteSession, nowUtc);
+        remoteSession = clientObs.RemoteSession;
+
         // A stream of this PC just ended: remember when, until someone touches the PC itself or a new stream starts
         _streamEnd.Observe(
             !string.IsNullOrWhiteSpace(remoteSession?.StreamingHost),
@@ -792,14 +799,14 @@ public sealed partial class HeuristicAutoSleepEvaluator
 
         // Compute RDP session status and game detection context
         var rdpActive = config.RespectActiveRdpSession && remoteSession is { IsRemoteActive: true };
+        var remoteIdleLimit = RemoteSessionSnapshot.IdleLimitMinutes(remoteSession, config.RdpIdleFallbackMinutes, config.StreamIdleFallbackMinutes);
         var rdpWithinHold = rdpActive
-            && (config.RdpIdleFallbackMinutes <= 0
-                || combinedInputIdle < TimeSpan.FromMinutes(Math.Clamp(config.RdpIdleFallbackMinutes, 0, 480)));
+            && (remoteIdleLimit <= 0 || combinedInputIdle < TimeSpan.FromMinutes(remoteIdleLimit));
         var remoteLabel = RemoteSessionSnapshot.Describe(remoteSession);
         string? rdpStatusNote = rdpWithinHold
             ? $"Active {remoteLabel} — holding sleep"
             : rdpActive
-                ? $"{char.ToUpperInvariant(remoteLabel[0])}{remoteLabel[1..]} idle past {config.RdpIdleFallbackMinutes}m fallback — sleep allowed"
+                ? $"{char.ToUpperInvariant(remoteLabel[0])}{remoteLabel[1..]} idle past {remoteIdleLimit}m fallback — sleep allowed"
                 : null;
 
         var game = config.EnableGameDetection && telemetry.GameDetection is { IsGameDetected: true }
@@ -819,8 +826,16 @@ public sealed partial class HeuristicAutoSleepEvaluator
         // long enough: you've walked away from it, so the stream (its download, video, sound, window and wakelocks)
         // stops keeping this PC awake. Once this PC sleeps the stream drops, and the PC it came from can sleep too.
         // Not during a call (a mic or camera in use), or when you've Allowed the client.
-        var streamClient = StreamingClients.FindActive(telemetry);
+        // One recognised only by how it streams (cloud gaming in a browser, say) could be a film at a high bitrate,
+        // so it waits as long as media left playing does, and not at all if that's turned off
+        var streamClient = clientObs.Client;
         var streamClientMinutes = Math.Clamp(config.StreamClientIdleMinutes, 0, 480);
+        if (clientObs.RecognisedByBehaviour)
+        {
+            streamClientMinutes = config.EndMediaLeftPlaying && streamClientMinutes > 0
+                ? Math.Max(streamClientMinutes, Math.Clamp(config.MediaLeftPlayingMinutes, 30, 480))
+                : 0;
+        }
         var streamClientLeft = streamClient is not null
             && streamClientMinutes > 0
             && combinedInputIdle >= TimeSpan.FromMinutes(streamClientMinutes)
@@ -1454,7 +1469,8 @@ public sealed partial class HeuristicAutoSleepEvaluator
             config, telemetry, nowUtc, combinedInputIdle, nonDisplayVeto,
             game, gamePastFallbackTimeout, isUnattendedGameFallback, gameLeftBehindLock, gameLeftAfterStream, fallbackMinutes,
             learnedGameBreak is { Confidence: >= 0.5 },
-            remoteSession, rdpWithinHold, _streamEnd.EndedUtc, streamLeftUntouched, streamClient, streamClientLeft,
+            remoteSession, rdpWithinHold, _streamEnd.EndedUtc, streamLeftUntouched,
+            streamClient, streamClientLeft, streamClientMinutes, clientObs.RecognisedByBehaviour,
             telemetry.ActiveAudioPlaybackApps.Where(a => !MatchesGameProcess(a, game?.ProcessName)).ToList(),
             mediaCutoffMinutes, learnedMediaBreak is { Confidence: >= 0.7 }, mediaPatience, mediaLeftPlaying,
             allowedRequests, nonAllowedDisplayRequests);
@@ -2410,10 +2426,12 @@ public sealed partial class HeuristicAutoSleepEvaluator
 
         IReadOnlyList<string> audibleApps = mediaLeftPlaying
             ? []
-            : t.ActiveAudioPlaybackApps
-                .Where(a => (!isUnattendedGameFallback || !MatchesGameProcess(a, game?.ProcessName))
-                            && (leftStreamClient is null || !StreamingClients.IsSame(a, leftStreamClient)))
-                .ToList();
+            : !isUnattendedGameFallback && leftStreamClient is null
+                ? t.ActiveAudioPlaybackApps
+                : t.ActiveAudioPlaybackApps
+                    .Where(a => (!isUnattendedGameFallback || !MatchesGameProcess(a, game?.ProcessName))
+                                && (leftStreamClient is null || !StreamingClients.IsSame(a, leftStreamClient)))
+                    .ToList();
         if (audibleApps.Count > 0)
         {
             _nonGameFullscreenQuietElapsed = TimeSpan.Zero;

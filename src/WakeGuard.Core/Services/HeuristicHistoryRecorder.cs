@@ -6,7 +6,8 @@ namespace WakeGuard.Core.Services;
 /// <summary>
 /// Keeps the per-minute history behind the dashboard chart: the heuristic's score, the thresholds it is held
 /// against, and what drove it. Samples are folded in memory (highest score of the minute wins) and written
-/// when the minute rolls over, or every <see cref="FlushInterval"/> so the live edge of the chart keeps up.
+/// when the minute rolls over, and also every <see cref="FlushInterval"/> while <see cref="KeepLiveEdgeCurrent"/>
+/// (a window shows the chart), so its live edge keeps up.
 /// </summary>
 public sealed class HeuristicHistoryRecorder
 {
@@ -19,7 +20,16 @@ public sealed class HeuristicHistoryRecorder
     private DateTimeOffset _lastFlushUtc = DateTimeOffset.MinValue;
     private DateTimeOffset _lastPruneUtc = DateTimeOffset.MinValue;
 
+    private volatile bool _keepLiveEdgeCurrent = true;
+
     public HeuristicHistoryRecorder(WakeGuardStore store) => _store = store;
+
+    /// <summary>Whether the minute in progress is written every <see cref="FlushInterval"/>, not only once it ends.</summary>
+    public bool KeepLiveEdgeCurrent
+    {
+        get => _keepLiveEdgeCurrent;
+        set => _keepLiveEdgeCurrent = value;
+    }
 
     public void Observe(HeuristicEvaluationResult eval, bool isHolding, DateTimeOffset nowUtc)
     {
@@ -43,7 +53,7 @@ public sealed class HeuristicHistoryRecorder
             ? sample with { IsHolding = isHolding || (_pending?.IsHolding ?? false) }
             : _pending with { IsHolding = _pending.IsHolding || isHolding, HoldThreshold = eval.HoldThreshold, ReleaseThreshold = eval.ReleaseThreshold };
 
-        if (nowUtc - _lastFlushUtc >= FlushInterval)
+        if (_keepLiveEdgeCurrent && nowUtc - _lastFlushUtc >= FlushInterval)
         {
             Write(_pending);
             _lastFlushUtc = nowUtc;

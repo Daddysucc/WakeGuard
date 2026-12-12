@@ -377,6 +377,29 @@
                             ColumnDefinitions="*,Auto"
                             ColumnSpacing="12"
                             Background="Transparent"
+                            ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.StreamIdleFallbackTooltip}">
+                            <StackPanel Grid.Column="0" Spacing="1" VerticalAlignment="Center">
+                                <TextBlock
+                                    Text="Connected idle stream fallback (Sunshine, Parsec, ...)"
+                                    FontSize="12.5"
+                                    Foreground="{DynamicResource TextSecondaryBrush}"
+                                    TextWrapping="Wrap" />
+                                <TextBlock
+                                    Text="No input through the stream for this long lets the PC sleep · 0 = never sleep while connected"
+                                    FontSize="11.5"
+                                    Foreground="{DynamicResource TextMutedBrush}"
+                                    TextWrapping="Wrap" />
+                            </StackPanel>
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                <TextBox Theme="{StaticResource ValueTextBox}" Width="68" Text="{Binding StreamIdleFallbackMinutes}" />
+                                <TextBlock Classes="control-label" Width="26" Text="min" />
+                            </StackPanel>
+                        </Grid>
+
+                        <Grid
+                            ColumnDefinitions="*,Auto"
+                            ColumnSpacing="12"
+                            Background="Transparent"
                             ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.StreamEndedGraceTooltip}">
                             <StackPanel Grid.Column="0" Spacing="1" VerticalAlignment="Center">
                                 <TextBlock

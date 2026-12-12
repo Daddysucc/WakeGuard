@@ -296,13 +296,14 @@ public sealed partial class HeuristicViewModel : ObservableObject
     [ObservableProperty] private int _unattendedGameFallbackMinutes = 60;
     [ObservableProperty] private bool _endMediaLeftPlaying = true;
     [ObservableProperty] private bool _adaptiveHibernate = true;
-    [ObservableProperty] private bool _keepDecisionLog = true;
+    [ObservableProperty] private bool _keepDecisionLog;
     [ObservableProperty] private int _mediaLeftPlayingMinutes = 240;
     [ObservableProperty] private int _gameAltTabGraceSeconds = 75;
     [ObservableProperty] private bool _respectActiveRdpSession = true;
     [ObservableProperty] private int _rdpIdleFallbackMinutes = 0;
     [ObservableProperty] private int _streamEndedGraceMinutes = 5;
     [ObservableProperty] private int _streamClientIdleMinutes = 60;
+    [ObservableProperty] private int _streamIdleFallbackMinutes = 120;
     [ObservableProperty] private string _gameAllowlistText = string.Empty;
     [ObservableProperty] private string _gameIgnoreListText = string.Empty;
     private string _lastSavedFilterSignature = string.Empty;
@@ -398,6 +399,7 @@ public sealed partial class HeuristicViewModel : ObservableObject
     partial void OnRdpIdleFallbackMinutesChanged(int value) => Persist();
     partial void OnStreamEndedGraceMinutesChanged(int value) => Persist();
     partial void OnStreamClientIdleMinutesChanged(int value) => Persist();
+    partial void OnStreamIdleFallbackMinutesChanged(int value) => Persist();
 
     partial void OnRestoreHeuristicOnStartupChanged(bool value)
     {
@@ -563,6 +565,7 @@ public sealed partial class HeuristicViewModel : ObservableObject
             RdpIdleFallbackMinutes = Math.Clamp(h.RdpIdleFallbackMinutes, 0, 480);
             StreamEndedGraceMinutes = Math.Clamp(h.StreamEndedGraceMinutes, 0, 60);
             StreamClientIdleMinutes = Math.Clamp(h.StreamClientIdleMinutes, 0, 480);
+            StreamIdleFallbackMinutes = Math.Clamp(h.StreamIdleFallbackMinutes, 0, 480);
             GameAllowlistText = string.Join(", ", s.GameFilters?.Allowlist ?? []);
             GameIgnoreListText = string.Join(", ", s.GameFilters?.IgnoreList ?? []);
             _lastSavedFilterSignature = BuildFilterSignature(s.GameFilters);
@@ -617,6 +620,7 @@ public sealed partial class HeuristicViewModel : ObservableObject
             h.RdpIdleFallbackMinutes = Math.Clamp(RdpIdleFallbackMinutes, 0, 480);
             h.StreamEndedGraceMinutes = Math.Clamp(StreamEndedGraceMinutes, 0, 60);
             h.StreamClientIdleMinutes = Math.Clamp(StreamClientIdleMinutes, 0, 480);
+            h.StreamIdleFallbackMinutes = Math.Clamp(StreamIdleFallbackMinutes, 0, 480);
         });
     }
 

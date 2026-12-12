@@ -72,6 +72,10 @@ public sealed class SleepControlCoordinator : IDisposable
     private string _lastCommandText = "None (Monitor Only)";
     private bool _isHeuristicHoldingAwake;
     private DateTimeOffset _lastBaselinePersistUtc = DateTimeOffset.MinValue;
+
+    // The learned baseline (over 100 KB) is saved on every sleep, resume, exit and change you make; this periodic save
+    // only covers a crash or power cut, which then loses at most this much learning (it builds up over days)
+    private static readonly TimeSpan BaselineSaveEvery = TimeSpan.FromHours(1);
     private DateTimeOffset? _lastSuspendUtc;
     private DateTimeOffset? _lastResumeHandledUtc;
     private volatile bool _isPromptOpen;
@@ -95,7 +99,8 @@ public sealed class SleepControlCoordinator : IDisposable
         _configStore = configStore;
         _decisionLog = decisionLog;
         _store = store;
-        _historyRecorder = new HeuristicHistoryRecorder(store);
+        // Written once a minute until a window shows the chart (LiveUiActive)
+        _historyRecorder = new HeuristicHistoryRecorder(store) { KeepLiveEdgeCurrent = false };
         _telemetry = telemetry;
         _powerController = powerController;
         _mitigationController = mitigationController;
@@ -200,6 +205,13 @@ public sealed class SleepControlCoordinator : IDisposable
     public bool IsPromptOpen => _isPromptOpen;
     public bool PollMediaPreview { get; set; }
     public bool PollHeuristicPreview { get; set; }
+
+    /// <summary>Whether a WakeGuard window is showing live readouts, such as the chart's minute in progress.</summary>
+    public bool LiveUiActive
+    {
+        get => _historyRecorder.KeepLiveEdgeCurrent;
+        set => _historyRecorder.KeepLiveEdgeCurrent = value;
+    }
 
     public event EventHandler<SleepControlLiveState>? StateChanged;
 
@@ -1397,7 +1409,7 @@ public sealed class SleepControlCoordinator : IDisposable
             _configStore.SaveHeuristicBaseline(_baselineTracker.State, nowUtc);
             _lastBaselinePersistUtc = nowUtc;
         }
-        else if (nowUtc - _lastBaselinePersistUtc >= TimeSpan.FromSeconds(60))
+        else if (nowUtc - _lastBaselinePersistUtc >= BaselineSaveEvery)
         {
             _configStore.SaveHeuristicBaseline(_baselineTracker.State, nowUtc);
             _lastBaselinePersistUtc = nowUtc;
@@ -1733,6 +1745,39 @@ public sealed class SleepControlCoordinator : IDisposable
         try { _configStore.SaveHeuristicMitigations(_heuristicEvaluator.Mitigations, DateTimeOffset.UtcNow); } catch { }
         try { _powerController.Dispose(); } catch { }
         _tickLock.Dispose();
+    }
+
+    /// <summary>
+    /// Saves what's been learned at once, for when Windows is shutting down or restarting: the process can be ended
+    /// before an orderly exit runs, and the periodic save is only hourly. Waits briefly for a tick in progress so the
+    /// state isn't saved mid-update, but never long (a tick can be waiting on a countdown prompt on the UI thread).
+    /// </summary>
+    public void SaveLearningNow()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+        var locked = false;
+        try
+        {
+            locked = _tickLock.Wait(TimeSpan.FromSeconds(2));
+            var now = DateTimeOffset.UtcNow;
+            _configStore.SaveHeuristicBaseline(_baselineTracker.State, now);
+            _configStore.SaveHeuristicMitigations(_heuristicEvaluator.Mitigations, now);
+            _lastBaselinePersistUtc = now;
+        }
+        catch
+        {
+            // Best effort while the session ends
+        }
+        finally
+        {
+            if (locked)
+            {
+                _tickLock.Release();
+            }
+        }
     }
 
     private void ReconcileMitigationsOnStartup(DateTimeOffset nowUtc)

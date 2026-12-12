@@ -167,6 +167,55 @@ public sealed class DecisionLogTests(ITestOutputHelper output) : IDisposable
     }
 
     /// <summary>
+    /// Sampling is dense only while you're away and the PC is being judged: input is read from Windows' last-input
+    /// time, so a sparse tick misses nothing you do, only short bursts of work, which matter only then.
+    /// </summary>
+    [Fact]
+    public void TickCadence_IsDenseOnlyWhileTheAwayPcIsBeingJudged()
+    {
+        var present = Snap(TimeSpan.FromSeconds(20));
+        var away = Snap(TimeSpan.FromMinutes(3));
+
+        // A window showing live readouts refreshes every second, whatever the mode
+        Assert.Equal(TickCadence.LiveUi, TickCadence.Next(SleepControlMode.MonitorOnly, present, liveUi: true));
+
+        foreach (var mode in new[] { SleepControlMode.Heuristic, SleepControlMode.AutoSleep })
+        {
+            Assert.Equal(TickCadence.Present, TickCadence.Next(mode, present, liveUi: false));
+            Assert.Equal(TickCadence.Away, TickCadence.Next(mode, away, liveUi: false));
+        }
+
+        // A controller in use is someone at the PC, though the keyboard and mouse are idle
+        var gaming = away with { HasConnectedController = true, ControllerIdle = TimeSpan.FromSeconds(4) };
+        Assert.Equal(TickCadence.Present, TickCadence.Next(SleepControlMode.Heuristic, gaming, liveUi: false));
+
+        // Modes that decide nothing from moment to moment
+        Assert.Equal(TickCadence.Present, TickCadence.Next(SleepControlMode.KeepAwake, away, liveUi: false));
+        Assert.Equal(TickCadence.Present, TickCadence.Next(SleepControlMode.MonitorOnly, away, liveUi: false));
+
+        // Before the first tick: assume it matters
+        Assert.Equal(TickCadence.Away, TickCadence.Next(null, null, liveUi: false));
+        Assert.True(TickCadence.LiveUi < TickCadence.Away && TickCadence.Away < TickCadence.Present);
+    }
+
+    [Fact]
+    public void WakelockScan_RunsEveryIntervalWhileAway_AndEveryTwoMinutesWhileYoureHere()
+    {
+        var here = TimeSpan.FromSeconds(10);
+        var away = TimeSpan.FromMinutes(5);
+        var justScanned = TimeSpan.FromSeconds(30);
+        var scannedLongAgo = TickCadence.WakelockScanWhilePresent;
+
+        Assert.True(TickCadence.ShouldScanWakelocks(away, liveUi: false, justScanned));
+        Assert.False(TickCadence.ShouldScanWakelocks(here, liveUi: false, justScanned));
+        Assert.True(TickCadence.ShouldScanWakelocks(here, liveUi: false, scannedLongAgo));
+        // A window showing wakelocks keeps them current
+        Assert.True(TickCadence.ShouldScanWakelocks(here, liveUi: true, justScanned));
+        // Just walked away: the next timed scan runs
+        Assert.True(TickCadence.ShouldScanWakelocks(TickCadence.PresentWithin, liveUi: false, justScanned));
+    }
+
+    /// <summary>
     /// The replay tool, for a real log: set WAKEGUARD_REPLAY_DIR to a decision-log folder (or one file), e.g.
     /// C:\ProgramData\WakeGuard\decision-log, then run
     /// <c>dotnet test --filter ReplayARealLog --logger "console;verbosity=detailed"</c>. Does nothing when unset.
