@@ -51,7 +51,8 @@ public sealed class HabitChangeAdaptationTests
 
         Assert.NotEqual(LearnedRoutineBand.QuietOffHours, after.Band);
         Assert.True(after.ActiveRatio > before.ActiveRatio + 0.1, $"{before.ActiveRatio:0.00} -> {after.ActiveRatio:0.00}");
-        Assert.Contains("Lately (last few days override", tracker.FormatLearnedHabitsReport());
+        // About the same Friday evening (the report's "Lately" line is for one day of the week)
+        Assert.Contains("Lately (last few days override", tracker.FormatLearnedHabitsReport(LocalAt(start.AddDays(25), 22)));
     }
 
     [Fact]

@@ -2400,7 +2400,8 @@ public sealed class HeuristicBaselineTracker
     // Human-readable report of everything learned (technical details)
     // ------------------------------------------------------------------------------------------------------------
 
-    public string FormatLearnedHabitsReport()
+    /// <param name="localNow">The time the "Lately" line is about (its day of the week); now if not given.</param>
+    public string FormatLearnedHabitsReport(DateTimeOffset? localNow = null)
     {
         var sb = new System.Text.StringBuilder();
         _state.EnsureRoutinesNormalized();
@@ -2436,7 +2437,7 @@ public sealed class HeuristicBaselineTracker
             Section("Usually connected remotely (RDP / streaming)", (d, h) => ActivityLikelihood(d, h, ActivityKind.Remote).Likelihood >= 0.35);
 
             // Where the last few days override the long-term routine for today
-            var today = RoutineDay(DateTimeOffset.Now);
+            var today = RoutineDay(localNow ?? DateTimeOffset.Now);
             var more = new List<int>();
             var less = new List<int>();
             for (var h = 0; h < 24; h++)
