@@ -5,6 +5,8 @@ namespace WakeGuard.Core.Services;
 /// These hosts run all the time, so a running process proves nothing: a session is live when the host process moves
 /// real traffic (a video stream is hundreds of KB/s or more; an idle host only sends keep-alives). Starting needs two
 /// busy samples in a row; ending needs a minute of near silence, so a still screen doesn't drop the session.
+/// A host that says in its own log whether a client is connected (Sunshine, Apollo, Vibepollo) is taken at its word
+/// instead: a still desktop streams under <see cref="StayKBps"/>, and a disconnect shows at once.
 /// </summary>
 public sealed class StreamingHostDetector
 {
@@ -32,6 +34,11 @@ public sealed class StreamingHostDetector
     public const int StartSamples = 2;
     public static readonly TimeSpan EndAfter = TimeSpan.FromSeconds(60);
 
+    // With a client connected per the host's log, only next to no traffic (no video or audio going out at all) for this
+    // long ends the session: a client lost without the host logging it
+    public const double ConnectedFloorKBps = 5.0;
+    public static readonly TimeSpan ConnectedQuietEndAfter = TimeSpan.FromMinutes(2);
+
     private sealed class HostState
     {
         public int BusySamples;
@@ -44,9 +51,13 @@ public sealed class StreamingHostDetector
 
     /// <summary>
     /// Feeds one sample: I/O rate per running host (display name → KB/s). Hosts missing from the sample are no longer
-    /// running, which ends their session at once. Returns the display name of the busiest live session, if any.
+    /// running, which ends their session at once. <paramref name="connectedByHost"/> holds, for hosts whose log says
+    /// so, whether a client is connected. Returns the display name of the busiest live session, if any.
     /// </summary>
-    public string? Update(IReadOnlyDictionary<string, double> kbpsByHost, DateTimeOffset nowUtc)
+    public string? Update(
+        IReadOnlyDictionary<string, double> kbpsByHost,
+        DateTimeOffset nowUtc,
+        IReadOnlyDictionary<string, bool>? connectedByHost = null)
     {
         foreach (var gone in _hosts.Keys.Where(k => !kbpsByHost.ContainsKey(k)).ToList())
         {
@@ -60,6 +71,12 @@ public sealed class StreamingHostDetector
                 _hosts[host] = st = new HostState();
             }
             st.LastKBps = kbps;
+
+            if (connectedByHost is not null && connectedByHost.TryGetValue(host, out var connected))
+            {
+                UpdateFromLog(st, connected, kbps, nowUtc);
+                continue;
+            }
 
             if (!st.Active)
             {
@@ -89,5 +106,27 @@ public sealed class StreamingHostDetector
         }
 
         return _hosts.Where(kv => kv.Value.Active).OrderByDescending(kv => kv.Value.LastKBps).Select(kv => kv.Key).FirstOrDefault();
+    }
+
+    private static void UpdateFromLog(HostState st, bool connected, double kbps, DateTimeOffset nowUtc)
+    {
+        st.BusySamples = 0;
+        if (!connected)
+        {
+            st.Active = false;
+            st.QuietSinceUtc = null;
+            return;
+        }
+        if (kbps >= ConnectedFloorKBps)
+        {
+            st.Active = true;
+            st.QuietSinceUtc = null;
+            return;
+        }
+        st.QuietSinceUtc ??= nowUtc;
+        if (nowUtc - st.QuietSinceUtc.Value >= ConnectedQuietEndAfter)
+        {
+            st.Active = false;
+        }
     }
 }

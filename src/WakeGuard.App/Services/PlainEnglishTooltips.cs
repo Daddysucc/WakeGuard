@@ -316,6 +316,12 @@ public static class PlainEnglishTooltips
     public const string RdpAwarenessTooltip =
         "Keeps your PC awake while you use it from elsewhere: an active Remote Desktop (RDP) session (native Windows session queries), or a live remote streaming / remote control session from hosts such as Sunshine, Parsec, RustDesk, AnyDesk, TeamViewer or Chrome Remote Desktop (detected by the host actually streaming traffic, not just running). No port scanning or network probing.";
 
+    public const string StreamEndedGraceTooltip =
+        "For game and desktop streaming (Sunshine, Apollo, Vibepollo, Parsec and the like): when you stop streaming and go back to the other device, the game or fullscreen app you were using is often still open on this PC. Once the stream has ended and nobody has touched this PC for this many minutes, what's left on screen stops keeping it awake, as if it were behind the lock screen. Everything else still does (a download or install, music or video playing, an app that needs the PC awake), and you still get the countdown before sleep. Touching this PC or streaming again cancels it. Set to 0 to turn this off; a game then waits for its unattended game menu fallback instead.";
+
+    public const string StreamClientIdleTooltip =
+        "For this PC showing another computer's screen: Moonlight, Remote Desktop, GeForce NOW or a VNC viewer. While one streams, its fullscreen video, sound, wakelock and big download all look like you using this PC, so it would never sleep if you walked away and left it streaming. After this many minutes with no keyboard, mouse or controller input on this PC, the stream stops keeping it awake; anything else still does (another app's download, music from another app, an Allowed app), and you still get the countdown before sleep. Once this PC sleeps the stream drops, so the computer it came from can sleep too. Not while a microphone or camera is in use (a call through Remote Desktop), or if you've Allowed the client. Set to 0 to keep this PC awake for as long as a stream runs.";
+
     public const string RdpIdleFallbackTooltip =
         "Optional safety timeout while connected over RDP: set to 0 to hold indefinitely while any RDP session stays active, or enter minutes of zero input before allowing sleep even during an active RDP connection.";
 

@@ -122,7 +122,8 @@ public static partial class AppDisplayNameResolver
 
     private const uint ProcessQueryLimitedInformation = 0x1000;
 
-    private static string? ImagePathOf(int pid)
+    /// <summary>Full path of a process's program file, or null if it can't be read.</summary>
+    public static string? ImagePathOf(int pid)
     {
         var handle = OpenProcess(ProcessQueryLimitedInformation, false, (uint)pid);
         if (handle == IntPtr.Zero)

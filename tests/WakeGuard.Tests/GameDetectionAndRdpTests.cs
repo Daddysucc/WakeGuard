@@ -546,6 +546,424 @@ public sealed class GameDetectionAndRdpTests
         Assert.Contains("Sunshine", paused.SuppressedByReason, StringComparison.OrdinalIgnoreCase);
     }
 
+    // A game streamed to another device: you stop streaming at streamStop (its injected input stops with it), and the
+    // host's session is seen to end a minute later, once its traffic has gone quiet.
+    private static readonly GameDetectionSnapshot StreamedGame = new(
+        true, false, GameDetectionLayer.ExclusiveFullscreen, "streamed-game", "Streamed Title", "Exclusive fullscreen", true, 7070);
+
+    private static readonly RemoteSessionSnapshot SunshineLive = new(false, null, null, 0, StreamingHost: "Sunshine");
+
+    private static HeuristicConfig StreamGameConfig() => new()
+    {
+        Sensitivity = HeuristicSensitivity.Balanced,
+        EnableGameDetection = true,
+        UnattendedGameFallbackMinutes = 60,
+        RespectActiveRdpSession = true,
+        EnableGpuSignal = true
+    };
+
+    private static SystemTelemetrySnapshot StreamedGameTick(DateTimeOffset now, DateTimeOffset lastInputUtc, bool streaming, double netKBps = 5.0) =>
+        MakeTelemetry(
+            inputIdle: now - lastInputUtc, cpu: 12.0, gpu: 68.0, netKBps: netKBps,
+            audioApps: ["streamed-game.exe"], isFullscreen: true, fullscreenApp: "streamed-game",
+            game: StreamedGame, rdp: streaming ? SunshineLive : null) with { SampledUtc = now };
+
+    [Fact]
+    public void GameLeftOpenAfterStreamEnds_StopsCountingAsPlayedAfterGrace()
+    {
+        var eval = new HeuristicAutoSleepEvaluator(new HeuristicBaselineTracker(null, T0));
+        eval.Reset(T0);
+        var cfg = StreamGameConfig();
+        var streamStop = T0.AddMinutes(30);
+
+        var during = eval.Evaluate(cfg, StreamedGameTick(T0.AddMinutes(29), T0.AddMinutes(29), streaming: true), T0.AddMinutes(29));
+        Assert.Equal(HeuristicPhase.ActiveUse, during.Phase);
+
+        var ended = streamStop.AddMinutes(1);
+        HeuristicEvaluationResult res = null!;
+        for (var t = ended; t < ended + TimeSpan.FromMinutes(cfg.StreamEndedGraceMinutes); t = t.AddSeconds(30))
+        {
+            res = eval.Evaluate(cfg, StreamedGameTick(t, streamStop, streaming: false), t);
+            Assert.False(res.IsUnattendedGameFallbackActive);
+            Assert.Contains("Active gameplay", res.GameStatusNote, StringComparison.Ordinal);
+        }
+
+        var t2 = ended + TimeSpan.FromMinutes(cfg.StreamEndedGraceMinutes);
+        res = eval.Evaluate(cfg, StreamedGameTick(t2, streamStop, streaming: false), t2);
+        Assert.True(res.IsUnattendedGameFallbackActive);
+        Assert.Contains("after the stream ended", res.GameStatusNote, StringComparison.Ordinal);
+        Assert.False(res.ShouldHoldSystemAwake);
+
+        // Then the normal quiet timer runs out to the sleep countdown, long before the 60m game idle limit
+        var warnedAt = t2;
+        for (var i = 1; i <= 11 && !res.ShouldTriggerSleepWarning; i++)
+        {
+            warnedAt = t2.AddMinutes(i);
+            res = eval.Evaluate(cfg, StreamedGameTick(warnedAt, streamStop, streaming: false), warnedAt);
+        }
+        Assert.True(res.ShouldTriggerSleepWarning);
+        Assert.True(warnedAt - streamStop < TimeSpan.FromMinutes(20));
+    }
+
+    [Fact]
+    public void GameLeftOpenAfterStreamEnds_LocalInputOrNewStreamCancels_AndBackgroundWorkStillHolds()
+    {
+        var cfg = StreamGameConfig();
+        var streamStop = T0.AddMinutes(30);
+        var ended = streamStop.AddMinutes(1);
+        var pastGrace = ended + TimeSpan.FromMinutes(cfg.StreamEndedGraceMinutes) + TimeSpan.FromMinutes(1);
+
+        // Someone sits down at the PC after the stream ends: it's being played locally
+        var local = new HeuristicAutoSleepEvaluator(new HeuristicBaselineTracker(null, T0));
+        local.Reset(T0);
+        local.Evaluate(cfg, StreamedGameTick(T0.AddMinutes(29), T0.AddMinutes(29), streaming: true), T0.AddMinutes(29));
+        local.Evaluate(cfg, StreamedGameTick(ended, streamStop, streaming: false), ended);
+        var touchedAt = ended.AddSeconds(40);
+        local.Evaluate(cfg, StreamedGameTick(ended.AddMinutes(1), touchedAt, streaming: false), ended.AddMinutes(1));
+        var localRes = local.Evaluate(cfg, StreamedGameTick(pastGrace, touchedAt, streaming: false), pastGrace);
+        Assert.False(localRes.IsUnattendedGameFallbackActive);
+        Assert.Contains("Active gameplay", localRes.GameStatusNote, StringComparison.Ordinal);
+
+        // You reconnect within the grace: the stream holds again, and its end starts a fresh grace
+        var again = new HeuristicAutoSleepEvaluator(new HeuristicBaselineTracker(null, T0));
+        again.Reset(T0);
+        again.Evaluate(cfg, StreamedGameTick(T0.AddMinutes(29), T0.AddMinutes(29), streaming: true), T0.AddMinutes(29));
+        again.Evaluate(cfg, StreamedGameTick(ended, streamStop, streaming: false), ended);
+        var reconnected = ended.AddMinutes(2);
+        var live = again.Evaluate(cfg, StreamedGameTick(reconnected, reconnected, streaming: true), reconnected);
+        Assert.Equal(HeuristicPhase.ActiveUse, live.Phase);
+        var secondEnd = reconnected.AddMinutes(2);
+        var soon = again.Evaluate(cfg, StreamedGameTick(secondEnd.AddMinutes(1), reconnected.AddMinutes(1), streaming: false), secondEnd.AddMinutes(1));
+        Assert.False(soon.IsUnattendedGameFallbackActive);
+
+        // A patch downloading while the game sits there still keeps the PC awake
+        var patching = new HeuristicAutoSleepEvaluator(new HeuristicBaselineTracker(null, T0));
+        patching.Reset(T0);
+        patching.Evaluate(cfg, StreamedGameTick(T0.AddMinutes(29), T0.AddMinutes(29), streaming: true), T0.AddMinutes(29));
+        patching.Evaluate(cfg, StreamedGameTick(ended, streamStop, streaming: false), ended);
+        var patchRes = patching.Evaluate(cfg, StreamedGameTick(pastGrace, streamStop, streaming: false, netKBps: 3000.0), pastGrace);
+        Assert.False(patchRes.IsUnattendedGameFallbackActive);
+        Assert.Contains("holding awake for Disk/Network", patchRes.GameStatusNote, StringComparison.Ordinal);
+        Assert.True(patchRes.ShouldHoldSystemAwake);
+    }
+
+    [Fact]
+    public void FullscreenLauncherLeftOpenAfterStreamEnds_StopsHoldingAfterGrace()
+    {
+        // Steam Big Picture / Playnite: fullscreen but not a game, normally held for the stuck-display limit (45m)
+        var eval = new HeuristicAutoSleepEvaluator(new HeuristicBaselineTracker(null, T0));
+        eval.Reset(T0);
+        var cfg = StreamGameConfig();
+        var streamStop = T0.AddMinutes(30);
+        SystemTelemetrySnapshot Launcher(DateTimeOffset now, bool streaming) =>
+            MakeTelemetry(inputIdle: now - streamStop, isFullscreen: true, fullscreenApp: "steamwebhelper",
+                rdp: streaming ? SunshineLive : null) with { SampledUtc = now };
+
+        eval.Evaluate(cfg, Launcher(streamStop, streaming: true), streamStop);
+        var ended = streamStop.AddMinutes(1);
+        eval.Evaluate(cfg, Launcher(ended, streaming: false), ended);
+
+        var inGrace = eval.Evaluate(cfg, Launcher(ended.AddMinutes(4), streaming: false), ended.AddMinutes(4));
+        Assert.Equal(HeuristicPhase.ActiveUse, inGrace.Phase);
+        Assert.Contains(inGrace.Signals, s => s.SignalKey == HeuristicAutoSleepEvaluator.ContextRowPrefix + "Remote" && s.ReasonText.Contains("after 5 min", StringComparison.Ordinal));
+
+        var pastGrace = eval.Evaluate(cfg, Launcher(ended.AddMinutes(5), streaming: false), ended.AddMinutes(5));
+        Assert.NotEqual(HeuristicPhase.ActiveUse, pastGrace.Phase);
+        Assert.Contains(pastGrace.Signals, s => s.SignalKey == HeuristicAutoSleepEvaluator.ContextRowPrefix + "Remote" && s.ReasonText.Contains("no longer keeps the PC awake", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void StreamEndedGraceOfZero_LeavesTheGameOnItsUsualIdleLimit()
+    {
+        var eval = new HeuristicAutoSleepEvaluator(new HeuristicBaselineTracker(null, T0));
+        eval.Reset(T0);
+        var cfg = StreamGameConfig();
+        cfg.StreamEndedGraceMinutes = 0;
+        var streamStop = T0.AddMinutes(30);
+
+        eval.Evaluate(cfg, StreamedGameTick(streamStop, streamStop, streaming: true), streamStop);
+        var ended = streamStop.AddMinutes(1);
+        eval.Evaluate(cfg, StreamedGameTick(ended, streamStop, streaming: false), ended);
+        var later = ended.AddMinutes(30);
+        var res = eval.Evaluate(cfg, StreamedGameTick(later, streamStop, streaming: false), later);
+        Assert.False(res.IsUnattendedGameFallbackActive);
+        Assert.Contains("Active gameplay", res.GameStatusNote, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void StreamingHostLogState_CountsClientConnectsAndDisconnects()
+    {
+        var log = new StreamingHostLogState();
+        Assert.Null(log.IsConnected);
+
+        log.ObserveLine("[2026-12-12 00:11:00.554]: Info: New streaming session started [active sessions: 1]");
+        Assert.Null(log.IsConnected);
+        log.ObserveLine("[2026-12-12 00:11:00.584]: Info: CLIENT CONNECTED\r");
+        Assert.True(log.IsConnected);
+        log.ObserveLine("[2026-12-12 00:11:30.000]: Info: CLIENT CONNECTED");
+        log.ObserveLine("[2026-12-12 00:12:46.548]: Info: CLIENT DISCONNECTED");
+        Assert.True(log.IsConnected); // one of two clients still on
+        log.ObserveLine("[2026-12-12 00:12:50.000]: Info: CLIENT DISCONNECTED");
+        Assert.False(log.IsConnected);
+
+        // A disconnect seen without its connect (log read from partway in) never goes below zero
+        log.ObserveLine("[2026-12-12 00:13:00.000]: Info: CLIENT DISCONNECTED");
+        log.ObserveLine("[2026-12-12 00:14:38.600]: Info: CLIENT CONNECTED");
+        Assert.True(log.IsConnected);
+
+        // Other lines mentioning the words don't count
+        log.ObserveLine("[2026-12-12 00:15:00.000]: Warning: Display helper IPC: dropping cached connection after CLIENT DISCONNECTED event handling");
+        Assert.True(log.IsConnected);
+
+        log.Reset();
+        Assert.Null(log.IsConnected);
+
+        Assert.Equal(@"D:\logs\host.log", StreamingHostLogState.ReadLogPathSetting(["# log_path = ignored", "min_log_level = info", @"log_path = ""D:\logs\host.log"""]));
+        Assert.Null(StreamingHostLogState.ReadLogPathSetting(["notify_pre_releases = disabled"]));
+    }
+
+    [Fact]
+    public void StreamingHostDetector_TrustsTheHostsLog_OverTraffic()
+    {
+        var d = new StreamingHostDetector();
+        var t = T0;
+        Dictionary<string, double> Rate(double kbps) => new() { ["Sunshine"] = kbps };
+        Dictionary<string, bool> Client(bool connected) => new() { ["Sunshine"] = connected };
+
+        // Connected: live at once, and a still desktop (~25 KB/s, under the traffic-only threshold) stays live
+        Assert.Equal("Sunshine", d.Update(Rate(25), t, Client(true)));
+        for (var i = 0; i < 30; i++)
+        {
+            Assert.Equal("Sunshine", d.Update(Rate(25), t = t.AddSeconds(5), Client(true)));
+        }
+
+        // Disconnected: over at once, even while traffic is still draining
+        Assert.Null(d.Update(Rate(900), t = t.AddSeconds(5), Client(false)));
+        Assert.Null(d.Update(Rate(900), t = t.AddSeconds(5), Client(false)));
+
+        // "Connected" but nothing going out for two minutes: a client lost without the host logging it
+        Assert.Equal("Sunshine", d.Update(Rate(25), t = t.AddSeconds(5), Client(true)));
+        Assert.Equal("Sunshine", d.Update(Rate(1), t = t.AddSeconds(5), Client(true)));
+        Assert.Equal("Sunshine", d.Update(Rate(1), t = t.AddSeconds(100), Client(true)));
+        Assert.Null(d.Update(Rate(1), t = t.AddSeconds(25), Client(true)));
+
+        // No word from the log: traffic decides as before
+        Assert.Null(d.Update(Rate(900), t = t.AddSeconds(5)));
+        Assert.Equal("Sunshine", d.Update(Rate(900), t.AddSeconds(5)));
+    }
+
+    [Fact]
+    public void StreamEndTracker_RemembersTheEndUntilLocalInputOrANewStream()
+    {
+        var tracker = new StreamEndTracker();
+        var t = T0;
+        tracker.Observe(streamLive: true, TimeSpan.FromSeconds(2), t);
+        Assert.Null(tracker.EndedUtc);
+
+        // Ends; the host releasing the client's keys as it disconnects lands inside the tolerance
+        tracker.Observe(streamLive: false, TimeSpan.FromSeconds(1), t = t.AddSeconds(5));
+        var ended = t;
+        Assert.Equal(ended, tracker.EndedUtc);
+        tracker.Observe(streamLive: false, TimeSpan.FromSeconds(11), ended.AddSeconds(10));
+        Assert.Equal(ended, tracker.EndedUtc);
+        Assert.False(tracker.IsLeftUntouched(5, ended.AddMinutes(4)));
+        tracker.Observe(streamLive: false, TimeSpan.FromMinutes(5) + TimeSpan.FromSeconds(1), ended.AddMinutes(5));
+        Assert.True(tracker.IsLeftUntouched(5, ended.AddMinutes(5)));
+        Assert.False(tracker.IsLeftUntouched(0, ended.AddMinutes(5)));
+
+        // Someone at the PC: forgotten for good
+        tracker.Observe(streamLive: false, TimeSpan.FromSeconds(3), ended.AddMinutes(6));
+        Assert.Null(tracker.EndedUtc);
+        tracker.Observe(streamLive: false, TimeSpan.FromMinutes(10), ended.AddMinutes(16));
+        Assert.Null(tracker.EndedUtc);
+
+        // A new stream and its end start over; Reset forgets
+        tracker.Observe(streamLive: true, TimeSpan.Zero, ended.AddMinutes(20));
+        tracker.Observe(streamLive: false, TimeSpan.Zero, ended.AddMinutes(21));
+        Assert.Equal(ended.AddMinutes(21), tracker.EndedUtc);
+        tracker.Reset();
+        Assert.Null(tracker.EndedUtc);
+    }
+
+    [Fact]
+    public void StreamEndTracker_CursorMovedByTheHostIsNotSomeoneAtThePc()
+    {
+        var ended = T0;
+        var at = ended.AddSeconds(40);
+        var idle = TimeSpan.FromSeconds(70);
+
+        // The host removes its virtual display 40s after the end: Windows moves the cursor onto a real screen, so the
+        // cursor check sees "movement", but Windows' own last-input time (no real input) doesn't move
+        var cursorMoved = MakeTelemetry(inputIdle: idle) with { MouseIdle = TimeSpan.FromSeconds(1) };
+        Assert.Equal(idle, StreamEndTracker.LocalInputIdle(cursorMoved, includeController: true));
+
+        // Real mouse use moves both; jitter moves only Windows' time, which the filtered time ignores
+        var realMove = MakeTelemetry(inputIdle: idle) with { MouseIdle = TimeSpan.FromSeconds(1), RawLastInputIdle = TimeSpan.FromSeconds(1) };
+        Assert.Equal(TimeSpan.FromSeconds(1), StreamEndTracker.LocalInputIdle(realMove, includeController: true));
+        var jitter = MakeTelemetry(inputIdle: idle) with { RawLastInputIdle = TimeSpan.FromSeconds(1) };
+        Assert.Equal(idle, StreamEndTracker.LocalInputIdle(jitter, includeController: true));
+
+        // A controller never touches Windows' last-input time, so it counts on its own (when controllers are respected)
+        var pad = MakeTelemetry(inputIdle: idle) with { HasConnectedController = true, ControllerIdle = TimeSpan.FromSeconds(2) };
+        Assert.Equal(TimeSpan.FromSeconds(2), StreamEndTracker.LocalInputIdle(pad, includeController: true));
+        Assert.Equal(idle, StreamEndTracker.LocalInputIdle(pad, includeController: false));
+
+        var tracker = new StreamEndTracker();
+        tracker.Observe(streamLive: true, TimeSpan.Zero, ended.AddSeconds(-5));
+        tracker.Observe(streamLive: false, TimeSpan.FromSeconds(30), ended);
+        tracker.Observe(streamLive: false, StreamEndTracker.LocalInputIdle(cursorMoved, includeController: true), at);
+        Assert.Equal(ended, tracker.EndedUtc);
+    }
+
+    [Fact]
+    public void AutoSleep_GameOrFullscreenLeftAfterStreamEnds_StopsPausingAfterGrace()
+    {
+        var cfg = new AutoSleepConfig
+        {
+            SleepIdleFilter = IdleInputFilter.KeyboardOrMouse,
+            SleepIdleMinutes = 15,
+            EnableGameDetection = true,
+            EnableUnattendedGameFallback = true,
+            UnattendedGameFallbackMinutes = 60,
+            RespectActiveRdpSession = true
+        };
+        var streamStop = T0.AddMinutes(30);
+        var ended = streamStop.AddMinutes(1);
+        var grace = TimeSpan.FromMinutes(cfg.StreamEndedGraceMinutes);
+
+        // A game left open: its own audio, fullscreen and wakelock stop pausing sleep after the grace
+        var eval = new AutoSleepEvaluator();
+        eval.Reset(T0);
+        SystemTelemetrySnapshot Game(DateTimeOffset now, DateTimeOffset lastInput, bool streaming) =>
+            StreamedGameTick(now, lastInput, streaming) with
+            {
+                ActiveExternalRequestCallers = ["streamed-game.exe"],
+                HasActiveExternalBlockingRequests = true
+            };
+        var during = eval.Evaluate(cfg, Game(streamStop, streamStop, streaming: true), streamStop);
+        Assert.Contains("Sunshine", during.SuppressedByReason, StringComparison.Ordinal);
+        eval.Evaluate(cfg, Game(ended, streamStop, streaming: false), ended);
+        var inGrace = eval.Evaluate(cfg, Game(ended + grace - TimeSpan.FromSeconds(10), streamStop, streaming: false), ended + grace - TimeSpan.FromSeconds(10));
+        Assert.False(inGrace.IsUnattendedGameFallbackActive);
+        Assert.Contains("stops pausing sleep after 5m", inGrace.RdpStatusNote, StringComparison.Ordinal);
+        var past = eval.Evaluate(cfg, Game(ended + grace, streamStop, streaming: false), ended + grace);
+        Assert.True(past.IsUnattendedGameFallbackActive);
+        Assert.Null(past.SuppressedByReason);
+        Assert.Contains("after the stream ended", past.GameStatusNote, StringComparison.Ordinal);
+        var asleep = ended + TimeSpan.FromMinutes(14);
+        Assert.True(eval.Evaluate(cfg, Game(asleep, streamStop, streaming: false), asleep).ShouldTriggerSleepWarning);
+
+        // A fullscreen launcher (no game) stops pausing too
+        var launcher = new AutoSleepEvaluator();
+        launcher.Reset(T0);
+        SystemTelemetrySnapshot Launcher(DateTimeOffset now, bool streaming) =>
+            MakeTelemetry(inputIdle: now - streamStop, isFullscreen: true, fullscreenApp: "steamwebhelper",
+                rdp: streaming ? SunshineLive : null) with { SampledUtc = now };
+        launcher.Evaluate(cfg, Launcher(streamStop, streaming: true), streamStop);
+        launcher.Evaluate(cfg, Launcher(ended, streaming: false), ended);
+        Assert.Contains("fullscreen", launcher.Evaluate(cfg, Launcher(ended.AddMinutes(4), false), ended.AddMinutes(4)).SuppressedByReason, StringComparison.Ordinal);
+        Assert.Null(launcher.Evaluate(cfg, Launcher(ended + grace, false), ended + grace).SuppressedByReason);
+
+        // Touching the PC after the stream ends: the game is being played here
+        var local = new AutoSleepEvaluator();
+        local.Reset(T0);
+        local.Evaluate(cfg, Game(streamStop, streamStop, streaming: true), streamStop);
+        local.Evaluate(cfg, Game(ended, streamStop, streaming: false), ended);
+        var touched = ended.AddSeconds(40);
+        local.Evaluate(cfg, Game(ended.AddMinutes(1), touched, streaming: false), ended.AddMinutes(1));
+        var localRes = local.Evaluate(cfg, Game(ended + grace + TimeSpan.FromMinutes(1), touched, streaming: false), ended + grace + TimeSpan.FromMinutes(1));
+        Assert.False(localRes.IsUnattendedGameFallbackActive);
+        Assert.Contains("Paused: active game", localRes.SuppressedByReason, StringComparison.Ordinal);
+
+        // 0 = off: the game waits for its usual idle limit
+        var off = new AutoSleepEvaluator();
+        off.Reset(T0);
+        cfg.StreamEndedGraceMinutes = 0;
+        off.Evaluate(cfg, Game(streamStop, streamStop, streaming: true), streamStop);
+        off.Evaluate(cfg, Game(ended, streamStop, streaming: false), ended);
+        var offRes = off.Evaluate(cfg, Game(ended.AddMinutes(20), streamStop, streaming: false), ended.AddMinutes(20));
+        Assert.False(offRes.IsUnattendedGameFallbackActive);
+        Assert.Null(offRes.RdpStatusNote);
+    }
+
+    // The laptop side: Moonlight streaming another PC fullscreen, with its sound, its own wakelock and a 6 MB/s download
+    private static SystemTelemetrySnapshot MoonlightStreaming(TimeSpan inputIdle, double otherDownloadKBps = 0, string? otherDownloader = null) =>
+        MakeTelemetry(
+            inputIdle: inputIdle, cpu: 6.0, gpu: 30.0, netKBps: 6000.0 + otherDownloadKBps,
+            audioApps: ["Moonlight.exe"], isFullscreen: true, fullscreenApp: "Moonlight",
+            externalRequests: [new ExternalRequestInfo("Moonlight.exe", PowerRequestTypeFlags.Display | PowerRequestTypeFlags.System, false)]) with
+        {
+            ForegroundAppName = "Moonlight",
+            GpuVideoDecodePercent = 35.0,
+            TopNetworkProcessName = otherDownloadKBps > 6000.0 ? otherDownloader : "Moonlight",
+            TopNetworkKBps = Math.Max(6000.0, otherDownloadKBps),
+            NetworkDownloadKBps = 6000.0 + otherDownloadKBps,
+            NetworkUploadKBps = 80.0
+        };
+
+    [Fact]
+    public void StreamingClientLeftStreaming_StopsKeepingThisPcAwake_AfterTheIdleLimit()
+    {
+        var cfg = new HeuristicConfig { Sensitivity = HeuristicSensitivity.Balanced };
+        Assert.Equal(60, cfg.StreamClientIdleMinutes);
+
+        // Being used through the stream (input within the hour): it holds, and says so
+        var eval = new HeuristicAutoSleepEvaluator(new HeuristicBaselineTracker(null, T0));
+        eval.Reset(T0);
+        var watching = eval.Evaluate(cfg, MoonlightStreaming(TimeSpan.FromMinutes(30)), T0.AddMinutes(1));
+        Assert.True(watching.ShouldHoldSystemAwake);
+        Assert.Contains(watching.Signals, s => s.SignalKey == HeuristicAutoSleepEvaluator.ContextRowPrefix + "StreamClient"
+            && s.ReasonText.Contains("with no input for 60 min", StringComparison.Ordinal));
+
+        // Left streaming past the limit: download, video, sound, window and wakelock all stop counting -> countdown
+        var t = T0.AddMinutes(2);
+        HeuristicEvaluationResult res = null!;
+        for (var i = 0; i <= 12 && !(res?.ShouldTriggerSleepWarning ?? false); i++, t = t.AddMinutes(1))
+        {
+            res = eval.Evaluate(cfg, MoonlightStreaming(TimeSpan.FromMinutes(61 + i)) with { SampledUtc = t }, t);
+            Assert.False(res.ShouldHoldSystemAwake);
+        }
+        Assert.True(res.ShouldTriggerSleepWarning);
+        Assert.Contains("Moonlight left streaming", res.GameStatusNote, StringComparison.Ordinal);
+        Assert.Equal(0, res.Signals.Single(s => s.SignalKey == HeuristicBaselineTracker.KeyNetwork).EffectiveContribution);
+
+        // Another app's big download still keeps it awake
+        var dl = new HeuristicAutoSleepEvaluator(new HeuristicBaselineTracker(null, T0));
+        dl.Reset(T0);
+        var download = dl.Evaluate(cfg, MoonlightStreaming(TimeSpan.FromMinutes(70), otherDownloadKBps: 9000, otherDownloader: "steam"), T0.AddMinutes(1));
+        Assert.True(download.ShouldHoldSystemAwake);
+
+        // A call through the client (mic in use) still holds; 0 = off holds too
+        var call = new HeuristicAutoSleepEvaluator(new HeuristicBaselineTracker(null, T0));
+        call.Reset(T0);
+        var callRes = call.Evaluate(cfg, MoonlightStreaming(TimeSpan.FromMinutes(70)) with { ActiveMicCaptureApps = ["mstsc.exe"] }, T0.AddMinutes(1));
+        Assert.True(callRes.ShouldHoldSystemAwake);
+        var off = new HeuristicAutoSleepEvaluator(new HeuristicBaselineTracker(null, T0));
+        off.Reset(T0);
+        var offRes = off.Evaluate(new HeuristicConfig { Sensitivity = HeuristicSensitivity.Balanced, StreamClientIdleMinutes = 0 }, MoonlightStreaming(TimeSpan.FromMinutes(70)), T0.AddMinutes(1));
+        Assert.True(offRes.ShouldHoldSystemAwake);
+    }
+
+    [Fact]
+    public void AutoSleep_StreamingClientLeftStreaming_StopsPausingSleep_AfterTheIdleLimit()
+    {
+        var cfg = new AutoSleepConfig { SleepIdleFilter = IdleInputFilter.KeyboardOrMouse, SleepIdleMinutes = 15 };
+        var eval = new AutoSleepEvaluator();
+        eval.Reset(T0);
+
+        var watching = eval.Evaluate(cfg, MoonlightStreaming(TimeSpan.FromMinutes(30)) with { ActiveExternalRequestCallers = ["Moonlight.exe"], HasActiveExternalBlockingRequests = true }, T0.AddMinutes(30));
+        Assert.NotNull(watching.SuppressedByReason);
+
+        var left = eval.Evaluate(cfg, MoonlightStreaming(TimeSpan.FromMinutes(61)) with { ActiveExternalRequestCallers = ["Moonlight.exe"], HasActiveExternalBlockingRequests = true }, T0.AddMinutes(61));
+        Assert.Null(left.SuppressedByReason);
+        Assert.True(left.ShouldTriggerSleepWarning);
+        Assert.Contains("Moonlight left streaming", left.RdpStatusNote, StringComparison.Ordinal);
+
+        Assert.True(StreamingClients.IsClient("mstsc.exe"));
+        Assert.Equal("Remote Desktop", StreamingClients.DisplayName("msrdc"));
+        Assert.False(StreamingClients.IsClient("parsecd")); // host and viewer in one: judged as a host
+    }
+
     [Fact]
     public void StreamingHostDetector_NeedsSustainedTraffic_AndRidesOutAStillScreen()
     {

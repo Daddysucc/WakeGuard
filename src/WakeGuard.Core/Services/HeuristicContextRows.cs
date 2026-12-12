@@ -22,10 +22,15 @@ public sealed partial class HeuristicAutoSleepEvaluator
         bool GamePastFallback,
         bool GameUnattended,
         bool GameBehindLock,
+        bool GameAfterStream,
         double GameFallbackMinutes,
         bool GameFallbackLearned,
         RemoteSessionSnapshot? Remote,
         bool RemoteHolding,
+        DateTimeOffset? StreamEndedUtc,
+        bool StreamLeftUntouched,
+        string? StreamClient,
+        bool StreamClientLeft,
         IReadOnlyList<string> MediaApps,
         double MediaCutoffMinutes,
         bool MediaCutoffLearned,
@@ -500,7 +505,9 @@ public sealed partial class HeuristicAutoSleepEvaluator
             var limit = $"{f.GameFallbackMinutes:0} min{(f.GameFallbackLearned ? ", learned from how long you usually leave a game open" : string.Empty)}";
             var state = f.GameBehindLock
                 ? "left running behind the lock screen: its graphics no longer keep the PC awake (a download or install still does)"
-                : f.GameUnattended
+                : f.GameAfterStream
+                    ? "left running after your stream ended, untouched since: its graphics no longer keep the PC awake (a download or install still does)"
+                    : f.GameUnattended
                     ? $"no input for {untouched}, past its {limit} idle limit: treated as left on a menu, so its graphics no longer keep the PC awake"
                     : f.GamePastFallback
                         ? $"no input for {untouched}, past its {limit} idle limit, but it's downloading or installing, so the PC stays awake for that"
@@ -511,8 +518,8 @@ public sealed partial class HeuristicAutoSleepEvaluator
                                 : $"no input for {untouched} of {limit}, then it's treated as left on a menu";
             var line = $"{FriendlyAppName(gameProcess)}: {how} · {state}";
             rows.Add(ContextRow(
-                "Game", "Game", FriendlyAppName(gameProcess), $"Idle limit {f.GameFallbackMinutes:0}m", !f.GameUnattended && !f.GameBehindLock, line,
-                "A game that's running. It keeps the PC awake while you play; left idle (on a menu, paused) long enough, or behind the lock screen, its graphics stop counting.",
+                "Game", "Game", FriendlyAppName(gameProcess), $"Idle limit {f.GameFallbackMinutes:0}m", !f.GameUnattended && !f.GameBehindLock && !f.GameAfterStream, line,
+                "A game that's running. It keeps the PC awake while you play; left idle (on a menu, paused) long enough, behind the lock screen, or after the stream you played it through ends, its graphics stop counting.",
                 [line]));
         }
 
@@ -542,6 +549,37 @@ public sealed partial class HeuristicAutoSleepEvaluator
                 fallback <= 0 ? "While connected" : $"Idle limit {fallback}m", f.RemoteHolding, lines[0],
                 "Someone using this PC from another device: Remote Desktop, or a game / desktop streaming host. It counts like you sitting at the PC.",
                 lines));
+        }
+        else if (f.StreamEndedUtc is { } streamEnded)
+        {
+            var grace = Math.Clamp(f.Config.StreamEndedGraceMinutes, 0, 60);
+            var ago = KeepAwakeRuleEvaluator.FormatTimeSpanCompact(f.NowUtc - streamEnded);
+            var line = grace <= 0
+                ? $"Your stream ended {ago} ago, nothing touched since · set not to change anything left on screen"
+                : f.StreamLeftUntouched
+                    ? $"Your stream ended {ago} ago, nothing touched since · a game or fullscreen app left on screen no longer keeps the PC awake"
+                    : $"Your stream ended {ago} ago, nothing touched since · after {grace} min a game or fullscreen app left on screen stops keeping the PC awake";
+            rows.Add(ContextRow(
+                "Remote", "Remote", "Stream ended", grace <= 0 ? "Off" : $"After {grace}m", false, line,
+                "A stream of this PC to another device has ended and nobody has touched the PC since, so you've probably gone back to that device. Touching the PC or streaming again cancels this.",
+                [line]));
+        }
+
+        // ---- Streaming clients: this PC showing another one's screen
+        if (f.StreamClient is { } client)
+        {
+            var limit = Math.Clamp(f.Config.StreamClientIdleMinutes, 0, 480);
+            var name = StreamingClients.DisplayName(client);
+            var clientIdle = KeepAwakeRuleEvaluator.FormatTimeSpanCompact(f.InputIdle);
+            var line = limit <= 0
+                ? $"{name}: showing another computer's screen here · set to keep this PC awake while it streams"
+                : f.StreamClientLeft
+                    ? $"{name}: showing another computer's screen here · no input for {clientIdle}, so the stream no longer keeps this PC awake"
+                    : $"{name}: showing another computer's screen here · with no input for {limit} min, the stream stops keeping this PC awake";
+            rows.Add(ContextRow(
+                "StreamClient", "Streaming", name, limit <= 0 ? "Off" : $"Idle limit {limit}m", !f.StreamClientLeft, line,
+                "An app showing another computer's screen on this one (Moonlight, Remote Desktop, GeForce NOW, a VNC viewer). Its video, sound and download count as you using this PC, until nobody has touched it for the idle limit.",
+                [line]));
         }
 
         // ---- Allowed apps

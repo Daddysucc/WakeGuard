@@ -533,6 +533,52 @@
                             </StackPanel>
                         </Grid>
 
+                        <Grid
+                            ColumnDefinitions="*,Auto"
+                            ColumnSpacing="12"
+                            Background="Transparent"
+                            ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.StreamEndedGraceTooltip}">
+                            <StackPanel Grid.Column="0" Spacing="1" VerticalAlignment="Center">
+                                <TextBlock
+                                    Text="After a stream ends, stop holding for what's left on screen"
+                                    FontSize="12.5"
+                                    Foreground="{DynamicResource TextSecondaryBrush}"
+                                    TextWrapping="Wrap" />
+                                <TextBlock
+                                    Text="A game or fullscreen app left open when you go back to the other device · 0 = off"
+                                    FontSize="11.5"
+                                    Foreground="{DynamicResource TextMutedBrush}"
+                                    TextWrapping="Wrap" />
+                            </StackPanel>
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                <TextBox Theme="{StaticResource ValueTextBox}" Width="68" Text="{Binding StreamEndedGraceMinutes}" />
+                                <TextBlock Classes="control-label" Width="26" Text="min" />
+                            </StackPanel>
+                        </Grid>
+
+                        <Grid
+                            ColumnDefinitions="*,Auto"
+                            ColumnSpacing="12"
+                            Background="Transparent"
+                            ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.StreamClientIdleTooltip}">
+                            <StackPanel Grid.Column="0" Spacing="1" VerticalAlignment="Center">
+                                <TextBlock
+                                    Text="Streaming from another PC (Moonlight, Remote Desktop) left untouched"
+                                    FontSize="12.5"
+                                    Foreground="{DynamicResource TextSecondaryBrush}"
+                                    TextWrapping="Wrap" />
+                                <TextBlock
+                                    Text="Minutes with no input here before the stream stops keeping this PC awake · 0 = off"
+                                    FontSize="11.5"
+                                    Foreground="{DynamicResource TextMutedBrush}"
+                                    TextWrapping="Wrap" />
+                            </StackPanel>
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                <TextBox Theme="{StaticResource ValueTextBox}" Width="68" Text="{Binding StreamClientIdleMinutes}" />
+                                <TextBlock Classes="control-label" Width="26" Text="min" />
+                            </StackPanel>
+                        </Grid>
+
                         <Border Classes="divider" />
 
                         <TextBlock

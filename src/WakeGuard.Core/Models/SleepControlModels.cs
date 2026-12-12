@@ -317,6 +317,11 @@ public sealed class AutoSleepConfig
     public int GameAltTabGraceSeconds { get; set; } = 75;
     public bool RespectActiveRdpSession { get; set; } = true;
     public int RdpIdleFallbackMinutes { get; set; } = 0;
+    // As HeuristicConfig.StreamEndedGraceMinutes: after a stream ends, untouched, a game or fullscreen app left on screen
+    // stops pausing sleep. 0 = off.
+    public int StreamEndedGraceMinutes { get; set; } = 5;
+    // As HeuristicConfig.StreamClientIdleMinutes. 0 = off.
+    public int StreamClientIdleMinutes { get; set; } = 60;
 }
 
 public sealed class HeuristicConfig
@@ -347,6 +352,12 @@ public sealed class HeuristicConfig
     public int GameAltTabGraceSeconds { get; set; } = 75;
     public bool RespectActiveRdpSession { get; set; } = true;
     public int RdpIdleFallbackMinutes { get; set; } = 0;
+    // Minutes after a stream of this PC ends, with nobody touching the PC since, before a game or fullscreen app left
+    // on screen stops keeping it awake (as if behind the lock screen). 0 = off: they wait for their usual idle limits.
+    public int StreamEndedGraceMinutes { get; set; } = 5;
+    // Minutes with no input on this PC before a streaming client showing another PC here (Moonlight, Remote Desktop,
+    // ...) stops keeping it awake: its download, video, sound, window and wakelocks. 0 = off: it holds while it streams.
+    public int StreamClientIdleMinutes { get; set; } = 60;
 
     // Use the active plan's own sleep / display-off timeouts (battery values on battery) as the base quiet and display
     // targets; learning, locks, wakelock judgement and low battery still adjust them. A "Never" timer falls back.

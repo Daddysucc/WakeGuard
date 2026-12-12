@@ -56,6 +56,8 @@ public sealed class SleepControlConfigStore
             parsed.AutoSleep.UnattendedGameFallbackMinutes = Math.Clamp(parsed.AutoSleep.UnattendedGameFallbackMinutes, 0, 480);
             parsed.AutoSleep.GameAltTabGraceSeconds = Math.Clamp(parsed.AutoSleep.GameAltTabGraceSeconds, 0, 300);
             parsed.AutoSleep.RdpIdleFallbackMinutes = Math.Clamp(parsed.AutoSleep.RdpIdleFallbackMinutes, 0, 480);
+            parsed.AutoSleep.StreamEndedGraceMinutes = Math.Clamp(parsed.AutoSleep.StreamEndedGraceMinutes, 0, 60);
+            parsed.AutoSleep.StreamClientIdleMinutes = Math.Clamp(parsed.AutoSleep.StreamClientIdleMinutes, 0, 480);
             parsed.Heuristic.PreSleepWarningSeconds = Math.Clamp(parsed.Heuristic.PreSleepWarningSeconds, 0, 120);
             parsed.Heuristic.MouseJitterTolerancePx = Math.Clamp(parsed.Heuristic.MouseJitterTolerancePx, 0, 50);
             parsed.Heuristic.StuckRequestThresholdMinutes = Math.Clamp(parsed.Heuristic.StuckRequestThresholdMinutes, 5, 240);
@@ -68,6 +70,8 @@ public sealed class SleepControlConfigStore
             parsed.Heuristic.UnattendedGameFallbackMinutes = Math.Clamp(parsed.Heuristic.UnattendedGameFallbackMinutes, 0, 480);
             parsed.Heuristic.GameAltTabGraceSeconds = Math.Clamp(parsed.Heuristic.GameAltTabGraceSeconds, 0, 300);
             parsed.Heuristic.RdpIdleFallbackMinutes = Math.Clamp(parsed.Heuristic.RdpIdleFallbackMinutes, 0, 480);
+            parsed.Heuristic.StreamEndedGraceMinutes = Math.Clamp(parsed.Heuristic.StreamEndedGraceMinutes, 0, 60);
+            parsed.Heuristic.StreamClientIdleMinutes = Math.Clamp(parsed.Heuristic.StreamClientIdleMinutes, 0, 480);
             parsed.Heuristic.MediaLeftPlayingMinutes = Math.Clamp(parsed.Heuristic.MediaLeftPlayingMinutes, 30, 480);
             parsed.Heuristic.CustomQuietMinutesAc = Math.Clamp(parsed.Heuristic.CustomQuietMinutesAc, 0, 240);
             parsed.Heuristic.CustomQuietMinutesBattery = Math.Clamp(parsed.Heuristic.CustomQuietMinutesBattery, 0, 240);

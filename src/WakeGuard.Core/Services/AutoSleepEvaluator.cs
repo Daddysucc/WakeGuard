@@ -20,6 +20,8 @@ public sealed class AutoSleepEvaluator
     private bool _displayTurnedOffSinceLastActivity;
     private bool _wasInUnattendedGameFallback;
     private DateTimeOffset? _lastPlanSwitchUtc;
+    private readonly StreamEndTracker _streamEnd = new();
+    private bool _wasStreamClientLeft;
 
     public void Reset(DateTimeOffset armedUtc)
     {
@@ -29,6 +31,8 @@ public sealed class AutoSleepEvaluator
         _lastAudioStoppedCheckUtc = null;
         _displayTurnedOffSinceLastActivity = false;
         _wasInUnattendedGameFallback = false;
+        _streamEnd.Reset();
+        _wasStreamClientLeft = false;
     }
 
     public void DelaySleep(TimeSpan delta, DateTimeOffset nowUtc)
@@ -67,23 +71,71 @@ public sealed class AutoSleepEvaluator
             && (config.RdpIdleFallbackMinutes <= 0
                 || combinedInputIdle < TimeSpan.FromMinutes(Math.Clamp(config.RdpIdleFallbackMinutes, 0, 480)));
         var remoteLabel = RemoteSessionSnapshot.Describe(telemetry.RemoteSession);
+
+        // A stream of this PC that ended with nobody touching the PC since: you've gone back to the other device, so a
+        // game or fullscreen app left on screen stops pausing sleep once the grace has passed
+        _streamEnd.Observe(
+            !string.IsNullOrWhiteSpace(telemetry.RemoteSession?.StreamingHost),
+            StreamEndTracker.LocalInputIdle(telemetry, config.RespectXInputControllers),
+            nowUtc);
+        var streamGraceMinutes = Math.Clamp(config.StreamEndedGraceMinutes, 0, 60);
+        var streamLeftUntouched = _streamEnd.IsLeftUntouched(streamGraceMinutes, nowUtc);
+
         string? rdpStatusNote = rdpWithinHold
             ? $"Active {remoteLabel} — holding sleep"
             : rdpActive
                 ? $"{char.ToUpperInvariant(remoteLabel[0])}{remoteLabel[1..]} idle past {config.RdpIdleFallbackMinutes}m fallback — sleep allowed"
-                : null;
+                : _streamEnd.EndedUtc is { } streamEnded && streamGraceMinutes > 0
+                    ? streamLeftUntouched
+                        ? $"Stream ended {KeepAwakeRuleEvaluator.FormatTimeSpanCompact(nowUtc - streamEnded)} ago, PC untouched since — a game or fullscreen app left on screen no longer pauses sleep"
+                        : $"Stream ended {KeepAwakeRuleEvaluator.FormatTimeSpanCompact(nowUtc - streamEnded)} ago, PC untouched since — a game or fullscreen app left on screen stops pausing sleep after {streamGraceMinutes}m"
+                    : null;
 
         // Layered Game Detection + Unattended Game Menu Fallback
         var game = config.EnableGameDetection && telemetry.GameDetection is { IsGameDetected: true }
             ? telemetry.GameDetection
             : null;
+
+        // A streaming client (Moonlight, Remote Desktop, ...) showing another PC here, untouched for long enough: its
+        // video, sound, window and wakelock stop pausing sleep (see HeuristicConfig.StreamClientIdleMinutes)
+        var streamClient = StreamingClients.FindActive(telemetry);
+        var streamClientMinutes = Math.Clamp(config.StreamClientIdleMinutes, 0, 480);
+        var leftStreamClient = streamClient is not null
+            && streamClientMinutes > 0
+            && combinedInputIdle >= TimeSpan.FromMinutes(streamClientMinutes)
+            && !rdpWithinHold
+            && (telemetry.ActiveMicCaptureApps?.Count ?? 0) == 0
+            && (telemetry.ActiveWebcamApps?.Count ?? 0) == 0
+                ? streamClient
+                : null;
+        bool IsLeftStreamClient(string? app) => leftStreamClient is not null && StreamingClients.IsSame(app, leftStreamClient);
+        if (leftStreamClient is not null)
+        {
+            if (!_wasStreamClientLeft)
+            {
+                // Its pause ends now: count idle from your last input, not from the last moment it paused sleep
+                _lastMediaActivityUtc = null;
+                _lastAudioStoppedCheckUtc = null;
+                _wasStreamClientLeft = true;
+            }
+            var clientNote = $"{StreamingClients.DisplayName(leftStreamClient)} left streaming with no input for {(int)combinedInputIdle.TotalMinutes}m — no longer pausing sleep";
+            rdpStatusNote = rdpStatusNote is null ? clientNote : $"{rdpStatusNote} · {clientNote}";
+        }
+        else
+        {
+            _wasStreamClientLeft = false;
+        }
+
         var hasNonGameAudio = config.PauseDuringAudioPlayback
-            && telemetry.ActiveAudioPlaybackApps.Any(a => !HeuristicAutoSleepEvaluator.MatchesGameProcess(a, game?.ProcessName));
+            && telemetry.ActiveAudioPlaybackApps.Any(a => !HeuristicAutoSleepEvaluator.MatchesGameProcess(a, game?.ProcessName) && !IsLeftStreamClient(a));
         var fallbackMinutes = Math.Clamp(config.UnattendedGameFallbackMinutes, 0, 480);
-        var isUnattendedGameFallback = game is not null
-            && config.EnableUnattendedGameFallback
+        var gameIdlePastLimit = config.EnableUnattendedGameFallback
             && fallbackMinutes > 0
-            && combinedInputIdle >= TimeSpan.FromMinutes(fallbackMinutes)
+            && combinedInputIdle >= TimeSpan.FromMinutes(fallbackMinutes);
+        var gameLeftAfterStream = game is not null && streamLeftUntouched;
+        var gameIsLeftStreamClient = game is not null && IsLeftStreamClient(game.ProcessName);
+        var isUnattendedGameFallback = game is not null
+            && (gameIdlePastLimit || gameLeftAfterStream || gameIsLeftStreamClient)
             && !hasNonGameAudio
             && !rdpWithinHold;
 
@@ -93,15 +145,18 @@ public sealed class AutoSleepEvaluator
             var procLabel = string.IsNullOrWhiteSpace(game.ProcessName) ? "detected game" : game.ProcessName;
             var layerLabel = HeuristicAutoSleepEvaluator.FormatGameDetail(game);
             gameStatusNote = isUnattendedGameFallback
-                ? $"Game idle with no input for {(int)combinedInputIdle.TotalMinutes}m — unattended menu fallback active ({procLabel})"
+                ? gameLeftAfterStream && !gameIdlePastLimit
+                    ? $"Game left running after the stream ended — unattended menu fallback active ({procLabel})"
+                    : $"Game idle with no input for {(int)combinedInputIdle.TotalMinutes}m — unattended menu fallback active ({procLabel})"
                 : $"Active gameplay — holding sleep ({procLabel}, {layerLabel})";
         }
 
         // Track Media, Game, RDP, and Request protection signals
         string? activeMediaSuppression = null;
-        var audibleApps = isUnattendedGameFallback
-            ? telemetry.ActiveAudioPlaybackApps.Where(a => !HeuristicAutoSleepEvaluator.MatchesGameProcess(a, game?.ProcessName)).ToList()
-            : telemetry.ActiveAudioPlaybackApps;
+        var audibleApps = telemetry.ActiveAudioPlaybackApps
+            .Where(a => (!isUnattendedGameFallback || !HeuristicAutoSleepEvaluator.MatchesGameProcess(a, game?.ProcessName))
+                        && !IsLeftStreamClient(a))
+            .ToList();
         var hasAudibleAudio = config.PauseDuringAudioPlayback && audibleApps.Count > 0;
         // A mic or camera left open (virtual camera, voice-effects app) with no input for an hour isn't a call anyone
         // is in: stop letting it hold sleep off forever. (Real calls have audio, which pauses sleep on its own.)
@@ -116,12 +171,15 @@ public sealed class AutoSleepEvaluator
         var hasFullscreen = config.PauseDuringFullscreenApp
             && !telemetry.IsSessionLocked
             && telemetry.DisplayPowerState != DisplayState.Off
+            && !streamLeftUntouched
             && telemetry.IsFullscreenAppActive
-            && !fullscreenIsOnlyGame;
+            && !fullscreenIsOnlyGame
+            && !(leftStreamClient is not null && StreamingClients.IsOnScreen(telemetry, leftStreamClient));
 
-        var externalCallers = isUnattendedGameFallback
-            ? telemetry.ActiveExternalRequestCallers.Where(c => !HeuristicAutoSleepEvaluator.MatchesGameProcess(c, game?.ProcessName)).ToList()
-            : telemetry.ActiveExternalRequestCallers;
+        var externalCallers = telemetry.ActiveExternalRequestCallers
+            .Where(c => (!isUnattendedGameFallback || !HeuristicAutoSleepEvaluator.MatchesGameProcess(c, game?.ProcessName))
+                        && !IsLeftStreamClient(c))
+            .ToList();
         var hasExternalRequest = config.RespectActivePowerRequests && telemetry.HasActiveExternalBlockingRequests && externalCallers.Count > 0;
 
         if (isUnattendedGameFallback)

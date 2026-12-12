@@ -164,6 +164,7 @@ public sealed partial class HeuristicAutoSleepEvaluator
     private DateTimeOffset _lastJobSeenUtc;
     private string? _jobWaitKey;
     private DateTimeOffset _learnedStreamUntilUtc;
+    private readonly StreamEndTracker _streamEnd = new();
     private bool _mediaLeftPlayingNow;
     private bool _mediaCutoffAtSleep;
     private string? _departureApp;
@@ -243,6 +244,7 @@ public sealed partial class HeuristicAutoSleepEvaluator
         _perCallerOwnerBusyElapsed.Clear();
         _previousNonAllowedSystemKeys.Clear();
         _smoothedSignals.Clear();
+        _streamEnd.Reset();
     }
 
     public void BeginPostWakeObservation(
@@ -782,6 +784,12 @@ public sealed partial class HeuristicAutoSleepEvaluator
             remoteSession = (remoteSession ?? new RemoteSessionSnapshot(false, null, null, 0)) with { StreamingHost = $"{host}, learned" };
         }
 
+        // A stream of this PC just ended: remember when, until someone touches the PC itself or a new stream starts
+        _streamEnd.Observe(
+            !string.IsNullOrWhiteSpace(remoteSession?.StreamingHost),
+            StreamEndTracker.LocalInputIdle(telemetry, includeController: true),
+            nowUtc);
+
         // Compute RDP session status and game detection context
         var rdpActive = config.RespectActiveRdpSession && remoteSession is { IsRemoteActive: true };
         var rdpWithinHold = rdpActive
@@ -806,7 +814,24 @@ public sealed partial class HeuristicAutoSleepEvaluator
                     MatchedRuleReason: "Learned from how you play it",
                     IsExclusiveOrBorderless: telemetry.IsFullscreenAppActive)
                 : null;
-        var hasNonGameAudio = telemetry.ActiveAudioPlaybackApps.Any(a => !MatchesGameProcess(a, game?.ProcessName));
+
+        // A streaming client (Moonlight, Remote Desktop, ...) showing another PC here with nobody touching this one for
+        // long enough: you've walked away from it, so the stream (its download, video, sound, window and wakelocks)
+        // stops keeping this PC awake. Once this PC sleeps the stream drops, and the PC it came from can sleep too.
+        // Not during a call (a mic or camera in use), or when you've Allowed the client.
+        var streamClient = StreamingClients.FindActive(telemetry);
+        var streamClientMinutes = Math.Clamp(config.StreamClientIdleMinutes, 0, 480);
+        var streamClientLeft = streamClient is not null
+            && streamClientMinutes > 0
+            && combinedInputIdle >= TimeSpan.FromMinutes(streamClientMinutes)
+            && !rdpWithinHold
+            && (telemetry.ActiveMicCaptureApps?.Count ?? 0) == 0
+            && (telemetry.ActiveWebcamApps?.Count ?? 0) == 0
+            && !allowedRequests.Any(r => StreamingClients.IsSame(r.CallerName, streamClient!));
+        var leftStreamClient = streamClientLeft ? streamClient : null;
+        bool IsLeftStreamClient(string? app) => leftStreamClient is not null && StreamingClients.IsSame(app, leftStreamClient);
+
+        var hasNonGameAudio = telemetry.ActiveAudioPlaybackApps.Any(a => !MatchesGameProcess(a, game?.ProcessName) && !IsLeftStreamClient(a));
 
         // Evaluate Tier-2 signals against learned quiet floor using 45s rolling EMA smoothing (zero fixed hard caps)
         var signalScores = new List<HeuristicSignalScore>();
@@ -843,6 +868,18 @@ public sealed partial class HeuristicAutoSleepEvaluator
             KeepAwakeRuleEvaluator.FormatThroughput(netSmoothed),
             " KB/s",
             enabled: true, available: true, isWarmingUp);
+        if (leftStreamClient is not null
+            && networkScore.Status != SignalReliabilityStatus.Unavailable
+            && StreamingClients.CarriesMostTraffic(telemetry, leftStreamClient))
+        {
+            networkScore = networkScore with
+            {
+                ActivityScore = 0,
+                EffectiveContribution = 0,
+                IsRelativeSurge = false,
+                ReasonText = $"{StreamingClients.DisplayName(leftStreamClient)} stream ignored: left streaming with nobody around"
+            };
+        }
 
         var diskScore = BuildSoftSignalScore(
             HeuristicBaselineTracker.KeyDiskIo, "Disk I/O", profile.FloorMarginMultiplier,
@@ -874,9 +911,16 @@ public sealed partial class HeuristicAutoSleepEvaluator
             }
         }
         var gameLeftBehindLock = game is not null && telemetry.IsSessionLocked;
+        // You were using the PC through the stream, so once it has ended with nobody touching the PC since, you've gone
+        // back to the other device: what's left on screen (a game, a fullscreen launcher) is treated like it is behind the
+        // lock screen. The grace rides out a reconnect after a network drop.
+        var streamLeftUntouched = _streamEnd.IsLeftUntouched(config.StreamEndedGraceMinutes, nowUtc);
+        var gameLeftAfterStream = game is not null && !gameLeftBehindLock && streamLeftUntouched;
         var gamePastFallbackTimeout = game is not null
             && !rdpWithinHold
             && (gameLeftBehindLock
+                || gameLeftAfterStream
+                || IsLeftStreamClient(game.ProcessName)
                 || (fallbackMinutes > 0 && combinedInputIdle >= TimeSpan.FromMinutes(fallbackMinutes)))
             && !hasNonGameAudio
             && allowedRequests.Count == 0;
@@ -889,7 +933,9 @@ public sealed partial class HeuristicAutoSleepEvaluator
             var procLabel = string.IsNullOrWhiteSpace(game.ProcessName) ? "detected game" : game.ProcessName;
             var idleLabel = gameLeftBehindLock
                 ? "Game left running behind the lock screen"
-                : $"Game idle with no input for {(int)combinedInputIdle.TotalMinutes}m"
+                : gameLeftAfterStream
+                    ? "Game left running after the stream ended"
+                    : $"Game idle with no input for {(int)combinedInputIdle.TotalMinutes}m"
                     + (learnedGameBreak is { Confidence: >= 0.5 } lgb ? $" (learned: you usually leave a game open ≤{lgb.TargetMinutes:0}m around {lgb.ContextLabel})" : string.Empty);
             gameStatusNote = isUnattendedGameFallback
                 ? $"{idleLabel} — unattended menu fallback active ({procLabel})"
@@ -994,6 +1040,22 @@ public sealed partial class HeuristicAutoSleepEvaluator
             {
                 networkScore = networkScore with { ActivityScore = 0, EffectiveContribution = 0, IsRelativeSurge = false, ReasonText = mediaLoad };
             }
+        }
+
+        // A streaming client left streaming: decoding its video is the stream itself, not other work
+        if (leftStreamClient is not null)
+        {
+            var clientLoad = $"Stream decoding ignored: {StreamingClients.DisplayName(leftStreamClient)} left streaming with nobody around";
+            if (cpuScore.ActivityScore > 0 && cpuScore.ActivityScore < 2.2)
+            {
+                cpuScore = cpuScore with { ActivityScore = 0, EffectiveContribution = 0, ReasonText = clientLoad };
+            }
+            if (gpuScore.Status != SignalReliabilityStatus.Unavailable && gpuScore.ActivityScore < 2.2)
+            {
+                gpuScore = gpuScore with { ActivityScore = 0, EffectiveContribution = 0, IsRelativeSurge = false, ReasonText = clientLoad };
+            }
+            var clientNote = $"{StreamingClients.DisplayName(leftStreamClient)} left streaming with no input for {(int)combinedInputIdle.TotalMinutes}m — no longer holding awake";
+            gameStatusNote = gameStatusNote is null ? clientNote : $"{gameStatusNote} · {clientNote}";
         }
 
         // OS Idle-Maintenance Fingerprinting: Windows maintenance tasks run deliberately when idle; cap hold to 10m while away.
@@ -1151,13 +1213,15 @@ public sealed partial class HeuristicAutoSleepEvaluator
             .Where(r => !IsRequestExplicitlyAllowed(r)
                         && (r.RequestFlags & PowerRequestTypeFlags.Display) != 0
                         && (!isUnattendedGameFallback || !MatchesGameProcess(r.CallerName, game?.ProcessName))
-                        && !IsLeftPlayingMedia(r))
+                        && !IsLeftPlayingMedia(r)
+                        && !IsLeftStreamClient(r.CallerName))
             .ToList();
         var nonAllowedSystemRequests = extRequests
             .Where(r => !IsRequestExplicitlyAllowed(r)
                         && (r.RequestFlags & (PowerRequestTypeFlags.System | PowerRequestTypeFlags.Execution | PowerRequestTypeFlags.AwayMode)) != 0
                         && (!isUnattendedGameFallback || !MatchesGameProcess(r.CallerName, game?.ProcessName))
-                        && !IsLeftPlayingMedia(r))
+                        && !IsLeftPlayingMedia(r)
+                        && !IsLeftStreamClient(r.CallerName))
             .ToList();
         TrackSilentAudioHolds(nonAllowedSystemRequests, telemetry, elapsedSec);
 
@@ -1194,7 +1258,8 @@ public sealed partial class HeuristicAutoSleepEvaluator
         // while diskOrNetActive guarantees BackgroundWork holds the PC awake (and lets displays dim).
         var nonDisplayVeto = DetectNonDisplayTier1Veto(
             telemetry, allowedRequests, rdpWithinHold, remoteLabel,
-            game, gamePastFallbackTimeout, config.StuckDisplayRequestThresholdMinutes, anyNonExtWork, elapsedSec, nowUtc, mediaLeftPlaying);
+            game, gamePastFallbackTimeout, config.StuckDisplayRequestThresholdMinutes, anyNonExtWork, elapsedSec, nowUtc, mediaLeftPlaying,
+            streamLeftUntouched, leftStreamClient);
 
         // Low-battery safety sleeps an unattended PC early, but never through something clearly in use (sound, a
         // call, a game, a remote session): those are left to Windows' own critical-battery action.
@@ -1387,9 +1452,9 @@ public sealed partial class HeuristicAutoSleepEvaluator
         var tier1VetoReason = nonDisplayVeto;
         _tickFacts = new TickFacts(
             config, telemetry, nowUtc, combinedInputIdle, nonDisplayVeto,
-            game, gamePastFallbackTimeout, isUnattendedGameFallback, gameLeftBehindLock, fallbackMinutes,
+            game, gamePastFallbackTimeout, isUnattendedGameFallback, gameLeftBehindLock, gameLeftAfterStream, fallbackMinutes,
             learnedGameBreak is { Confidence: >= 0.5 },
-            remoteSession, rdpWithinHold,
+            remoteSession, rdpWithinHold, _streamEnd.EndedUtc, streamLeftUntouched, streamClient, streamClientLeft,
             telemetry.ActiveAudioPlaybackApps.Where(a => !MatchesGameProcess(a, game?.ProcessName)).ToList(),
             mediaCutoffMinutes, learnedMediaBreak is { Confidence: >= 0.7 }, mediaPatience, mediaLeftPlaying,
             allowedRequests, nonAllowedDisplayRequests);
@@ -2307,7 +2372,9 @@ public sealed partial class HeuristicAutoSleepEvaluator
         bool anyNonExtWork,
         double elapsedSec,
         DateTimeOffset nowUtc,
-        bool mediaLeftPlaying = false)
+        bool mediaLeftPlaying = false,
+        bool streamLeftUntouched = false,
+        string? leftStreamClient = null)
     {
         var inputIdle = t.KeyboardIdle < t.MouseIdle ? t.KeyboardIdle : t.MouseIdle;
         if (inputIdle < TimeSpan.FromSeconds(15))
@@ -2343,9 +2410,10 @@ public sealed partial class HeuristicAutoSleepEvaluator
 
         IReadOnlyList<string> audibleApps = mediaLeftPlaying
             ? []
-            : isUnattendedGameFallback
-                ? t.ActiveAudioPlaybackApps.Where(a => !MatchesGameProcess(a, game?.ProcessName)).ToList()
-                : t.ActiveAudioPlaybackApps;
+            : t.ActiveAudioPlaybackApps
+                .Where(a => (!isUnattendedGameFallback || !MatchesGameProcess(a, game?.ProcessName))
+                            && (leftStreamClient is null || !StreamingClients.IsSame(a, leftStreamClient)))
+                .ToList();
         if (audibleApps.Count > 0)
         {
             _nonGameFullscreenQuietElapsed = TimeSpan.Zero;
@@ -2404,13 +2472,17 @@ public sealed partial class HeuristicAutoSleepEvaluator
             return $"fullscreen app or video ({t.FullscreenAppName ?? "presentation mode"}, presenting)";
         }
 
-        var allowVisualVetoes = !t.IsSessionLocked && t.DisplayPowerState != DisplayState.Off;
+        // Nobody can be watching a locked or dark screen, or one left behind when the stream it was watched through ended
+        var allowVisualVetoes = !t.IsSessionLocked && t.DisplayPowerState != DisplayState.Off && !streamLeftUntouched;
         var fullscreenIsOnlyGame = isUnattendedGameFallback
             && (string.IsNullOrWhiteSpace(t.FullscreenAppName) || MatchesGameProcess(t.FullscreenAppName, game?.ProcessName));
-        var hasFullscreenVisual = allowVisualVetoes && t.IsFullscreenAppActive && !fullscreenIsOnlyGame && !mediaLeftPlaying;
+        // A streaming client left streaming is a screen nobody is watching
+        var screenIsLeftStreamClient = leftStreamClient is not null && StreamingClients.IsOnScreen(t, leftStreamClient);
+        var hasFullscreenVisual = allowVisualVetoes && t.IsFullscreenAppActive && !fullscreenIsOnlyGame && !mediaLeftPlaying && !screenIsLeftStreamClient;
         var isForegroundVideoApp = IsVideoCapableApp(t.ForegroundAppName);
         var hasWindowedVideoDecode = allowVisualVetoes
             && !mediaLeftPlaying
+            && !screenIsLeftStreamClient
             && !hasFullscreenVisual
             && t.GpuVideoDecodePercent >= 12.0
             && isForegroundVideoApp;

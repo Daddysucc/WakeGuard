@@ -110,6 +110,8 @@ public sealed partial class AutoSleepViewModel : ObservableObject
     [ObservableProperty] private int _gameAltTabGraceSeconds = 75;
     [ObservableProperty] private bool _respectActiveRdpSession = true;
     [ObservableProperty] private int _rdpIdleFallbackMinutes = 0;
+    [ObservableProperty] private int _streamEndedGraceMinutes = 5;
+    [ObservableProperty] private int _streamClientIdleMinutes = 60;
 
     [ObservableProperty] private string _liveMediaStatusText = "No active audio/fullscreen hold";
     [ObservableProperty] private string _liveInputStatusText = "Keyboard idle: 0s | Mouse idle: 0s";
@@ -172,6 +174,8 @@ public sealed partial class AutoSleepViewModel : ObservableObject
     partial void OnGameAltTabGraceSecondsChanged(int value) => Persist();
     partial void OnRespectActiveRdpSessionChanged(bool value) => Persist();
     partial void OnRdpIdleFallbackMinutesChanged(int value) => Persist();
+    partial void OnStreamEndedGraceMinutesChanged(int value) => Persist();
+    partial void OnStreamClientIdleMinutesChanged(int value) => Persist();
 
     partial void OnAutoPowerPlanSwitchEnabledChanged(bool value) => Persist();
     partial void OnSelectedActivePlanGuidChanged(string value) => Persist();
@@ -320,6 +324,8 @@ public sealed partial class AutoSleepViewModel : ObservableObject
             GameAltTabGraceSeconds = Math.Clamp(a.GameAltTabGraceSeconds, 0, 300);
             RespectActiveRdpSession = a.RespectActiveRdpSession;
             RdpIdleFallbackMinutes = Math.Clamp(a.RdpIdleFallbackMinutes, 0, 480);
+            StreamEndedGraceMinutes = Math.Clamp(a.StreamEndedGraceMinutes, 0, 60);
+            StreamClientIdleMinutes = Math.Clamp(a.StreamClientIdleMinutes, 0, 480);
 
             AutoPowerPlanSwitchEnabled = a.AutoPowerPlanSwitchEnabled;
             SelectedActivePlanGuid = a.ActivePowerPlanGuid ?? string.Empty;
@@ -361,6 +367,8 @@ public sealed partial class AutoSleepViewModel : ObservableObject
             a.GameAltTabGraceSeconds = Math.Clamp(GameAltTabGraceSeconds, 0, 300);
             a.RespectActiveRdpSession = RespectActiveRdpSession;
             a.RdpIdleFallbackMinutes = Math.Clamp(RdpIdleFallbackMinutes, 0, 480);
+            a.StreamEndedGraceMinutes = Math.Clamp(StreamEndedGraceMinutes, 0, 60);
+            a.StreamClientIdleMinutes = Math.Clamp(StreamClientIdleMinutes, 0, 480);
             a.AutoPowerPlanSwitchEnabled = AutoPowerPlanSwitchEnabled;
             a.ActivePowerPlanGuid = SelectedActivePlanGuid ?? string.Empty;
             a.IdlePowerPlanGuid = SelectedIdlePlanGuid ?? string.Empty;
