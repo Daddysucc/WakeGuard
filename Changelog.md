@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.0.8
+
+- Game streaming no longer keeps PCs awake after it's over. On the PC being streamed, once a stream ends and nobody has touched it for 5 minutes (setting on the Heuristic and Auto-Sleep pages, 0 = off), a game or fullscreen app left on screen stops keeping it awake, as if it were behind the lock screen. Sunshine, Apollo and Vibepollo are now followed through their own log of clients connecting and disconnecting, so a still desktop counts as streaming and a disconnect shows at once.
+- Steam Remote Play is recognised on both ends, from Steam's streaming log, so game downloads are never mistaken for a stream.
+- A stream left open with no input, say on a TV or handheld that can't let the PC go by itself, stops keeping it awake after 2 hours (new setting, 0 = hold while connected). Sound playing through the stream still keeps it awake as media does.
+- On the PC showing a stream: Moonlight, Steam Remote Play, Remote Desktop, GeForce NOW, VNC viewers, and Parsec, AnyDesk, RustDesk or TeamViewer when viewing, stop keeping the PC awake after 60 minutes with no input (setting, 0 = off). Apps no list knows are recognised by how they stream (cloud gaming in a browser, for example).
+- WakeGuard uses far less of your PC. While you're away it uses about a tenth of the CPU it did, and it writes a fraction as much to disk. Windows now tells it when audio and the webcam change instead of it asking every few seconds. It checks every 5 seconds while you're away and every 30 seconds while you're using the PC. Wakelocks are scanned every 2 minutes while you're using it, and the busiest apps are read from one system snapshot instead of opening every process. What it has learned is saved hourly and on every sleep, restart and shutdown, instead of every minute.
+- The decision log is now off by default for new installs, as it writes to disk all day. If you turned it on before, it stays on until you turn it off on the Heuristic page.
+- Fixed: network traffic was counted several times over on PCs where Windows lists the network filter layers as adapters of their own (four times on a typical PC). Downloads and streams are now judged on their real rate, and "which app is using the network" works as intended.
+- Fixed: what WakeGuard had learned in the last hour could be lost when Windows shut down or restarted.
+
 ## 1.0.7
 
 - New: a "Learned From You" list on the Heuristic page. It shows what your reactions to sleeps and screen-offs taught WakeGuard: trusting a signal more or less, apps whose work you care about (or don't), and extra waits before sleep, screen-off or cutting off media left playing. Each entry has an Undo button that puts back how WakeGuard behaved before. Later changes to the same thing are undone with it, since they built on it.
