@@ -35,7 +35,23 @@ jobs:
         run: dotnet build WakeGuard.sln --configuration Release
 
       - name: Run tests
-        run: dotnet test WakeGuard.sln --configuration Release --no-build --verbosity minimal
+        run: dotnet test WakeGuard.sln --configuration Release --no-build --verbosity minimal --logger "trx;LogFilePrefix=results" --results-directory TestResults
+
+      # Job logs need admin rights to read; annotations don't, so failures are readable from the run's summary
+      - name: Report failed tests
+        if: failure()
+        shell: pwsh
+        run: |
+          $ns = @{ t = 'http://microsoft.com/schemas/VisualStudio/TeamTest/2010' }
+          Get-ChildItem TestResults -Filter *.trx -Recurse | ForEach-Object {
+            [xml]$trx = Get-Content $_.FullName -Raw
+            Select-Xml -Xml $trx -XPath '//t:UnitTestResult[@outcome="Failed"]' -Namespace $ns | ForEach-Object {
+              $r = $_.Node
+              $text = "$($r.Output.ErrorInfo.Message)`n$($r.Output.ErrorInfo.StackTrace)"
+              $msg = $text -replace '%', '%25' -replace "`r", '' -replace "`n", '%0A'
+              Write-Output "::error title=$($r.testName)::$msg"
+            }
+          }
 
   version:
     if: ${{ github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' }}
