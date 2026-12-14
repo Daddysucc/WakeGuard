@@ -96,7 +96,9 @@ public sealed record RemoteSessionSnapshot(
     string? SessionProtocol,
     string? ClientName,
     int ActiveRdpSessionCount = 0,
-    string? StreamingHost = null)
+    string? StreamingHost = null,
+    bool HasOtherActiveUserSession = false,
+    string? OtherActiveUserSessionName = null)
 {
     /// <summary>An RDP session or a live remote streaming / remote control session (Sunshine, Parsec, ...).</summary>
     public bool IsRemoteActive => IsRdpSessionActive || !string.IsNullOrWhiteSpace(StreamingHost);
@@ -463,7 +465,109 @@ public sealed record SystemTelemetrySnapshot(
     string? TopDiskProcessName = null,
     double TopDiskKBps = 0,
     double NetworkUploadKBps = 0,
-    double NetworkDownloadKBps = 0);
+    double NetworkDownloadKBps = 0,
+    bool? HasExternalMonitor = null,
+    double Gpu3DPercent = 0,
+    double GpuComputePercent = 0,
+    double GpuVideoEncodePercent = 0,
+    string? TopGpuProcessName = null,
+    MediaTransportSnapshot? MediaTransport = null,
+    bool HasOtherActiveUserSession = false,
+    string? OtherActiveUserSessionName = null,
+    bool IsBluetoothAudioOutputActive = false,
+    SafeIoHoldSnapshot? SafeIoHold = null);
+
+public enum MediaTransportPlaybackStatus
+{
+    Closed = 0,
+    Opened = 1,
+    Changing = 2,
+    Stopped = 3,
+    Playing = 4,
+    Paused = 5
+}
+
+public enum MediaTransportType
+{
+    Unknown = 0,
+    Music = 1,
+    Video = 2,
+    Image = 3
+}
+
+/// <summary>Snapshot of the active Windows GlobalSystemMediaTransportControls (GSMTC) session.</summary>
+public sealed record MediaTransportSnapshot(
+    bool HasSession,
+    MediaTransportPlaybackStatus PlaybackStatus,
+    MediaTransportType MediaType = MediaTransportType.Unknown,
+    string? SourceAppId = null,
+    string? Title = null,
+    TimeSpan? TotalDuration = null,
+    TimeSpan? Position = null,
+    DateTimeOffset? TimelineLastUpdatedUtc = null)
+{
+    public static MediaTransportSnapshot Empty { get; } = new(false, MediaTransportPlaybackStatus.Closed);
+
+    public bool IsPlaying => HasSession && PlaybackStatus == MediaTransportPlaybackStatus.Playing;
+
+    public bool IsPaused => HasSession && PlaybackStatus == MediaTransportPlaybackStatus.Paused;
+
+    /// <summary>
+    /// Returns the remaining duration for a finite, playing, non-stale media timeline, or <see langword="null"/>
+    /// when duration/position is omitted, non-finite (live stream), or stale.
+    /// </summary>
+    public TimeSpan? TryGetValidRemainingDuration(DateTimeOffset nowUtc, TimeSpan? maxStaleness = null)
+    {
+        if (!IsPlaying
+            || TotalDuration is not { } total
+            || Position is not { } pos
+            || TimelineLastUpdatedUtc is not { } updated)
+        {
+            return null;
+        }
+
+        if (total < TimeSpan.FromSeconds(10) || total > TimeSpan.FromHours(12))
+        {
+            return null;
+        }
+
+        if (pos < TimeSpan.Zero || pos > total)
+        {
+            return null;
+        }
+
+        var stalenessLimit = maxStaleness ?? TimeSpan.FromMinutes(2);
+        if (nowUtc < updated - TimeSpan.FromMinutes(1) || nowUtc - updated > stalenessLimit)
+        {
+            return null;
+        }
+
+        var elapsedSinceUpdate = nowUtc > updated ? nowUtc - updated : TimeSpan.Zero;
+        var remaining = total - pos - elapsedSinceUpdate;
+        return remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero;
+    }
+}
+
+/// <summary>Deterministic OS I/O, session, print-spooler, file-copy, and installer/update holds.</summary>
+public sealed record SafeIoHoldSnapshot(
+    bool HasRemovableDriveWrite = false,
+    string? RemovableDriveLabel = null,
+    bool HasInboundSmbOrMediaServerSession = false,
+    string? InboundSessionLabel = null,
+    bool HasActivePrintSpoolerJobs = false,
+    int PrintSpoolerJobCount = 0,
+    bool HasActiveExplorerFileCopy = false,
+    bool HasActiveInstallerOrUpdate = false,
+    string? ActiveInstallerProcessName = null)
+{
+    public static SafeIoHoldSnapshot Empty { get; } = new();
+
+    public bool HasUncappedSafeIoHold =>
+        HasRemovableDriveWrite
+        || HasInboundSmbOrMediaServerSession
+        || HasActivePrintSpoolerJobs
+        || HasActiveExplorerFileCopy;
+}
 
 /// <summary>
 /// Recent activity of the process(es) behind one power request (keyed by the request's caller key), used to
@@ -531,7 +635,8 @@ public sealed record HeuristicEvaluationResult(
     string ActivityContextLabel = "Quiet Idle",
     bool IsLearningQuietBaselineNow = false,
     // Per wakelock (keyed by its canonical key): a readable name and what's happening to it, for the dashboard
-    IReadOnlyDictionary<string, WakelockNote>? WakelockNotes = null);
+    IReadOnlyDictionary<string, WakelockNote>? WakelockNotes = null,
+    TimeSpan? MediaTimelineHintRemaining = null);
 
 /// <summary>A wakelock described for people: its readable name, a one-line summary, and the full explanation.</summary>
 public sealed record WakelockNote(string Name, string Summary, string Full);

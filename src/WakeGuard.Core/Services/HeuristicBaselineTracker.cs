@@ -13,6 +13,8 @@ public sealed class SignalBaselineRecord
     public double WorkP50 { get; set; }
     public double WorkP85 { get; set; }
     public double WorkSampleMinutes { get; set; }
+    public double AttendedWorkP50 { get; set; }
+    public double AttendedWorkSampleMinutes { get; set; }
     public double ReliabilityWeight { get; set; } = 1.0;
 
     /// <summary>
@@ -242,7 +244,7 @@ public sealed class LearnedAppKindRecord
 /// <summary>How long an absence will probably go on: chance of lasting the asked-for extra time, and median time left.</summary>
 public sealed record StayAwayEstimate(double Probability, double MedianRemainingMinutes, double Confidence, string ContextLabel);
 
-public sealed record RecordedAway(DateTimeOffset StartUtc, TimeSpan Duration, AwayContext Context, string? App = null);
+public sealed record RecordedAway(DateTimeOffset StartUtc, TimeSpan Duration, AwayContext Context, string? App = null, bool IsRightCensored = false);
 
 /// <summary>
 /// What WakeGuard has learned about breaks taken with one app in front: how long they last (all hours pooled; the
@@ -288,7 +290,8 @@ public enum LearnedAdjustmentKind
     AppCare,
     AppSleepPatience,
     AppDisplayPatience,
-    MediaPatience
+    MediaPatience,
+    HibernateCaution
 }
 
 /// <summary>
@@ -320,11 +323,38 @@ public sealed record LearnedAwayTarget(
     double ExpectedEpisodes,
     double ReturnWithinTargetPercent,
     string ContextLabel,
-    string Summary);
+    string Summary,
+    double LocalEpisodes = 0);
+
+/// <summary>Blended absence distribution paired with true local observation counts (for Empirical Bayes shrinkage without pooled-count leakage).</summary>
+public readonly record struct AwayDistributionSnapshot(
+    double[] Distribution,
+    double LocalEpisodes,
+    double DayOfWeekLocalEpisodes,
+    double EffectiveEpisodes,
+    string Label);
+
+public enum BaselinePowerContext
+{
+    Ac = 0,
+    Battery = 1
+}
+
+public enum PhysicalDisplayContext
+{
+    ExternalMonitorConnected = 0,
+    InternalPanelOnly = 1
+}
 
 public sealed class HeuristicBaselineState
 {
     public Dictionary<string, SignalBaselineRecord> Signals { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Quiet/work signal baselines observed while on battery power (external monitor / docked).</summary>
+    public Dictionary<string, SignalBaselineRecord> BatterySignals { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Context-conditioned signal baselines (e.g. Ac:Internal:, Battery:Internal:) separating internal-panel mobile usage from docked workstations.</summary>
+    public Dictionary<string, SignalBaselineRecord> ContextSignals { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     /// <summary>All days combined: the fallback while a day type is still thin on data.</summary>
     public HourlyUsageProfile Routine { get; set; } = new();
     public HourlyUsageProfile WeekdayRoutine { get; set; } = new();
@@ -383,6 +413,27 @@ public sealed class HeuristicBaselineState
     public List<LearnedAdjustment> LearnedAdjustments { get; set; } = [];
     public const double RecentDayOfWeekMemoryDays = 14.0;
 
+    /// <summary>Last observed OS base UTC offset in minutes, used for silent timezone-shift routine guarding.</summary>
+    public int? LastObservedBaseUtcOffsetMinutes { get; set; }
+
+    /// <summary>When set in the future, routine-hour updates are paused and evaluation falls back to a day/hour-agnostic prior.</summary>
+    public DateTimeOffset? TimezoneShiftGuardUntilUtc { get; set; }
+
+    /// <summary>Routine-day key (yyyyMMdd using <see cref="HeuristicBaselineTracker.DayStartsAtHour"/>) for daily footprint drift checks.</summary>
+    public int? CurrentRoutineDateKey { get; set; }
+
+    /// <summary>Minutes observed per hour during the current routine day.</summary>
+    public double[] TodayObservedMinutes { get; set; } = new double[24];
+
+    /// <summary>Minutes user was active per hour during the current routine day.</summary>
+    public double[] TodayActiveMinutes { get; set; } = new double[24];
+
+    /// <summary>Whether today's active-hour footprint diverged strongly from the learned routine norm.</summary>
+    public bool IsOffRoutineToday { get; set; }
+
+    /// <summary>Consecutive off-routine days observed; once >= 2 consecutive days match, guard lifts so new schedules stabilize cleanly.</summary>
+    public int ConsecutiveOffRoutineDays { get; set; }
+
     public void EnsureRoutinesNormalized()
     {
         Routine ??= new HourlyUsageProfile();
@@ -391,9 +442,13 @@ public sealed class HeuristicBaselineState
         WeekdayRoutine.EnsureNormalized();
         WeekendRoutine ??= new HourlyUsageProfile();
         WeekendRoutine.EnsureNormalized();
-        AppHabits ??= new(StringComparer.OrdinalIgnoreCase);
-        LearnedAppKinds ??= new(StringComparer.OrdinalIgnoreCase);
-        RecurringJobs ??= new(StringComparer.OrdinalIgnoreCase);
+        AppHabits = EnsureIgnoreCaseDictionary(AppHabits);
+        Signals = EnsureIgnoreCaseDictionary(Signals);
+        BatterySignals = EnsureIgnoreCaseDictionary(BatterySignals);
+        ContextSignals = EnsureIgnoreCaseDictionary(ContextSignals);
+        AppCare = EnsureIgnoreCaseDictionary(AppCare);
+        LearnedAppKinds = EnsureIgnoreCaseDictionary(LearnedAppKinds);
+        RecurringJobs = EnsureIgnoreCaseDictionary(RecurringJobs);
         LearnedAdjustments ??= [];
         RecentDayOfWeekRoutines ??= [];
         while (RecentDayOfWeekRoutines.Count < 7)
@@ -416,8 +471,20 @@ public sealed class HeuristicBaselineState
         RecentWeekendRoutine ??= new HourlyUsageProfile();
         RecentWeekendRoutine.EnsureNormalized();
         RecentWeekendRoutine.MemoryDays = RecentMemoryDays;
-        AwayCalibration ??= new(StringComparer.OrdinalIgnoreCase);
-        AwayRelearned ??= new(StringComparer.OrdinalIgnoreCase);
+        AwayCalibration = EnsureIgnoreCaseDictionary(AwayCalibration);
+        AwayRelearned = EnsureIgnoreCaseDictionary(AwayRelearned);
+        if (TodayObservedMinutes is null || TodayObservedMinutes.Length != 24)
+        {
+            var arr = new double[24];
+            if (TodayObservedMinutes is not null) Array.Copy(TodayObservedMinutes, arr, Math.Min(TodayObservedMinutes.Length, 24));
+            TodayObservedMinutes = arr;
+        }
+        if (TodayActiveMinutes is null || TodayActiveMinutes.Length != 24)
+        {
+            var arr = new double[24];
+            if (TodayActiveMinutes is not null) Array.Copy(TodayActiveMinutes, arr, Math.Min(TodayActiveMinutes.Length, 24));
+            TodayActiveMinutes = arr;
+        }
         DayOfWeekRoutines ??= [];
         while (DayOfWeekRoutines.Count < 7)
         {
@@ -433,6 +500,24 @@ public sealed class HeuristicBaselineState
             DayOfWeekRoutines[i].EnsureNormalized();
             DayOfWeekRoutines[i].MemoryDays = 42.0;
         }
+    }
+
+    private static Dictionary<string, T> EnsureIgnoreCaseDictionary<T>(Dictionary<string, T>? dict)
+    {
+        if (dict is null)
+        {
+            return new Dictionary<string, T>(StringComparer.OrdinalIgnoreCase);
+        }
+        if (Equals(dict.Comparer, StringComparer.OrdinalIgnoreCase))
+        {
+            return dict;
+        }
+        var res = new Dictionary<string, T>(dict.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (var kv in dict)
+        {
+            res[kv.Key] = kv.Value;
+        }
+        return res;
     }
 
     public IEnumerable<HourlyUsageProfile> AllRoutines()
@@ -464,8 +549,15 @@ public sealed class HeuristicBaselineTracker
 {
     public const string KeyCpu = "Cpu";
     public const string KeyGpu = "Gpu";
+    public const string KeyNetworkDown = "NetworkDown";
+    public const string KeyNetworkUp = "NetworkUp";
     public const string KeyNetwork = "Network";
     public const string KeyDiskIo = "DiskIo";
+
+    public static bool IsNetworkSignalKey(string? signalKey) =>
+        string.Equals(signalKey, KeyNetworkDown, StringComparison.OrdinalIgnoreCase)
+        || string.Equals(signalKey, KeyNetworkUp, StringComparison.OrdinalIgnoreCase)
+        || string.Equals(signalKey, KeyNetwork, StringComparison.OrdinalIgnoreCase);
 
     private sealed record SignalBounds(
         double DefaultP50,
@@ -479,14 +571,17 @@ public sealed class HeuristicBaselineTracker
         double MinMad,
         double MaxMad,
         double MaxWorkSample,
-        double MaxWorkGuidedFloor);
+        double MaxWorkGuidedFloor,
+        double MinFloorToEdgeDeadband);
 
     private static readonly Dictionary<string, SignalBounds> BoundsByKey = new(StringComparer.OrdinalIgnoreCase)
     {
-        [KeyCpu] = new(2.0, 6.0, 1.5, 1.0, 0.5, 20.0, 1.5, 28.0, 0.5, 10.0, 100.0, 28.0),
-        [KeyGpu] = new(2.0, 7.0, 2.0, 1.0, 0.5, 25.0, 1.5, 35.0, 0.5, 12.0, 100.0, 30.0),
-        [KeyNetwork] = new(15.0, 60.0, 15.0, 1.0, 5.0, 500.0, 15.0, 750.0, 3.0, 250.0, 250_000.0, 400.0),
-        [KeyDiskIo] = new(1.0, 3.5, 1.0, 0.75, 0.2, 15.0, 1.0, 30.0, 0.2, 10.0, 5_000.0, 25.0)
+        [KeyCpu] = new(2.0, 6.0, 1.5, 1.0, 0.5, 20.0, 1.5, 28.0, 0.5, 10.0, 100.0, 28.0, 3.0),
+        [KeyGpu] = new(2.0, 7.0, 2.0, 1.0, 0.5, 25.0, 1.5, 35.0, 0.5, 12.0, 100.0, 30.0, 3.0),
+        [KeyNetworkDown] = new(15.0, 60.0, 15.0, 1.0, 5.0, 500.0, 15.0, 750.0, 3.0, 250.0, 250_000.0, 400.0, 15.0),
+        [KeyNetworkUp] = new(5.0, 25.0, 6.0, 1.0, 2.0, 250.0, 8.0, 400.0, 2.0, 150.0, 100_000.0, 250.0, 8.0),
+        [KeyNetwork] = new(15.0, 60.0, 15.0, 1.0, 5.0, 500.0, 15.0, 750.0, 3.0, 250.0, 250_000.0, 400.0, 15.0),
+        [KeyDiskIo] = new(1.0, 3.5, 1.0, 0.75, 0.2, 15.0, 1.0, 30.0, 0.2, 10.0, 5_000.0, 25.0, 1.0)
     };
 
     /// <summary>
@@ -521,12 +616,30 @@ public sealed class HeuristicBaselineTracker
     {
         _state = initialState ?? CreateDefaultState(nowUtc ?? DateTimeOffset.UtcNow);
         _state.Signals.Remove("RamChurn");
+        _state.BatterySignals.Remove("RamChurn");
+        _state.ContextSignals.Remove("RamChurn");
         _state.EnsureRoutinesNormalized();
-        _state.AppCare = new Dictionary<string, AppCareRecord>(_state.AppCare ?? [], StringComparer.OrdinalIgnoreCase);
         EnsureAllSignalsPresent(nowUtc ?? DateTimeOffset.UtcNow);
     }
 
     public HeuristicBaselineState State => _state;
+
+    private Dictionary<string, SignalBaselineRecord> GetSignalStore(
+        BaselinePowerContext power,
+        PhysicalDisplayContext display,
+        string signalKey,
+        out string lookupKey)
+    {
+        _state.EnsureRoutinesNormalized();
+        if (display == PhysicalDisplayContext.InternalPanelOnly)
+        {
+            var pfx = power == BaselinePowerContext.Battery ? "Battery:Internal:" : "Ac:Internal:";
+            lookupKey = pfx + signalKey;
+            return _state.ContextSignals;
+        }
+        lookupKey = signalKey;
+        return power == BaselinePowerContext.Battery ? _state.BatterySignals : _state.Signals;
+    }
 
     /// <summary>How much a signal's learned quiet floor can be trusted, 0..1, from the quiet time observed so far.</summary>
     public static double LearningConfidence(double quietSampleMinutes) =>
@@ -534,15 +647,29 @@ public sealed class HeuristicBaselineTracker
 
     public bool IsWarmingUp => GetBaselineMaturityPercent() < 100;
 
-    public bool IsWarmingUpFor(IEnumerable<string>? activeSignalKeys) =>
-        GetBaselineMaturityPercent(activeSignalKeys) < 100;
+    public bool IsWarmingUpFor(
+        IEnumerable<string>? activeSignalKeys,
+        BaselinePowerContext power = BaselinePowerContext.Ac,
+        PhysicalDisplayContext display = PhysicalDisplayContext.ExternalMonitorConnected) =>
+        GetBaselineMaturityPercent(activeSignalKeys, power, display) < 100;
 
-    public int GetBaselineMaturityPercent() =>
-        GetBaselineMaturityPercent([KeyCpu, KeyNetwork, KeyDiskIo]);
-
-    public int GetBaselineMaturityPercent(IEnumerable<string>? activeSignalKeys)
+    public int GetBaselineMaturityPercent()
     {
-        var keys = (activeSignalKeys ?? [KeyCpu, KeyNetwork, KeyDiskIo])
+        var netSplitUnused = _state.Signals.TryGetValue(KeyNetwork, out var legacyNet)
+            && legacyNet.QuietSampleMinutes > 0.001
+            && GetRecord(KeyNetworkDown).QuietSampleMinutes <= 0.001
+            && GetRecord(KeyNetworkUp).QuietSampleMinutes <= 0.001;
+        return GetBaselineMaturityPercent(netSplitUnused
+            ? [KeyCpu, KeyNetwork, KeyDiskIo]
+            : [KeyCpu, KeyNetworkDown, KeyNetworkUp, KeyDiskIo]);
+    }
+
+    public int GetBaselineMaturityPercent(
+        IEnumerable<string>? activeSignalKeys,
+        BaselinePowerContext power = BaselinePowerContext.Ac,
+        PhysicalDisplayContext display = PhysicalDisplayContext.ExternalMonitorConnected)
+    {
+        var keys = (activeSignalKeys ?? [KeyCpu, KeyNetworkDown, KeyNetworkUp, KeyDiskIo])
             .Where(BoundsByKey.ContainsKey)
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToArray();
@@ -554,9 +681,9 @@ public sealed class HeuristicBaselineTracker
 
         // Exclude signals already dynamically pruned for chronic idle noise so one noisy sensor
         // cannot hold the user's baseline maturity below 100% indefinitely.
-        var nonPruned = keys.Where(k => !GetRecord(k).IsPruned).ToArray();
+        var nonPruned = keys.Where(k => !GetRecord(k, power, display).IsPruned).ToArray();
         var targetKeys = nonPruned.Length > 0 ? nonPruned : keys;
-        var confidence = targetKeys.Average(k => LearningConfidence(GetRecord(k).QuietSampleMinutes));
+        var confidence = targetKeys.Average(k => LearningConfidence(GetRecord(k, power, display).QuietSampleMinutes));
         return confidence >= 0.95 ? 100 : Math.Clamp((int)Math.Floor(confidence * 100.0), 0, 99);
     }
 
@@ -565,14 +692,30 @@ public sealed class HeuristicBaselineTracker
         _state = CreateDefaultState(nowUtc);
     }
 
-    public SignalBaselineRecord GetRecord(string signalKey)
+    public SignalBaselineRecord GetRecord(
+        string signalKey,
+        BaselinePowerContext power = BaselinePowerContext.Ac,
+        PhysicalDisplayContext display = PhysicalDisplayContext.ExternalMonitorConnected)
     {
-        EnsureSignal(signalKey, DateTimeOffset.UtcNow);
-        return _state.Signals[signalKey];
+        return EnsureSignal(signalKey, DateTimeOffset.UtcNow, power, display);
     }
 
     public double GetNominalWeight(string signalKey) =>
         BoundsByKey.TryGetValue(signalKey, out var b) ? b.NominalWeight : 1.0;
+
+    /// <summary>Returns the signal's quiet upper edge after enforcing its minimum floor-to-edge deadband.</summary>
+    public double GetEffectiveEdge(
+        string signalKey,
+        BaselinePowerContext power = BaselinePowerContext.Ac,
+        PhysicalDisplayContext display = PhysicalDisplayContext.ExternalMonitorConnected)
+    {
+        var rec = GetRecord(signalKey, power, display);
+        if (!BoundsByKey.TryGetValue(signalKey, out var bounds))
+        {
+            return rec.UpperP85;
+        }
+        return Math.Min(bounds.MaxP85, Math.Max(rec.UpperP85, rec.MedianP50 + bounds.MinFloorToEdgeDeadband));
+    }
 
     /// <summary>
     /// Updates rolling quiet floor only during gated quiet samples (below heavy-work ceilings).
@@ -585,15 +728,16 @@ public sealed class HeuristicBaselineTracker
         double elapsedMinutes,
         bool isCorroboratedByOtherWork,
         DateTimeOffset nowUtc,
-        List<string> adaptationEvents)
+        List<string> adaptationEvents,
+        BaselinePowerContext power = BaselinePowerContext.Ac,
+        PhysicalDisplayContext display = PhysicalDisplayContext.ExternalMonitorConnected)
     {
         if (!BoundsByKey.TryGetValue(signalKey, out var bounds))
         {
             return;
         }
 
-        EnsureSignal(signalKey, nowUtc);
-        var rec = _state.Signals[signalKey];
+        var rec = EnsureSignal(signalKey, nowUtc, power, display);
         if (elapsedMinutes <= 0)
         {
             return;
@@ -602,8 +746,9 @@ public sealed class HeuristicBaselineTracker
         var dt = Math.Clamp(elapsedMinutes, 0.001, 5.0);
         var nominal = bounds.NominalWeight;
 
-        var effectiveThreshold = ComputeEffectiveThreshold(signalKey, quietFloorMarginMultiplier);
-        var calmCeiling = Math.Max(rec.UpperP85 * 1.1, effectiveThreshold * 0.72);
+        var effectiveThreshold = ComputeEffectiveThreshold(signalKey, quietFloorMarginMultiplier, power, display);
+        var effectiveEdge = GetEffectiveEdge(signalKey, power, display);
+        var calmCeiling = Math.Max(effectiveEdge * 1.1, effectiveThreshold * 0.72);
         // Early on the floor may still sit below this PC's true idle level, so readings a little above the threshold
         // are still learned from (and not counted as noise). That allowance fades smoothly as confidence grows.
         var confidence = LearningConfidence(rec.QuietSampleMinutes);
@@ -632,13 +777,14 @@ public sealed class HeuristicBaselineTracker
                 bounds.MinP50,
                 bounds.MaxP50);
 
-            // Stochastic 85th percentile step
+            // Stochastic 85th percentile step with minimum floor-to-edge deadband enforced
             var residualP85 = winsorized >= rec.UpperP85
                 ? 0.85 * Math.Min(winsorized - rec.UpperP85, maxWinsorized)
                 : -0.15 * (rec.UpperP85 - winsorized);
+            var minEdge = Math.Max(bounds.MinP85, rec.MedianP50 + bounds.MinFloorToEdgeDeadband);
             rec.UpperP85 = Math.Clamp(
                 rec.UpperP85 + alpha * 1.3 * residualP85,
-                Math.Max(bounds.MinP85, rec.MedianP50 + bounds.MinMad * 0.5),
+                minEdge,
                 bounds.MaxP85);
 
             var absDev = Math.Abs(winsorized - rec.MedianP50);
@@ -722,16 +868,18 @@ public sealed class HeuristicBaselineTracker
         string signalKey,
         double rawValue,
         double elapsedMinutes,
-        DateTimeOffset nowUtc)
+        DateTimeOffset nowUtc,
+        BaselinePowerContext power = BaselinePowerContext.Ac,
+        PhysicalDisplayContext display = PhysicalDisplayContext.ExternalMonitorConnected)
     {
         if (elapsedMinutes <= 0 || !BoundsByKey.TryGetValue(signalKey, out var bounds))
         {
             return;
         }
 
-        EnsureSignal(signalKey, nowUtc);
-        var rec = _state.Signals[signalKey];
-        if (rawValue <= rec.UpperP85 * 1.5)
+        var rec = EnsureSignal(signalKey, nowUtc, power, display);
+        var effectiveEdge = GetEffectiveEdge(signalKey, power, display);
+        if (rawValue <= effectiveEdge * 1.5)
         {
             return;
         }
@@ -753,7 +901,7 @@ public sealed class HeuristicBaselineTracker
                 ? 1.0 - Math.Exp(-dt / 15.0)
                 : 1.0 - Math.Exp(-dt / 360.0);
 
-            rec.WorkP50 = Math.Clamp(rec.WorkP50 + alpha * (capped - rec.WorkP50), rec.UpperP85, bounds.MaxWorkSample);
+            rec.WorkP50 = Math.Clamp(rec.WorkP50 + alpha * (capped - rec.WorkP50), effectiveEdge, bounds.MaxWorkSample);
             var residual85 = capped >= rec.WorkP85
                 ? 0.85 * (capped - rec.WorkP85)
                 : -0.15 * (rec.WorkP85 - capped);
@@ -765,13 +913,62 @@ public sealed class HeuristicBaselineTracker
     }
 
     /// <summary>
-    /// Computes the bimodal work-hold threshold: defaults cleanly to quiet-floor * marginMult during
-    /// initial operation, then blends in a capped signal-to-noise midpoint once WorkSampleMinutes >= 15.
+    /// Tracks attended/desktop active work separately from unattended work so gaming or desktop activity
+    /// never inflates <see cref="ComputeEffectiveThreshold"/>.
     /// </summary>
-    public double ComputeEffectiveThreshold(string signalKey, double marginMult)
+    public void ObserveAttendedWorkSample(
+        string signalKey,
+        double rawValue,
+        double elapsedMinutes,
+        DateTimeOffset nowUtc,
+        BaselinePowerContext power = BaselinePowerContext.Ac,
+        PhysicalDisplayContext display = PhysicalDisplayContext.ExternalMonitorConnected)
     {
-        var rec = GetRecord(signalKey);
-        var quietThreshold = Math.Max(rec.UpperP85 * marginMult, rec.MedianP50 + rec.MadSpread * marginMult * 1.5);
+        if (elapsedMinutes <= 0 || !BoundsByKey.TryGetValue(signalKey, out var bounds))
+        {
+            return;
+        }
+
+        var rec = EnsureSignal(signalKey, nowUtc, power, display);
+        var effectiveEdge = GetEffectiveEdge(signalKey, power, display);
+        if (rawValue <= effectiveEdge * 1.5)
+        {
+            return;
+        }
+
+        var dt = Math.Clamp(elapsedMinutes, 0.001, 5.0);
+        var capped = Math.Clamp(rawValue, 0.0, bounds.MaxWorkSample);
+        if (rec.AttendedWorkSampleMinutes <= 0.001 || rec.AttendedWorkP50 <= 0)
+        {
+            rec.AttendedWorkP50 = capped;
+            rec.AttendedWorkSampleMinutes = dt;
+        }
+        else
+        {
+            rec.AttendedWorkSampleMinutes += dt;
+            var alpha = rec.AttendedWorkSampleMinutes < WorkWarmupMinutesTarget
+                ? 1.0 - Math.Exp(-dt / 15.0)
+                : 1.0 - Math.Exp(-dt / 360.0);
+            rec.AttendedWorkP50 = Math.Clamp(rec.AttendedWorkP50 + alpha * (capped - rec.AttendedWorkP50), effectiveEdge, bounds.MaxWorkSample);
+        }
+
+        rec.LastUpdatedUtc = nowUtc;
+        _state.LastSavedUtc = nowUtc;
+    }
+
+    /// <summary>
+    /// Computes the bimodal work-hold threshold using the deadband-enforced quiet edge: defaults cleanly to
+    /// effectiveEdge * marginMult during initial operation, then blends in a capped midpoint once WorkSampleMinutes >= 15.
+    /// </summary>
+    public double ComputeEffectiveThreshold(
+        string signalKey,
+        double marginMult,
+        BaselinePowerContext power = BaselinePowerContext.Ac,
+        PhysicalDisplayContext display = PhysicalDisplayContext.ExternalMonitorConnected)
+    {
+        var rec = GetRecord(signalKey, power, display);
+        var effectiveEdge = GetEffectiveEdge(signalKey, power, display);
+        var quietThreshold = Math.Max(effectiveEdge * marginMult, rec.MedianP50 + rec.MadSpread * marginMult * 1.5);
 
         if (!BoundsByKey.TryGetValue(signalKey, out var bounds)
             || rec.WorkSampleMinutes < WorkWarmupMinutesTarget
@@ -780,7 +977,7 @@ public sealed class HeuristicBaselineTracker
             return quietThreshold;
         }
 
-        var workGuidedRaw = rec.UpperP85 + 0.18 * (rec.WorkP50 - rec.UpperP85);
+        var workGuidedRaw = effectiveEdge + 0.18 * (rec.WorkP50 - effectiveEdge);
         var cappedWorkGuided = Math.Min(workGuidedRaw, Math.Min(quietThreshold * 2.5, bounds.MaxWorkGuidedFloor));
         var blendWeight = Math.Clamp((rec.WorkSampleMinutes - WorkWarmupMinutesTarget) / 30.0, 0.0, 1.0);
         return Math.Max(quietThreshold, quietThreshold + blendWeight * Math.Max(0.0, cappedWorkGuided - quietThreshold));
@@ -790,11 +987,16 @@ public sealed class HeuristicBaselineTracker
     /// Computes the surge threshold for a pruned noisy signal, anchored above both its effective quiet
     /// threshold multiplier and its observed chronic idle noise reference so self-chatter cannot re-trigger holds.
     /// </summary>
-    public double ComputePrunedSurgeThreshold(string signalKey, double marginMult, double baseMultiplier)
+    public double ComputePrunedSurgeThreshold(
+        string signalKey,
+        double marginMult,
+        double baseMultiplier,
+        BaselinePowerContext power = BaselinePowerContext.Ac,
+        PhysicalDisplayContext display = PhysicalDisplayContext.ExternalMonitorConnected)
     {
-        var effective = ComputeEffectiveThreshold(signalKey, marginMult);
+        var effective = ComputeEffectiveThreshold(signalKey, marginMult, power, display);
         var baseThreshold = effective * baseMultiplier;
-        var rec = GetRecord(signalKey);
+        var rec = GetRecord(signalKey, power, display);
         // The noise reference only learns from chatter-range readings (<= ChatterAmplitudeCeilingMultiplier x
         // threshold), and the cap keeps a real job above the chatter range able to surge through a pruned signal.
         var noiseAnchored = Math.Min(rec.PrunedNoiseReference * 2.5, effective * (ChatterAmplitudeCeilingMultiplier * 1.5));
@@ -863,41 +1065,168 @@ public sealed class HeuristicBaselineTracker
         yield return DayOfWeekRoutine(localTime);
     }
 
+    private static readonly TimeSpan TimezoneGuardDuration = TimeSpan.FromDays(2);
+
+    private static DateTimeOffset ResolveLocal(DateTimeOffset nowUtc, TimeSpan? localOffsetOverride) =>
+        localOffsetOverride is { } off ? nowUtc.ToOffset(off) : nowUtc.ToLocalTime();
+
+    private static int ResolveBaseUtcOffsetMinutes(TimeSpan? localOffsetOverride) =>
+        localOffsetOverride is { } off
+            ? (int)Math.Round(off.TotalMinutes)
+            : (int)Math.Round(TimeZoneInfo.Local.BaseUtcOffset.TotalMinutes);
+
+    private static int RoutineDateKey(DateTimeOffset localTime)
+    {
+        var d = localTime.AddHours(-DayStartsAtHour).Date;
+        return d.Year * 10000 + d.Month * 100 + d.Day;
+    }
+
+    private void UpdateTimezoneShiftGuard(DateTimeOffset nowUtc, TimeSpan? localOffsetOverride)
+    {
+        var currentBaseMinutes = ResolveBaseUtcOffsetMinutes(localOffsetOverride);
+        if (_state.LastObservedBaseUtcOffsetMinutes is null)
+        {
+            _state.LastObservedBaseUtcOffsetMinutes = currentBaseMinutes;
+            return;
+        }
+
+        if (currentBaseMinutes != _state.LastObservedBaseUtcOffsetMinutes.Value)
+        {
+            _state.LastObservedBaseUtcOffsetMinutes = currentBaseMinutes;
+            _state.TimezoneShiftGuardUntilUtc = nowUtc + TimezoneGuardDuration;
+            Array.Clear(_state.TodayObservedMinutes);
+            Array.Clear(_state.TodayActiveMinutes);
+            _state.IsOffRoutineToday = false;
+            _state.ConsecutiveOffRoutineDays = 0;
+            _pendingAdaptationNotes.Add("Detected a timezone change: pausing routine-hour updates and using a schedule-agnostic baseline while your schedule settles.");
+        }
+    }
+
+    /// <summary>True when a timezone shift or strongly off-routine day is temporarily pausing routine-hour updates.</summary>
+    public bool IsRoutineDriftGuardActive(DateTimeOffset nowUtc, TimeSpan? localOffsetOverride = null)
+    {
+        _state.EnsureRoutinesNormalized();
+        UpdateTimezoneShiftGuard(nowUtc, localOffsetOverride);
+        return (_state.TimezoneShiftGuardUntilUtc is { } until && nowUtc < until) || _state.IsOffRoutineToday;
+    }
+
+    private bool CheckTodayOffRoutine(DateTimeOffset localTime)
+    {
+        if (_state.ConsecutiveOffRoutineDays >= 2)
+        {
+            return false;
+        }
+
+        if (CombinedRoutine.HourlyObservedMinutes.Sum() < 24.0 * 60.0)
+        {
+            return false;
+        }
+
+        var usualProfile = DayTypeRoutine(localTime);
+        var compared = 0;
+        var divergent = 0;
+        var sumAbsDiff = 0.0;
+
+        for (var h = 0; h < 24; h++)
+        {
+            var todayObs = _state.TodayObservedMinutes[h];
+            if (todayObs < 30.0)
+            {
+                continue;
+            }
+
+            var refProfile = usualProfile.HourlyObservedMinutes[h] >= 60.0 ? usualProfile : CombinedRoutine;
+            if (refProfile.HourlyObservedMinutes[h] < 60.0)
+            {
+                continue;
+            }
+
+            var todayRatio = Math.Clamp(_state.TodayActiveMinutes[h] / todayObs, 0.0, 1.0);
+            var usualRatio = HourActiveRatio(refProfile, h);
+            var diff = Math.Abs(todayRatio - usualRatio);
+            compared++;
+            sumAbsDiff += diff;
+            if (diff >= 0.55)
+            {
+                divergent++;
+            }
+        }
+
+        return compared >= 6
+            && divergent >= 6
+            && (double)divergent / compared >= 0.65
+            && (sumAbsDiff / compared) >= 0.50;
+    }
+
     public void ObserveRoutineMinute(
         DateTimeOffset nowUtc,
         bool isUserActive,
         double elapsedMinutes,
         bool isGaming = false,
         bool isMediaPlaying = false,
-        bool isRemote = false)
+        bool isRemote = false,
+        TimeSpan? localOffsetOverride = null)
     {
         if (elapsedMinutes <= 0)
         {
             return;
         }
 
-        var local = nowUtc.ToLocalTime();
+        _state.EnsureRoutinesNormalized();
+        UpdateTimezoneShiftGuard(nowUtc, localOffsetOverride);
+
+        var local = ResolveLocal(nowUtc, localOffsetOverride);
         var dt = Math.Clamp(elapsedMinutes, 0.001, 5.0);
         var localHour = Math.Clamp(local.Hour, 0, 23);
-        foreach (var routine in ProfilesFor(local))
+        var dateKey = RoutineDateKey(local);
+
+        if (_state.CurrentRoutineDateKey is { } prevDateKey && prevDateKey != dateKey)
         {
-            ApplyRoutineDecayIfNeeded(routine, nowUtc);
-            routine.HourlyObservedMinutes[localHour] += dt;
-            if (isUserActive)
+            _state.ConsecutiveOffRoutineDays = _state.IsOffRoutineToday
+                ? _state.ConsecutiveOffRoutineDays + 1
+                : 0;
+            Array.Clear(_state.TodayObservedMinutes);
+            Array.Clear(_state.TodayActiveMinutes);
+            _state.IsOffRoutineToday = false;
+        }
+
+        _state.CurrentRoutineDateKey = dateKey;
+        _state.TodayObservedMinutes[localHour] += dt;
+        if (isUserActive)
+        {
+            _state.TodayActiveMinutes[localHour] += dt;
+        }
+
+        if (!_state.IsOffRoutineToday && CheckTodayOffRoutine(local))
+        {
+            _state.IsOffRoutineToday = true;
+            _pendingAdaptationNotes.Add("Today's hours look very different from your usual routine: pausing routine-hour updates silently while using a schedule-agnostic wait.");
+        }
+
+        var guardActive = (_state.TimezoneShiftGuardUntilUtc is { } guardUntil && nowUtc < guardUntil)
+            || _state.IsOffRoutineToday;
+        if (!guardActive)
+        {
+            foreach (var routine in ProfilesFor(local))
             {
-                routine.HourlyActiveMinutes[localHour] += dt;
-            }
-            if (isGaming)
-            {
-                routine.HourlyGamingMinutes[localHour] += dt;
-            }
-            if (isMediaPlaying)
-            {
-                routine.HourlyMediaMinutes[localHour] += dt;
-            }
-            if (isRemote)
-            {
-                routine.HourlyRemoteMinutes[localHour] += dt;
+                ApplyRoutineDecayIfNeeded(routine, nowUtc);
+                routine.HourlyObservedMinutes[localHour] += dt;
+                if (isUserActive)
+                {
+                    routine.HourlyActiveMinutes[localHour] += dt;
+                }
+                if (isGaming)
+                {
+                    routine.HourlyGamingMinutes[localHour] += dt;
+                }
+                if (isMediaPlaying)
+                {
+                    routine.HourlyMediaMinutes[localHour] += dt;
+                }
+                if (isRemote)
+                {
+                    routine.HourlyRemoteMinutes[localHour] += dt;
+                }
             }
         }
 
@@ -986,7 +1315,8 @@ public sealed class HeuristicBaselineTracker
         routine.LastDecayUtc = nowUtc;
     }
 
-    public void RecordRoutineCancelOrDelay(DateTimeOffset nowUtc) => AddRoutineCancelWeight(nowUtc, 1.0);
+    public void RecordRoutineCancelOrDelay(DateTimeOffset nowUtc, double weight = 1.0) =>
+        AddRoutineCancelWeight(nowUtc, Math.Clamp(weight, 0.0, 1.0));
 
     /// <summary>
     /// A premature display-off is a weaker sign than a cancelled sleep (you were reading or watching, maybe briefly),
@@ -996,6 +1326,10 @@ public sealed class HeuristicBaselineTracker
 
     private void AddRoutineCancelWeight(DateTimeOffset nowUtc, double weight)
     {
+        if (weight <= 0 || IsRoutineDriftGuardActive(nowUtc))
+        {
+            return;
+        }
         var local = nowUtc.ToLocalTime();
         var localHour = Math.Clamp(local.Hour, 0, 23);
         foreach (var routine in ProfilesFor(local))
@@ -1013,11 +1347,28 @@ public sealed class HeuristicBaselineTracker
     /// Routine assessment for the time of day and day of <paramref name="nowUtc"/>. Layers go from general to specific
     /// (all days → weekday/weekend → that day of the week); each more specific layer is blended in only as far as it has
     /// its own data for this time of day, so e.g. Saturday mornings can diverge from weekday mornings without ever
-    /// starting from zero.
+    /// starting from zero. Falls back silently to a day/hour-agnostic prior during timezone shifts or strong off-routine divergence.
     /// </summary>
-    public RoutineHourAssessment EvaluateRoutine(DateTimeOffset nowUtc)
+    public RoutineHourAssessment EvaluateRoutine(DateTimeOffset nowUtc, TimeSpan? localOffsetOverride = null)
     {
-        var local = nowUtc.ToLocalTime();
+        if (IsRoutineDriftGuardActive(nowUtc, localOffsetOverride))
+        {
+            var combined = CombinedRoutine;
+            var obsTotal = combined.HourlyObservedMinutes.Sum();
+            var actTotal = combined.HourlyActiveMinutes.Sum();
+            var agnosticRatio = obsTotal > 0.1 ? Math.Clamp(actTotal / obsTotal, 0.0, 1.0) : 0.0;
+            var reason = _state.TimezoneShiftGuardUntilUtc is { } until && nowUtc < until
+                ? $"Schedule-agnostic prior active after timezone change ({agnosticRatio * 100:F0}% overall active)"
+                : $"Schedule-agnostic prior active for off-routine day ({agnosticRatio * 100:F0}% overall active)";
+            return new RoutineHourAssessment(
+                LearnedRoutineBand.Neutral,
+                1.0,
+                agnosticRatio,
+                obsTotal / 60.0,
+                reason);
+        }
+
+        var local = ResolveLocal(nowUtc, localOffsetOverride);
         var day = RoutineDay(local);
         return AssessHour(local.Hour, CombinedRoutine, RoutineLayers(day), recent: RecentPair(day), recentDay: RecentDayPair(day));
     }
@@ -1200,32 +1551,57 @@ public sealed class HeuristicBaselineTracker
                 $"Learning daily routine ({totalHours:F1}h / 24.0h across {coveredHours}/8 hours)");
         }
 
+        var continuousMult = ComputeRoutineMultiplier(smoothedRatio, cancelWeight, observedThisHour);
+
         if (cancelWeight >= 1.5 || smoothedRatio >= 0.45)
         {
             return new RoutineHourAssessment(
                 LearnedRoutineBand.PeakActive,
-                1.25,
+                continuousMult,
                 smoothedRatio,
                 totalHours,
-                $"Learned peak active hour ({when}, {smoothedRatio * 100:F0}% active) — extra patience enabled");
+                $"Learned peak active hour ({when}, {smoothedRatio * 100:F0}% active, ×{continuousMult:0.00}) — extra patience enabled");
         }
 
         if (observedThisHour >= 30.0 && smoothedRatio <= 0.12 && cancelWeight < 0.5)
         {
             return new RoutineHourAssessment(
                 LearnedRoutineBand.QuietOffHours,
-                0.65,
+                continuousMult,
                 smoothedRatio,
                 totalHours,
-                $"Learned off-hours quiet window ({when}, {smoothedRatio * 100:F0}% active) — sleeping sooner");
+                $"Learned off-hours quiet window ({when}, {smoothedRatio * 100:F0}% active, ×{continuousMult:0.00}) — sleeping sooner");
         }
 
         return new RoutineHourAssessment(
             LearnedRoutineBand.Neutral,
-            1.0,
+            continuousMult,
             smoothedRatio,
             totalHours,
-            $"Neutral routine hour ({when}, {smoothedRatio * 100:F0}% active)");
+            $"Routine hour ({when}, {smoothedRatio * 100:F0}% active, ×{continuousMult:0.00})");
+    }
+
+    /// <summary>
+    /// Smooth continuous routine-band multiplier mapping <paramref name="smoothedRatio"/> (plus any cancel regret weight)
+    /// into [0.65, 1.25] using a C1 smoothstep curve, eliminating Peak (&gt;= 0.45) and Off (&lt;= 0.12) step cliffs.
+    /// </summary>
+    public static double ComputeRoutineMultiplier(
+        double smoothedRatio,
+        double cancelWeight = 0.0,
+        double observedThisHour = 60.0)
+    {
+        var effectiveRatio = Math.Clamp(smoothedRatio + Math.Min(0.60, Math.Max(0.0, cancelWeight) * 0.40), 0.0, 1.0);
+        var u = Math.Clamp((effectiveRatio - 0.05) / (0.55 - 0.05), 0.0, 1.0);
+        var smoothstep = u * u * (3.0 - 2.0 * u);
+        var raw = 0.65 + (1.25 - 0.65) * smoothstep;
+
+        if (raw < 1.0 && cancelWeight < 0.5 && observedThisHour < 30.0)
+        {
+            var hourConfidence = Math.Clamp(observedThisHour / 30.0, 0.0, 1.0);
+            raw = 1.0 + hourConfidence * (raw - 1.0);
+        }
+
+        return Math.Clamp(raw, 0.65, 1.25);
     }
 
     public string FormatLearnedOffHoursSummary()
@@ -1340,13 +1716,18 @@ public sealed class HeuristicBaselineTracker
                 _state.PendingAway = null;
                 var duration = lastInputUtc - pending.StartUtc;
                 if (pending.HadPresenceHold
-                    || duration < AwayStartIdle
-                    || duration.TotalMinutes > AwayBuckets.MaxRecordedMinutes)
+                    || duration < AwayStartIdle)
                 {
                     return null;
                 }
 
-                var recorded = new RecordedAway(pending.StartUtc, duration, pending.Context, pending.ForegroundApp);
+                var isCensored = duration.TotalMinutes >= AwayBuckets.MaxRecordedMinutes;
+                var recorded = new RecordedAway(
+                    pending.StartUtc,
+                    duration,
+                    pending.Context,
+                    IsSelfProcess(pending.ForegroundApp) ? null : pending.ForegroundApp,
+                    IsRightCensored: isCensored);
                 RecordAway(recorded, nowUtc);
                 return recorded;
             }
@@ -1371,7 +1752,7 @@ public sealed class HeuristicBaselineTracker
                 StartedInGame = isGameOpen,
                 HadMedia = isMediaPlaying,
                 HadPresenceHold = presenceHold,
-                ForegroundApp = AppKey(foregroundApp) is { Length: > 0 } fg ? fg : null
+                ForegroundApp = AppKey(foregroundApp) is { Length: > 0 } fg && !IsSelfProcess(fg) ? fg : null
             };
         }
 
@@ -1394,7 +1775,9 @@ public sealed class HeuristicBaselineTracker
 
     public void RecordAway(RecordedAway away, DateTimeOffset nowUtc)
     {
-        var bucket = AwayBuckets.IndexOf(away.Duration.TotalMinutes);
+        var bucket = away.IsRightCensored || away.Duration.TotalMinutes >= AwayBuckets.MaxRecordedMinutes
+            ? AwayBuckets.Count - 1
+            : AwayBuckets.IndexOf(away.Duration.TotalMinutes);
         if (bucket < 0)
         {
             return;
@@ -1402,13 +1785,16 @@ public sealed class HeuristicBaselineTracker
 
         var startLocal = away.StartUtc.ToLocalTime();
         var h = Math.Clamp(startLocal.Hour, 0, 23);
-        CheckAwayCalibration(away, startLocal, nowUtc);
-        foreach (var routine in ProfilesFor(startLocal))
+        if (!IsRoutineDriftGuardActive(nowUtc))
         {
-            ApplyRoutineDecayIfNeeded(routine, nowUtc);
-            routine.AwayCountsFor(away.Context)[h * AwayBuckets.Count + bucket] += 1.0;
+            CheckAwayCalibration(away, startLocal, nowUtc);
+            foreach (var routine in ProfilesFor(startLocal))
+            {
+                ApplyRoutineDecayIfNeeded(routine, nowUtc);
+                routine.AwayCountsFor(away.Context)[h * AwayBuckets.Count + bucket] += 1.0;
+            }
         }
-        if (away.App is { Length: > 0 } app)
+        if (away.App is { Length: > 0 } rawApp && AppKey(rawApp) is { Length: > 0 } app && !IsSelfProcess(app))
         {
             var rec = AppHabit(app, nowUtc);
             rec.AwayCounts[bucket] += 1.0;
@@ -1423,11 +1809,12 @@ public sealed class HeuristicBaselineTracker
     /// </summary>
     private void CheckAwayCalibration(RecordedAway away, DateTimeOffset startLocal, DateTimeOffset nowUtc)
     {
-        var (dist, episodes, _) = AwayDistribution(RoutineDay(startLocal), startLocal.Hour, away.Context);
-        if (episodes < 6)
+        var snap = AwayDistribution(RoutineDay(startLocal), startLocal.Hour, away.Context);
+        if (snap.EffectiveEpisodes < 6)
         {
             return;
         }
+        var dist = snap.Distribution;
 
         var key = away.Context.ToString();
         if (!_state.AwayCalibration.TryGetValue(key, out var recent))
@@ -1480,10 +1867,14 @@ public sealed class HeuristicBaselineTracker
 
     /// <summary>
     /// Blended absence-length distribution for absences starting at <paramref name="hour"/> on <paramref name="day"/>
-    /// in <paramref name="context"/>, plus how many such absences the all-days profile holds and which layer steers it.
+    /// in <paramref name="context"/>, separating true local observation counts from pooled fallback weight.
     /// </summary>
-    private (double[] Distribution, double Episodes, string Label) AwayDistribution(DayOfWeek day, int hour, AwayContext context, string? app = null)
+    public AwayDistributionSnapshot GetAwayDistribution(DayOfWeek day, int hour, AwayContext context, string? app = null) =>
+        AwayDistribution(day, ((hour % 24) + 24) % 24, context, AppKey(app) is { Length: > 0 } k && !IsSelfProcess(k) ? k : null);
+
+    private AwayDistributionSnapshot AwayDistribution(DayOfWeek day, int hour, AwayContext context, string? app = null)
     {
+        _state.EnsureRoutinesNormalized();
         var prev = (hour + 23) % 24;
         var next = (hour + 1) % 24;
         var nb = AwayBuckets.Count;
@@ -1520,9 +1911,15 @@ public sealed class HeuristicBaselineTracker
         }
 
         var combined = Around(CombinedRoutine);
-        var episodes = Evidence(CombinedRoutine);
+        var effectiveEpisodes = Evidence(CombinedRoutine);
         var dist = Normalize(combined, combined.Sum());
         var label = $"{hour:00}:00";
+
+        // True local counts on the target day-type and specific day-of-week (never contaminated by combined pooling or neighbour fuzzing)
+        var dayTypeProfile = IsWeekendDay(day) ? _state.WeekendRoutine : _state.WeekdayRoutine;
+        var dayTypeLocal = Evidence(dayTypeProfile);
+        var dayOfWeekLocal = Evidence(_state.DayOfWeekRoutines[(int)day]);
+
         foreach (var (profile, trustEpisodes, layerLabel) in AwayLayers(day))
         {
             var v = Around(profile);
@@ -1535,20 +1932,23 @@ public sealed class HeuristicBaselineTracker
         }
 
         // The app you left in front: its own break habits, wherever in the day they happen
-        if (app is { Length: > 0 } && _state.AppHabits.TryGetValue(app, out var habit))
+        var appLocal = 0.0;
+        var appKey = AppKey(app);
+        if (appKey.Length > 0 && !IsSelfProcess(appKey) && _state.AppHabits.TryGetValue(appKey, out var habit))
         {
-            var n = habit.AwayCounts.Sum();
-            if (n > 0)
+            appLocal = habit.AwayCounts.Sum();
+            if (appLocal > 0)
             {
-                var t = Math.Clamp(n / AppAwayTrustEpisodes, 0.0, 1.0);
-                var layer = Normalize(habit.AwayCounts, n);
+                var t = Math.Clamp(appLocal / AppAwayTrustEpisodes, 0.0, 1.0);
+                var layer = Normalize(habit.AwayCounts, appLocal);
                 for (var i = 0; i < nb; i++) dist[i] = t * layer[i] + (1.0 - t) * dist[i];
-                episodes = Math.Max(episodes, n);
-                if (t >= 0.5) label = $"{label} with {app} in front";
+                effectiveEpisodes = Math.Max(effectiveEpisodes, appLocal);
+                if (t >= 0.5) label = $"{label} with {appKey} in front";
             }
         }
 
-        return (dist, episodes, label);
+        var localEpisodes = appKey.Length > 0 ? appLocal : dayTypeLocal;
+        return new AwayDistributionSnapshot(dist, localEpisodes, dayOfWeekLocal, effectiveEpisodes, label);
     }
 
     /// <summary>
@@ -1563,12 +1963,19 @@ public sealed class HeuristicBaselineTracker
         double moreMinutes,
         string? app = null)
     {
-        var local = absenceStartUtc.ToLocalTime();
-        var (dist, episodes, label) = AwayDistribution(RoutineDay(local), local.Hour, context, AppKey(app) is { Length: > 0 } k ? k : null);
-        if (episodes <= 0)
+        if (IsRoutineDriftGuardActive(absenceStartUtc))
         {
             return null;
         }
+        var local = absenceStartUtc.ToLocalTime();
+        var snap = AwayDistribution(RoutineDay(local), local.Hour, context, AppKey(app) is { Length: > 0 } k ? k : null);
+        if (snap.EffectiveEpisodes <= 0)
+        {
+            return null;
+        }
+        var dist = snap.Distribution;
+        var episodes = snap.EffectiveEpisodes;
+        var label = snap.Label;
 
         var soFar = Math.Max(AwayBuckets.Edges[0], awaySoFarMinutes);
         var sNow = Survival(dist, soFar);
@@ -1603,9 +2010,50 @@ public sealed class HeuristicBaselineTracker
     /// <summary>You were back soon after a hibernate (a slow resume you didn't need): be more careful choosing it.</summary>
     public double AddHibernateCaution(DateTimeOffset nowUtc)
     {
-        _state.HibernateCaution = Math.Min(3.0, GetHibernateCaution(nowUtc) + 1.0);
+        var current = GetHibernateCaution(nowUtc);
+        var (beforeValue, beforeUtc) = (_state.HibernateCaution, _state.HibernateCautionUpdatedUtc);
+        _state.HibernateCaution = Math.Min(3.0, current + 1.0);
         _state.HibernateCautionUpdatedUtc = nowUtc;
         _state.LastSavedUtc = nowUtc;
+        if (_state.HibernateCaution > current + 1e-6)
+        {
+            NoteLearned(new LearnedAdjustment
+            {
+                AtUtc = nowUtc,
+                Kind = LearnedAdjustmentKind.HibernateCaution,
+                Subject = "hibernate",
+                Description = $"You came back soon after hibernating: being more careful choosing hibernate (caution {_state.HibernateCaution:0.#})",
+                BeforeValue = beforeValue,
+                BeforeUpdatedUtc = beforeUtc
+            });
+        }
+        return _state.HibernateCaution;
+    }
+
+    /// <summary>A long, clean hibernate means hibernate worked well: gently lower caution directly instead of waiting only on 30-day fade.</summary>
+    public double ReduceHibernateCaution(DateTimeOffset nowUtc, double step = 0.5)
+    {
+        var current = GetHibernateCaution(nowUtc);
+        if (current <= 0 || step <= 0)
+        {
+            return current;
+        }
+        var (beforeValue, beforeUtc) = (_state.HibernateCaution, _state.HibernateCautionUpdatedUtc);
+        _state.HibernateCaution = Math.Max(0.0, current - step);
+        _state.HibernateCautionUpdatedUtc = nowUtc;
+        _state.LastSavedUtc = nowUtc;
+        if (_state.HibernateCaution < current - 1e-6)
+        {
+            NoteLearned(new LearnedAdjustment
+            {
+                AtUtc = nowUtc,
+                Kind = LearnedAdjustmentKind.HibernateCaution,
+                Subject = "hibernate",
+                Description = $"You stayed away after hibernating: reducing hibernate caution to {_state.HibernateCaution:0.#}",
+                BeforeValue = beforeValue,
+                BeforeUpdatedUtc = beforeUtc
+            });
+        }
         return _state.HibernateCaution;
     }
 
@@ -1620,7 +2068,7 @@ public sealed class HeuristicBaselineTracker
     public void RecordJobStart(string? app, DateTimeOffset nowUtc)
     {
         var key = AppKey(app);
-        if (key.Length == 0)
+        if (key.Length == 0 || IsSelfProcess(key))
         {
             return;
         }
@@ -1859,7 +2307,7 @@ public sealed class HeuristicBaselineTracker
     public double GetAppPatienceMinutes(string? app, DateTimeOffset nowUtc)
     {
         var key = AppKey(app);
-        if (key.Length == 0 || !_state.AppHabits.TryGetValue(key, out var rec) || rec.PatienceMinutes <= 0)
+        if (key.Length == 0 || IsSelfProcess(key) || !_state.AppHabits.TryGetValue(key, out var rec) || rec.PatienceMinutes <= 0)
         {
             return 0.0;
         }
@@ -1874,7 +2322,7 @@ public sealed class HeuristicBaselineTracker
     public double GetAppDisplayPatienceMinutes(string? app, DateTimeOffset nowUtc)
     {
         var key = AppKey(app);
-        if (key.Length == 0 || !_state.AppHabits.TryGetValue(key, out var rec) || rec.DisplayPatienceMinutes <= 0)
+        if (key.Length == 0 || IsSelfProcess(key) || !_state.AppHabits.TryGetValue(key, out var rec) || rec.DisplayPatienceMinutes <= 0)
         {
             return 0.0;
         }
@@ -1889,7 +2337,7 @@ public sealed class HeuristicBaselineTracker
     public double RecordAppDisplayOutcome(string? app, bool premature, DateTimeOffset nowUtc)
     {
         var key = AppKey(app);
-        if (key.Length == 0)
+        if (key.Length == 0 || IsSelfProcess(key))
         {
             return 0.0;
         }
@@ -1917,21 +2365,31 @@ public sealed class HeuristicBaselineTracker
 
     /// <summary>
     /// Passive feedback about a sleep that happened with <paramref name="app"/> in front: you came straight back and
-    /// used the PC (too soon: more patience), or the sleep stood (a little less). Returns the new patience.
+    /// used the PC (too soon: more patience scaled by regret), or the sleep stood (a little less). Returns the new patience.
     /// </summary>
-    public double RecordAppSleepOutcome(string? app, bool cameStraightBack, DateTimeOffset nowUtc)
+    public double RecordAppSleepOutcome(string? app, bool cameStraightBack, DateTimeOffset nowUtc, double regretScale = 1.0)
     {
         var key = AppKey(app);
-        if (key.Length == 0)
+        if (key.Length == 0 || IsSelfProcess(key))
         {
             return 0.0;
         }
         var current = GetAppPatienceMinutes(key, nowUtc);
         var rec = AppHabit(key, nowUtc);
         var (beforeValue, beforeUtc) = (rec.PatienceMinutes, rec.PatienceUpdatedUtc);
-        rec.PatienceMinutes = cameStraightBack
-            ? Math.Min(MaxAppPatienceMinutes, current + AppPatienceStepMinutes)
-            : Math.Max(0.0, current - AppPatienceStepMinutes * 0.25);
+        var scale = Math.Clamp(regretScale, 0.0, 1.0);
+        if (cameStraightBack)
+        {
+            if (scale <= 0.0)
+            {
+                return current;
+            }
+            rec.PatienceMinutes = Math.Min(MaxAppPatienceMinutes, current + AppPatienceStepMinutes * scale);
+        }
+        else
+        {
+            rec.PatienceMinutes = Math.Max(0.0, current - AppPatienceStepMinutes * 0.25);
+        }
         rec.PatienceUpdatedUtc = nowUtc;
         if (cameStraightBack && rec.PatienceMinutes > current)
         {
@@ -1945,6 +2403,30 @@ public sealed class HeuristicBaselineTracker
                 BeforeUpdatedUtc = beforeUtc
             });
         }
+        return rec.PatienceMinutes;
+    }
+
+    /// <summary>Counter-signal for earned patience when a long, clean absence completes without premature wake objections.</summary>
+    public double DecayPatienceOnCleanAbsence(string? app, TimeSpan absenceDuration, DateTimeOffset nowUtc)
+    {
+        if (absenceDuration < TimeSpan.FromMinutes(30))
+        {
+            return 0.0;
+        }
+        var key = AppKey(app);
+        if (key.Length == 0 || IsSelfProcess(key) || !_state.AppHabits.TryGetValue(key, out var rec))
+        {
+            return 0.0;
+        }
+        var current = GetAppPatienceMinutes(key, nowUtc);
+        if (current <= 0)
+        {
+            return 0.0;
+        }
+        var factor = absenceDuration >= TimeSpan.FromHours(2) ? 0.5 : 0.25;
+        rec.PatienceMinutes = Math.Max(0.0, current - AppPatienceStepMinutes * factor);
+        rec.PatienceUpdatedUtc = nowUtc;
+        _state.LastSavedUtc = nowUtc;
         return rec.PatienceMinutes;
     }
 
@@ -1980,12 +2462,19 @@ public sealed class HeuristicBaselineTracker
         double maxMinutes,
         string? app = null)
     {
-        var local = absenceStartUtc.ToLocalTime();
-        var (dist, episodes, label) = AwayDistribution(RoutineDay(local), local.Hour, context, AppKey(app) is { Length: > 0 } k ? k : null);
-        if (episodes <= 0)
+        if (IsRoutineDriftGuardActive(absenceStartUtc))
         {
             return null;
         }
+        var local = absenceStartUtc.ToLocalTime();
+        var snap = AwayDistribution(RoutineDay(local), local.Hour, context, AppKey(app) is { Length: > 0 } k ? k : null);
+        if (snap.EffectiveEpisodes <= 0)
+        {
+            return null;
+        }
+        var dist = snap.Distribution;
+        var episodes = snap.EffectiveEpisodes;
+        var label = snap.Label;
 
         var sMin = Survival(dist, minMinutes);
         var relevant = episodes * sMin;
@@ -2014,7 +2503,8 @@ public sealed class HeuristicBaselineTracker
             relevant,
             backByTarget,
             label,
-            $"Learned {what} around {label}: {backByTarget:0}% of similar ones (~{relevant:0}) ended within {target:0.#}m, so waiting {target:0.#}m");
+            $"Learned {what} around {label}: {backByTarget:0}% of similar ones (~{relevant:0}) ended within {target:0.#}m, so waiting {target:0.#}m",
+            snap.LocalEpisodes);
     }
 
     private static string DescribeContext(AwayContext context) => context switch
@@ -2067,12 +2557,17 @@ public sealed class HeuristicBaselineTracker
         return _state.MediaPatienceMinutes * Math.Exp(-days / MediaPatienceMemoryDays);
     }
 
-    /// <summary>You objected to a media cutoff (a long movie, a long playlist): wait longer from now on. Returns the new extra wait.</summary>
-    public double AddMediaPatience(DateTimeOffset nowUtc)
+    /// <summary>You objected to a media cutoff (a long movie, a long playlist): wait longer from now on (scaled by regret). Returns the new extra wait.</summary>
+    public double AddMediaPatience(DateTimeOffset nowUtc, double regretScale = 1.0)
     {
-        var (beforeValue, beforeUtc) = (_state.MediaPatienceMinutes, _state.MediaPatienceUpdatedUtc);
         var current = GetMediaPatienceMinutes(nowUtc);
-        _state.MediaPatienceMinutes = Math.Min(MaxMediaPatienceMinutes, current + MediaPatienceStepMinutes);
+        var scale = Math.Clamp(regretScale, 0.0, 1.0);
+        if (scale <= 0.0)
+        {
+            return current;
+        }
+        var (beforeValue, beforeUtc) = (_state.MediaPatienceMinutes, _state.MediaPatienceUpdatedUtc);
+        _state.MediaPatienceMinutes = Math.Min(MaxMediaPatienceMinutes, current + MediaPatienceStepMinutes * scale);
         _state.MediaPatienceUpdatedUtc = nowUtc;
         _state.LastSavedUtc = nowUtc;
         if (_state.MediaPatienceMinutes > current)
@@ -2087,6 +2582,20 @@ public sealed class HeuristicBaselineTracker
                 BeforeUpdatedUtc = beforeUtc
             });
         }
+        return _state.MediaPatienceMinutes;
+    }
+
+    /// <summary>Gently decay earned media patience when an absence after media cutoff completes cleanly.</summary>
+    public double DecayMediaPatienceOnCleanSleep(DateTimeOffset nowUtc, double stepMinutes = MediaPatienceStepMinutes * 0.25)
+    {
+        var current = GetMediaPatienceMinutes(nowUtc);
+        if (current <= 0 || stepMinutes <= 0)
+        {
+            return current;
+        }
+        _state.MediaPatienceMinutes = Math.Max(0.0, current - stepMinutes);
+        _state.MediaPatienceUpdatedUtc = nowUtc;
+        _state.LastSavedUtc = nowUtc;
         return _state.MediaPatienceMinutes;
     }
 
@@ -2122,43 +2631,68 @@ public sealed class HeuristicBaselineTracker
         RelaxedFeedbackMultiplier(GetRecord(signalKey), nowUtc);
 
     /// <summary>Reliability weight times the learned feedback multiplier: what the signal actually counts for.</summary>
-    public double GetEffectiveWeight(string signalKey, DateTimeOffset nowUtc)
+    public double GetEffectiveWeight(
+        string signalKey,
+        DateTimeOffset nowUtc,
+        BaselinePowerContext power = BaselinePowerContext.Ac,
+        PhysicalDisplayContext display = PhysicalDisplayContext.ExternalMonitorConnected)
     {
-        var rec = GetRecord(signalKey);
-        return rec.ReliabilityWeight * RelaxedFeedbackMultiplier(rec, nowUtc);
+        var rec = GetRecord(signalKey, power, display);
+        var canonical = GetRecord(signalKey, BaselinePowerContext.Ac, PhysicalDisplayContext.ExternalMonitorConnected);
+        return rec.ReliabilityWeight * RelaxedFeedbackMultiplier(canonical, nowUtc);
     }
 
     /// <summary>
-    /// Adjusts trust in signals that were busy around a sleep decision, each by a full step. Returns readable notes for
-    /// multipliers that moved by a visible step.
+    /// Adjusts trust in signals that were busy around a sleep decision, splitting feedback across concurrent signals
+    /// proportionally (total weight sums to 1.0) and scaling by regret.
     /// </summary>
-    public IReadOnlyList<string> RecordSignalFeedback(IEnumerable<string> signalKeys, bool cared, DateTimeOffset nowUtc) =>
+    public IReadOnlyList<string> RecordSignalFeedback(
+        IEnumerable<string> signalKeys,
+        bool cared,
+        DateTimeOffset nowUtc,
+        double regretScale = 1.0) =>
         RecordSignalFeedback(
             signalKeys.Distinct(StringComparer.OrdinalIgnoreCase).ToDictionary(k => k, _ => 1.0, StringComparer.OrdinalIgnoreCase),
             cared,
-            nowUtc);
+            nowUtc,
+            regretScale);
 
     /// <summary>
-    /// Adjusts trust in signals that were busy around a sleep decision, in proportion to how busy each one was: the
-    /// busiest signal takes the full step, the others a share matching their activity relative to it (at least
-    /// <see cref="MinFeedbackShare"/>). <paramref name="activityByKey"/> holds each signal's unweighted activity score,
-    /// so a signal that is already trusted more does not also collect more credit. Returns readable notes for
-    /// multipliers that moved by a visible step.
+    /// Adjusts trust in signals that were busy around a sleep decision, proportionally weighted by
+    /// <paramref name="activityByKey"/> and sum-normalized across concurrent active signals so one objection cannot
+    /// shotgun-boost multiple signals at full step size simultaneously.
     /// </summary>
-    public IReadOnlyList<string> RecordSignalFeedback(IReadOnlyDictionary<string, double> activityByKey, bool cared, DateTimeOffset nowUtc)
+    public IReadOnlyList<string> RecordSignalFeedback(
+        IReadOnlyDictionary<string, double> activityByKey,
+        bool cared,
+        DateTimeOffset nowUtc,
+        double regretScale = 1.0)
     {
+        var scale = Math.Clamp(regretScale, 0.0, 1.0);
         var notes = new List<string>();
-        var known = activityByKey.Where(kv => BoundsByKey.ContainsKey(kv.Key)).ToList();
-        var peak = known.Count > 0 ? known.Max(kv => Math.Max(0.0, kv.Value)) : 0.0;
+        if (scale <= 0.0)
+        {
+            return notes;
+        }
+
+        var known = activityByKey
+            .Where(kv => BoundsByKey.ContainsKey(kv.Key) && kv.Value > 0.0)
+            .ToList();
+        var totalActivity = known.Sum(kv => kv.Value);
+        if (totalActivity <= 0.0)
+        {
+            return notes;
+        }
+
         foreach (var (key, activity) in known)
         {
             var rec = GetRecord(key);
             var (storedBefore, storedBeforeUtc) = (rec.FeedbackMultiplier, rec.LastFeedbackUtc);
             var before = RelaxedFeedbackMultiplier(rec, nowUtc);
-            var share = peak > 0 ? Math.Clamp(Math.Max(0.0, activity) / peak, MinFeedbackShare, 1.0) : 1.0;
+            var share = Math.Clamp(activity / totalActivity, 0.0, 1.0);
 
             rec.FeedbackMultiplier = Math.Clamp(
-                before + (cared ? 0.10 : -0.05) * share,
+                before + (cared ? 0.10 : -0.05) * share * scale,
                 MinFeedbackMultiplier,
                 MaxFeedbackMultiplier);
             rec.LastFeedbackUtc = nowUtc;
@@ -2185,8 +2719,46 @@ public sealed class HeuristicBaselineTracker
     }
 
     // ------------------------------------------------------------------------------------------------------------
-    // Apps: which background work you care about
+    // Apps: which background work you care about, OS hosts, self-exclusion, and VM work hosts
     // ------------------------------------------------------------------------------------------------------------
+
+    /// <summary>Generic OS, security, telemetry, and system host processes that must never be promoted into positive App Care.</summary>
+    public static readonly IReadOnlySet<string> OsHostNonPromotionProcesses = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        "svchost", "system", "idle", "taskmgr", "wmiprvse", "searchindexer",
+        "runtimebroker", "csrss", "dwm", "conhost", "dllhost", "backgroundtaskhost",
+        "msmpeng", "phoneexperiencehost", "dxdiag"
+    };
+
+    /// <summary>WakeGuard's own process names excluded from Breaks by app and App Care to prevent self-observation.</summary>
+    public static readonly IReadOnlySet<string> SelfProcessNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        "wakeguard", "wakeguard.app"
+    };
+
+    /// <summary>VM, container, and WSL host processes recognized as first-class unattended work hosts when actively working.</summary>
+    public static readonly IReadOnlySet<string> VmWorkHostProcesses = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        "vmmem", "vmmemwsl", "vmwp", "dockerd", "com.docker.backend", "virtualboxvm", "vmware-vmx"
+    };
+
+    public static bool IsOsHostNonPromotionProcess(string? nameOrPath)
+    {
+        var key = AppKey(nameOrPath);
+        return key.Length > 0 && OsHostNonPromotionProcesses.Contains(key);
+    }
+
+    public static bool IsSelfProcess(string? nameOrPath)
+    {
+        var key = AppKey(nameOrPath);
+        return key.Length > 0 && SelfProcessNames.Contains(key);
+    }
+
+    public static bool IsVmWorkHost(string? nameOrPath)
+    {
+        var key = AppKey(nameOrPath);
+        return key.Length > 0 && VmWorkHostProcesses.Contains(key);
+    }
 
     private const double AppCareMemoryDays = 30.0;
     private const double ProtectedCareEvidence = 1.8; // ~2 objections, allowing for fade between them
@@ -2217,13 +2789,76 @@ public sealed class HeuristicBaselineTracker
     }
 
     /// <summary>
-    /// Feedback about apps that were busy around a sleep decision. <paramref name="cared"/>: you came straight back or
-    /// cancelled (strong evidence). Otherwise the sleep went unchallenged (weaker evidence that their work didn't matter).
+    /// Equal-weight overload for tests and direct callers; splits blame evenly across concurrent apps
+    /// and scales by <paramref name="regretScale"/>.
     /// </summary>
-    public IReadOnlyList<string> RecordAppFeedback(IEnumerable<string> apps, bool cared, DateTimeOffset nowUtc)
+    public IReadOnlyList<string> RecordAppFeedback(
+        IEnumerable<string> apps,
+        bool cared,
+        DateTimeOffset nowUtc,
+        double regretScale = 1.0)
     {
+        var map = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+        foreach (var raw in apps)
+        {
+            var key = AppKey(raw);
+            if (key.Length > 0)
+            {
+                map[key] = 1.0;
+            }
+        }
+        return RecordAppFeedback(map, cared, nowUtc, regretScale);
+    }
+
+    /// <summary>
+    /// Feedback about apps busy during an absence around a sleep decision. <paramref name="cared"/>: you came straight
+    /// back or cancelled (strong evidence, proportional by absence duration, sum-normalized across concurrent apps).
+    /// Generic OS hosts are never promoted into positive App Care; WakeGuard itself is always excluded; VM work hosts
+    /// are never demoted into Background noise.
+    /// </summary>
+    public IReadOnlyList<string> RecordAppFeedback(
+        IReadOnlyDictionary<string, double> durationByApp,
+        bool cared,
+        DateTimeOffset nowUtc,
+        double regretScale = 1.0)
+    {
+        var scale = Math.Clamp(regretScale, 0.0, 1.0);
         var changed = new List<string>();
-        foreach (var app in apps.Select(AppKey).Where(a => a.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase))
+        if (scale <= 0.0)
+        {
+            return changed;
+        }
+
+        var eligible = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (rawApp, weight) in durationByApp)
+        {
+            if (weight <= 0.0)
+            {
+                continue;
+            }
+            var app = AppKey(rawApp);
+            if (app.Length == 0 || IsSelfProcess(app))
+            {
+                continue;
+            }
+            if (cared && IsOsHostNonPromotionProcess(app))
+            {
+                continue;
+            }
+            if (!cared && IsVmWorkHost(app))
+            {
+                continue;
+            }
+            eligible[app] = (eligible.TryGetValue(app, out var existing) ? existing : 0.0) + weight;
+        }
+
+        var totalWeight = eligible.Values.Sum();
+        if (totalWeight <= 0.0)
+        {
+            return changed;
+        }
+
+        foreach (var (app, weight) in eligible)
         {
             AppCareRecord? stored = null;
             if (!_state.AppCare.TryGetValue(app, out var rec))
@@ -2236,7 +2871,7 @@ public sealed class HeuristicBaselineTracker
                 stored = CopyAppCare(rec);
             }
 
-            var before = Verdict(rec);
+            var before = VerdictForApp(app, rec);
             DecayAppRecord(rec, nowUtc);
 
             // Your view of an app changed: after 3 reactions in a row against the verdict, most old evidence goes
@@ -2249,9 +2884,12 @@ public sealed class HeuristicBaselineTracker
                 rec.Contradictions = 0;
             }
 
-            if (cared) rec.Care += 1.0;
-            else rec.Ignore += 0.5;
-            if (Verdict(rec) != before)
+            var share = Math.Clamp(weight / totalWeight, 0.0, 1.0);
+            if (cared) rec.Care += 1.0 * share * scale;
+            else rec.Ignore += 0.5 * share * scale;
+
+            var after = VerdictForApp(app, rec);
+            if (after != before)
             {
                 changed.Add(app);
                 NoteLearned(new LearnedAdjustment
@@ -2259,7 +2897,7 @@ public sealed class HeuristicBaselineTracker
                     AtUtc = nowUtc,
                     Kind = LearnedAdjustmentKind.AppCare,
                     Subject = app,
-                    Description = DescribeAppCare(app, Verdict(rec)),
+                    Description = DescribeAppCare(app, after),
                     BeforeAppCare = stored
                 });
             }
@@ -2371,6 +3009,10 @@ public sealed class HeuristicBaselineTracker
                 _state.MediaPatienceMinutes = target.BeforeValue;
                 _state.MediaPatienceUpdatedUtc = target.BeforeUpdatedUtc;
                 break;
+            case LearnedAdjustmentKind.HibernateCaution:
+                _state.HibernateCaution = target.BeforeValue;
+                _state.HibernateCautionUpdatedUtc = target.BeforeUpdatedUtc;
+                break;
         }
         _state.LastSavedUtc = nowUtc;
         return undone;
@@ -2379,7 +3021,25 @@ public sealed class HeuristicBaselineTracker
     public AppCareVerdict GetAppCare(string? nameOrPath)
     {
         var key = AppKey(nameOrPath);
-        return key.Length > 0 && _state.AppCare.TryGetValue(key, out var rec) ? Verdict(rec) : AppCareVerdict.Unknown;
+        if (key.Length == 0 || IsSelfProcess(key) || !_state.AppCare.TryGetValue(key, out var rec))
+        {
+            return AppCareVerdict.Unknown;
+        }
+        return VerdictForApp(key, rec);
+    }
+
+    private static AppCareVerdict VerdictForApp(string appKey, AppCareRecord rec)
+    {
+        var raw = Verdict(rec);
+        if (raw == AppCareVerdict.Protected && IsOsHostNonPromotionProcess(appKey))
+        {
+            return AppCareVerdict.Unknown;
+        }
+        if (raw == AppCareVerdict.Background && IsVmWorkHost(appKey))
+        {
+            return AppCareVerdict.Unknown;
+        }
+        return raw;
     }
 
     private static AppCareVerdict Verdict(AppCareRecord rec) =>
@@ -2479,11 +3139,12 @@ public sealed class HeuristicBaselineTracker
         }
 
         var apps = _state.AppCare
-            .Select(kv => (App: kv.Key, Rec: kv.Value, Verdict: Verdict(kv.Value)))
+            .Where(kv => !IsSelfProcess(kv.Key))
+            .Select(kv => (App: kv.Key, Rec: kv.Value, Verdict: VerdictForApp(kv.Key, kv.Value)))
             .Where(x => x.Rec.Care + x.Rec.Ignore >= 0.5)
             .OrderBy(x => x.App, StringComparer.OrdinalIgnoreCase)
             .ToList();
-        sb.AppendLine($"  Signal trust learned from your reactions (1.00 = neutral; drifts back over ~2 months): {string.Join(" · ", BoundsByKey.Keys.Select(k => $"{k} ×{GetFeedbackMultiplier(k, DateTimeOffset.UtcNow):0.00}"))}");
+        sb.AppendLine($"  Signal trust learned from your reactions (1.00 = neutral; drifts back over ~2 months): {string.Join(" · ", new[] { KeyCpu, KeyGpu, KeyNetworkDown, KeyNetworkUp, KeyDiskIo }.Select(k => $"{k} ×{GetFeedbackMultiplier(k, DateTimeOffset.UtcNow):0.00}"))}");
         var mediaPatience = GetMediaPatienceMinutes(DateTimeOffset.UtcNow);
         if (mediaPatience >= 1.0)
         {
@@ -2491,6 +3152,7 @@ public sealed class HeuristicBaselineTracker
         }
         var nowForApps = DateTimeOffset.UtcNow;
         var appHabits = _state.AppHabits
+            .Where(kv => !IsSelfProcess(kv.Key))
             .Select(kv => (App: kv.Key, Rec: kv.Value, N: kv.Value.AwayCounts?.Sum() ?? 0.0, Patience: GetAppPatienceMinutes(kv.Key, nowForApps), Display: GetAppDisplayPatienceMinutes(kv.Key, nowForApps)))
             .Where(x => x.N >= 3.0 || x.Patience >= 1.0 || x.Display >= 1.0)
             .OrderByDescending(x => x.N)
@@ -2538,21 +3200,32 @@ public sealed class HeuristicBaselineTracker
         return sb.ToString().TrimEnd();
     }
 
-    /// <summary>Absence distribution over a 6-hour part of the day (the given hour ±3), used for the report.</summary>
+    /// <summary>
+    /// True local absence distribution for a 6-hour part of the day ([centerHour - 3 .. centerHour + 2]) on the target
+    /// day-type (Weekday or Weekend), without pooling combined counts into empty day-type slices.
+    /// </summary>
     private (double[] Distribution, double Episodes, string Label) AwayDistributionForPart(DayOfWeek day, int centerHour, AwayContext context)
     {
+        _state.EnsureRoutinesNormalized();
+        var profile = IsWeekendDay(day) ? _state.WeekendRoutine : _state.WeekdayRoutine;
+        var counts = profile.AwayCountsFor(context);
         var nb = AwayBuckets.Count;
         var total = new double[nb];
-        var episodes = 0.0;
-        for (var h = centerHour - 3; h < centerHour + 3; h += 2)
+        for (var h = centerHour - 3; h <= centerHour + 2; h++)
         {
-            var (dist, n, _) = AwayDistribution(day, ((h % 24) + 24) % 24, context);
-            for (var i = 0; i < nb; i++) total[i] += dist[i] * n;
-            episodes += n;
+            var hour = ((h % 24) + 24) % 24;
+            for (var b = 0; b < nb; b++)
+            {
+                total[b] += counts[hour * nb + b];
+            }
         }
+        var episodes = total.Sum();
         if (episodes > 0)
         {
-            for (var i = 0; i < nb; i++) total[i] /= episodes;
+            for (var b = 0; b < nb; b++)
+            {
+                total[b] /= episodes;
+            }
         }
         return (total, episodes, string.Empty);
     }
@@ -2606,10 +3279,15 @@ public sealed class HeuristicBaselineTracker
         }
     }
 
-    private void EnsureSignal(string key, DateTimeOffset nowUtc)
+    private SignalBaselineRecord EnsureSignal(
+        string key,
+        DateTimeOffset nowUtc,
+        BaselinePowerContext power = BaselinePowerContext.Ac,
+        PhysicalDisplayContext display = PhysicalDisplayContext.ExternalMonitorConnected)
     {
         var bounds = BoundsByKey[key];
-        if (_state.Signals.TryGetValue(key, out var existing))
+        var store = GetSignalStore(power, display, key, out var lookupKey);
+        if (store.TryGetValue(lookupKey, out var existing))
         {
             // Automatically upgrade unlearned factory defaults (e.g. tightened DiskIo NVMe baseline)
             // while preserving any signal that has already accumulated quiet learning samples.
@@ -2623,10 +3301,10 @@ public sealed class HeuristicBaselineTracker
             {
                 existing.ReliabilityWeight = Math.Min(existing.ReliabilityWeight, bounds.NominalWeight);
             }
-            return;
+            return existing;
         }
 
-        _state.Signals[key] = new SignalBaselineRecord
+        var created = new SignalBaselineRecord
         {
             SignalKey = key,
             MedianP50 = bounds.DefaultP50,
@@ -2639,6 +3317,8 @@ public sealed class HeuristicBaselineTracker
             IsPruned = false,
             LastUpdatedUtc = nowUtc
         };
+        store[lookupKey] = created;
+        return created;
     }
 
     private static HeuristicBaselineState CreateDefaultState(DateTimeOffset nowUtc)

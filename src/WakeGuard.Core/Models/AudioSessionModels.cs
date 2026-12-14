@@ -16,7 +16,8 @@ public sealed record AudioSessionInfo(
     float PeakLevel,
     bool IsMuted = false,
     float SessionVolume = 1.0f,
-    bool IsSystemSounds = false)
+    bool IsSystemSounds = false,
+    bool IsBluetoothDevice = false)
 {
     public const float PlayingPeakThreshold = 0.002f;
 

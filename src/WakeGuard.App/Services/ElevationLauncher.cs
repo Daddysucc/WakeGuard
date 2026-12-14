@@ -199,12 +199,16 @@ internal static partial class ElevationLauncher
         }
         catch (Win32Exception ex) when (ex.NativeErrorCode == ErrorCancelled)
         {
-            _ = MessageBoxW(
-                IntPtr.Zero,
-                "WakeGuard needs administrator rights to read and change Windows power requests, so it was not started.\n\n" +
-                "Open WakeGuard again and choose Yes when Windows asks for permission.",
-                "WakeGuard",
-                0x00000030 /* MB_ICONWARNING */);
+            CrashLogger.LogMessage("ElevationLauncher.RelaunchWithUac", "Elevation prompt cancelled by user.");
+            if (NotificationPolicy.ShouldShowNativeUacCancelDialog(args))
+            {
+                _ = MessageBoxW(
+                    IntPtr.Zero,
+                    "WakeGuard needs administrator rights to read and change Windows power requests, so it was not started.\n\n" +
+                    "Open WakeGuard again and choose Yes when Windows asks for permission.",
+                    "WakeGuard",
+                    0x00000030 /* MB_ICONWARNING */);
+            }
             return 1;
         }
         catch (Exception ex)

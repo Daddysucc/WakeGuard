@@ -8,7 +8,10 @@
     Title="WakeGuard"
     Icon="avares://WakeGuard.App/Assets/WakeGuard.ico"
     Width="460"
-    SizeToContent="Height"
+    Height="230"
+    MinWidth="400"
+    MinHeight="180"
+    SizeToContent="Manual"
     WindowStartupLocation="CenterOwner"
     CanResize="False"
     ShowInTaskbar="False"
@@ -41,14 +44,16 @@
         </Border>
 
         <Border Grid.Row="1" Classes="card" CornerRadius="0" BorderThickness="0" Padding="18">
-            <StackPanel Spacing="14">
-                <TextBlock
-                    x:Name="MessageText"
-                    FontSize="13"
-                    Foreground="{DynamicResource TextPrimaryBrush}"
-                    TextWrapping="Wrap" />
+            <Grid RowDefinitions="*,Auto" RowSpacing="14">
+                <ScrollViewer Grid.Row="0" VerticalScrollBarVisibility="Auto">
+                    <TextBlock
+                        x:Name="MessageText"
+                        FontSize="13"
+                        Foreground="{DynamicResource TextPrimaryBrush}"
+                        TextWrapping="Wrap" />
+                </ScrollViewer>
 
-                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                <StackPanel Grid.Row="1" Orientation="Horizontal" HorizontalAlignment="Right">
                     <Button
                         Content="OK"
                         Theme="{StaticResource AccentButton}"
@@ -57,7 +62,7 @@
                         MinWidth="88"
                         Click="OnOkClick" />
                 </StackPanel>
-            </StackPanel>
+            </Grid>
         </Border>
     </Grid>
 </Window>

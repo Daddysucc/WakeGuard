@@ -170,8 +170,11 @@
                                     </Border>
 
                                     <ListBox
+                                        x:Name="PowerPlansListBox"
                                         Grid.Row="1"
                                         Classes="data-table"
+                                        MaxHeight="240"
+                                        ScrollViewer.VerticalScrollBarVisibility="Auto"
                                         ItemsSource="{Binding PowerPlans}"
                                         SelectionChanged="OnPlanSelectionChanged">
                                         <ListBox.ItemTemplate>
@@ -352,8 +355,11 @@
                                     </Border>
 
                                     <ListBox
+                                        x:Name="WakeDevicesListBox"
                                         Grid.Row="1"
                                         Classes="data-table"
+                                        MaxHeight="280"
+                                        ScrollViewer.VerticalScrollBarVisibility="Auto"
                                         ItemsSource="{Binding WakeDevices}"
                                         SelectionChanged="OnWakeDeviceSelectionChanged">
                                         <ListBox.ItemTemplate>
@@ -485,8 +491,11 @@
                                     </Border>
 
                                     <ListBox
+                                        x:Name="NicPropertiesListBox"
                                         Grid.Row="1"
                                         Classes="data-table"
+                                        MaxHeight="280"
+                                        ScrollViewer.VerticalScrollBarVisibility="Auto"
                                         ItemsSource="{Binding NicProperties}"
                                         SelectionChanged="OnNicSelectionChanged">
                                         <ListBox.ItemTemplate>
@@ -617,26 +626,32 @@
                                     Classes="card-subtitle"
                                     Text="Reference notes imported from an optional external seed profile for manual OS tweaks." />
                             </StackPanel>
-                            <ItemsControl ItemsSource="{Binding ExternalNotes}">
-                                <ItemsControl.ItemTemplate>
-                                    <DataTemplate x:DataType="models:ExternalNote">
-                                        <Border Classes="inset" Padding="10,8" Margin="0,0,0,6">
-                                            <StackPanel Spacing="2">
-                                                <TextBlock
-                                                    Text="{Binding Title}"
-                                                    FontWeight="SemiBold"
-                                                    FontSize="12.5"
-                                                    Foreground="{DynamicResource TextPrimaryBrush}" />
-                                                <TextBlock
-                                                    Text="{Binding Content}"
-                                                    FontSize="12"
-                                                    Foreground="{DynamicResource TextSecondaryBrush}"
-                                                    TextWrapping="Wrap" />
-                                            </StackPanel>
-                                        </Border>
-                                    </DataTemplate>
-                                </ItemsControl.ItemTemplate>
-                            </ItemsControl>
+                            <ScrollViewer
+                                x:Name="ExternalNotesScrollViewer"
+                                MaxHeight="220"
+                                VerticalScrollBarVisibility="Auto"
+                                HorizontalScrollBarVisibility="Disabled">
+                                <ItemsControl ItemsSource="{Binding ExternalNotes}">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate x:DataType="models:ExternalNote">
+                                            <Border Classes="inset" Padding="10,8" Margin="0,0,0,6">
+                                                <StackPanel Spacing="2">
+                                                    <TextBlock
+                                                        Text="{Binding Title}"
+                                                        FontWeight="SemiBold"
+                                                        FontSize="12.5"
+                                                        Foreground="{DynamicResource TextPrimaryBrush}" />
+                                                    <TextBlock
+                                                        Text="{Binding Content}"
+                                                        FontSize="12"
+                                                        Foreground="{DynamicResource TextSecondaryBrush}"
+                                                        TextWrapping="Wrap" />
+                                                </StackPanel>
+                                            </Border>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                            </ScrollViewer>
                         </StackPanel>
                     </Border>
                 </StackPanel>

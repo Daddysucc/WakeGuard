@@ -11,8 +11,12 @@
     CanResize="False"
     Topmost="True"
     ShowInTaskbar="False"
-    SizeToContent="Height"
+    ShowActivated="False"
+    SizeToContent="Manual"
     Width="450"
+    Height="240"
+    MinWidth="420"
+    MinHeight="210"
     ExtendClientAreaToDecorationsHint="True"
     ExtendClientAreaTitleBarHeightHint="0"
     WindowDecorations="BorderOnly">
@@ -47,41 +51,45 @@
             BorderBrush="{DynamicResource StatusWarnBrush}"
             BorderThickness="0,2,0,0"
             Padding="18">
-            <StackPanel>
-                <TextBlock
-                    x:Name="HeadlineText"
-                    Text="Preparing power action..."
-                    FontSize="16"
-                    FontWeight="SemiBold"
-                    Foreground="{DynamicResource TextPrimaryBrush}"
-                    TextWrapping="Wrap" />
+            <Grid RowDefinitions="*,Auto" RowSpacing="12">
+                <ScrollViewer Grid.Row="0" VerticalScrollBarVisibility="Auto">
+                    <StackPanel>
+                        <TextBlock
+                            x:Name="HeadlineText"
+                            Text="Preparing power action..."
+                            FontSize="16"
+                            FontWeight="SemiBold"
+                            Foreground="{DynamicResource TextPrimaryBrush}"
+                            TextWrapping="Wrap" />
 
-                <TextBlock
-                    x:Name="ReasonText"
-                    Margin="0,8,0,0"
-                    FontSize="12.5"
-                    Foreground="{DynamicResource TextSecondaryBrush}"
-                    TextWrapping="Wrap" />
+                        <TextBlock
+                            x:Name="ReasonText"
+                            Margin="0,8,0,0"
+                            FontSize="12.5"
+                            Foreground="{DynamicResource TextSecondaryBrush}"
+                            TextWrapping="Wrap" />
 
-                <TextBlock
-                    x:Name="CountdownText"
-                    Classes="tnum"
-                    Margin="0,14,0,6"
-                    FontSize="13.5"
-                    FontWeight="SemiBold"
-                    Foreground="{DynamicResource StatusWarnBrush}" />
+                        <TextBlock
+                            x:Name="CountdownText"
+                            Classes="tnum"
+                            Margin="0,14,0,6"
+                            FontSize="13.5"
+                            FontWeight="SemiBold"
+                            Foreground="{DynamicResource StatusWarnBrush}" />
 
-                <ProgressBar
-                    x:Name="CountdownBar"
-                    Height="6"
-                    Minimum="0"
-                    Maximum="100"
-                    Value="100"
-                    Foreground="{DynamicResource StatusWarnBrush}"
-                    Background="{DynamicResource InsetBrush}" />
+                        <ProgressBar
+                            x:Name="CountdownBar"
+                            Height="6"
+                            Minimum="0"
+                            Maximum="100"
+                            Value="100"
+                            Foreground="{DynamicResource StatusWarnBrush}"
+                            Background="{DynamicResource InsetBrush}" />
+                    </StackPanel>
+                </ScrollViewer>
 
                 <StackPanel
-                    Margin="0,16,0,0"
+                    Grid.Row="1"
                     Orientation="Horizontal"
                     HorizontalAlignment="Right"
                     Spacing="8">
@@ -105,7 +113,7 @@
                         IsDefault="True"
                         Click="OnConfirmNowClick" />
                 </StackPanel>
-            </StackPanel>
+            </Grid>
         </Border>
     </Grid>
 </Window>

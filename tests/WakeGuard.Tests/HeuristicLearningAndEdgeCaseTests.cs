@@ -99,9 +99,10 @@ public sealed class HeuristicLearningAndEdgeCaseTests
         // ...and keeps using it (input well after the waking keypress)
         var r = eval.Evaluate(cfg, Snap(inputIdle: TimeSpan.FromSeconds(2)), resumed.AddSeconds(40));
 
-        Assert.Equal(5.0, r.SessionExtraPatienceMinutes, 3);
+        var expectedRegret = HeuristicAutoSleepEvaluator.ComputeSleepRegret(3.0);
+        Assert.Equal(5.0 * expectedRegret, r.SessionExtraPatienceMinutes, 3);
         Assert.Contains(r.AdaptationEvents, e => e.Contains("premature", StringComparison.OrdinalIgnoreCase));
-        Assert.True(eval.Tracker.State.Routine.HourlyCancelWeight[T0.ToLocalTime().Hour] >= 1.0);
+        Assert.Equal(expectedRegret, eval.Tracker.State.Routine.HourlyCancelWeight[T0.ToLocalTime().Hour], 3);
     }
 
     [Fact]

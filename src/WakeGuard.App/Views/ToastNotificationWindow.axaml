@@ -11,8 +11,9 @@
     ShowInTaskbar="False"
     ShowActivated="False"
     Topmost="True"
-    SizeToContent="Height"
-    Width="396">
+    SizeToContent="Manual"
+    Width="396"
+    Height="168">
     <Border
         Margin="6"
         Padding="14"
@@ -20,8 +21,8 @@
         BorderBrush="{DynamicResource CardBorderBrush}"
         BorderThickness="1"
         CornerRadius="10">
-        <StackPanel>
-            <Grid Margin="0,0,0,6" ColumnDefinitions="*,Auto">
+        <Grid RowDefinitions="Auto,*,Auto" RowSpacing="6">
+            <Grid Grid.Row="0" ColumnDefinitions="*,Auto">
                 <TextBlock
                     x:Name="TitleText"
                     Text="WakeGuard Alert"
@@ -38,34 +39,39 @@
                     Click="OnDismissClick" />
             </Grid>
 
-            <TextBlock
-                x:Name="CallerText"
-                FontWeight="SemiBold"
-                FontSize="13"
-                Foreground="{DynamicResource TextPrimaryBrush}"
-                TextWrapping="Wrap" />
+            <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+                <StackPanel>
+                    <TextBlock
+                        x:Name="CallerText"
+                        FontWeight="SemiBold"
+                        FontSize="13"
+                        Foreground="{DynamicResource TextPrimaryBrush}"
+                        TextWrapping="Wrap" />
 
-            <TextBlock
-                x:Name="DetailsText"
-                Margin="0,4,0,0"
-                FontSize="12"
-                Foreground="{DynamicResource TextSecondaryBrush}"
-                TextWrapping="Wrap" />
+                    <TextBlock
+                        x:Name="DetailsText"
+                        Margin="0,4,0,0"
+                        FontSize="12"
+                        Foreground="{DynamicResource TextSecondaryBrush}"
+                        TextWrapping="Wrap" />
 
-            <TextBlock
-                x:Name="AudioHintText"
-                Margin="0,6,0,0"
-                FontSize="11.5"
-                Foreground="{DynamicResource AccentTextBrush}"
-                TextWrapping="Wrap"
-                IsVisible="False" />
+                    <TextBlock
+                        x:Name="AudioHintText"
+                        Margin="0,6,0,0"
+                        FontSize="11.5"
+                        Foreground="{DynamicResource AccentTextBrush}"
+                        TextWrapping="Wrap"
+                        IsVisible="False" />
+                </StackPanel>
+            </ScrollViewer>
 
             <StackPanel
+                Grid.Row="2"
                 x:Name="ActionPanel"
                 Orientation="Horizontal"
                 HorizontalAlignment="Right"
                 Spacing="6"
-                Margin="0,12,0,0">
+                Margin="0,6,0,0">
                 <Button
                     x:Name="BlockButton"
                     Content="Block"
@@ -85,6 +91,6 @@
                     Padding="10,5"
                     Click="OnIgnoreClick" />
             </StackPanel>
-        </StackPanel>
+        </Grid>
     </Border>
 </Window>

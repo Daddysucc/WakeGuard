@@ -219,9 +219,18 @@
                         <Border Classes="divider" />
 
                         <controls:SettingRowControl
-                            Title="Show in-app toast notifications when sleep or display-off is blocked"
+                            Title="Show optional offender toast popups when sleep or display-off is blocked"
+                            Description="Off by default — WakeGuard runs silently and records blockers in Dashboard, Blockers, and Timeline."
                             IsChecked="{Binding ToastNotificationsEnabled}"
-                            ToggleToolTip="Show quick action toast popups when an unexpected app or driver blocks display-off or sleep past timeout." />
+                            ToggleToolTip="Optional: show quick action toast popups when an unexpected app or driver blocks display-off or sleep past timeout." />
+
+                        <Border Classes="divider" />
+
+                        <controls:SettingRowControl
+                            Title="Show optional pre-sleep warning countdown popup"
+                            Description="Off by default — WakeGuard stays silent and never steals focus before sleep unless enabled here."
+                            IsChecked="{Binding PreSleepCountdownPopupEnabled}"
+                            ToggleToolTip="Optional: display a non-focus-stealing countdown window before automatic Heuristic or Auto-Sleep Guard sleep." />
 
                         <Border Classes="divider" />
 

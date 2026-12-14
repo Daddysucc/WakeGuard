@@ -1,11 +1,12 @@
 using System.Runtime.InteropServices;
+using WakeGuard.Core.Services;
 
 namespace WakeGuard.App.Services;
 
 /// <summary>A process's name (without ".exe"), total CPU time, and bytes moved since it started.</summary>
 /// <param name="ReadWrite">Bytes read plus bytes written (files, disk and network).</param>
 /// <param name="Other">Bytes moved by other I/O (device and driver calls).</param>
-internal readonly record struct ProcessCounters(string Name, double CpuMs, ulong ReadWrite, ulong Other);
+internal readonly record struct ProcessCounters(string Name, double CpuMs, ulong ReadWrite, ulong Other, int ParentPid = 0);
 
 /// <summary>
 /// Every process's counters from one kernel snapshot (NtQuerySystemInformation, the source Task Manager uses). Asking
@@ -24,6 +25,7 @@ internal static partial class ProcessSnapshot
     private const int ImageNameLengthOffset = 0x38;
     private const int ImageNameBufferOffset = 0x40;
     private const int UniqueProcessIdOffset = 0x50;
+    private const int InheritedFromUniqueProcessIdOffset = 0x58;
     private const int ReadTransferCountOffset = 0xE8;
     private const int WriteTransferCountOffset = 0xF0;
     private const int OtherTransferCountOffset = 0xF8;
@@ -42,6 +44,56 @@ internal static partial class ProcessSnapshot
 
     /// <summary>0 = not checked yet, 1 = the snapshot agrees with Windows' per-process calls, -1 = it doesn't.</summary>
     private static int _layoutCheck;
+
+    private static readonly TimeSpan CacheDuration = TimeSpan.FromSeconds(3);
+    private static readonly object CacheGate = new();
+    private static DateTimeOffset _cachedAtUtc = DateTimeOffset.MinValue;
+    private static IReadOnlyDictionary<int, ProcessCounters>? _cachedCounters;
+    private static IReadOnlyDictionary<int, ProcessTreeNode>? _cachedTree;
+
+    /// <summary>
+    /// Shares one kernel snapshot and pre-built <see cref="ProcessTreeNode"/> map across CPU, GPU, I/O, and
+    /// installer samplers within a short 3-second window so a single poll tick never allocates redundant 1 MB buffers.
+    /// </summary>
+    public static bool TryReadCached(
+        DateTimeOffset nowUtc,
+        out IReadOnlyDictionary<int, ProcessCounters> counters,
+        out IReadOnlyDictionary<int, ProcessTreeNode> tree)
+    {
+        lock (CacheGate)
+        {
+            if (_cachedCounters is not null
+                && _cachedTree is not null
+                && nowUtc >= _cachedAtUtc
+                && nowUtc - _cachedAtUtc < CacheDuration)
+            {
+                counters = _cachedCounters;
+                tree = _cachedTree;
+                return true;
+            }
+
+            var fresh = new Dictionary<int, ProcessCounters>();
+            if (!TryReadChecked(fresh))
+            {
+                counters = new Dictionary<int, ProcessCounters>();
+                tree = new Dictionary<int, ProcessTreeNode>();
+                return false;
+            }
+
+            var freshTree = new Dictionary<int, ProcessTreeNode>(fresh.Count);
+            foreach (var (pid, c) in fresh)
+            {
+                freshTree[pid] = new ProcessTreeNode(pid, c.ParentPid, c.Name);
+            }
+
+            _cachedCounters = fresh;
+            _cachedTree = freshTree;
+            _cachedAtUtc = nowUtc;
+            counters = fresh;
+            tree = freshTree;
+            return true;
+        }
+    }
 
     /// <summary>
     /// <see cref="TryRead"/>, used only once the layout has been checked: the first time, WakeGuard's own entry is
@@ -87,8 +139,9 @@ internal static partial class ProcessSnapshot
         // Read just after the snapshot, so they can only be a little ahead of it
         var cpuAhead = cpuMs - mine.CpuMs;
         var ioAhead = (double)readWrite - mine.ReadWrite;
-        detail = $"name {mine.Name} vs {name}, CPU {mine.CpuMs:F0} vs {cpuMs:F0} ms, I/O {mine.ReadWrite} vs {readWrite} bytes";
+        detail = $"name {mine.Name} vs {name}, parent {mine.ParentPid}, CPU {mine.CpuMs:F0} vs {cpuMs:F0} ms, I/O {mine.ReadWrite} vs {readWrite} bytes";
         return string.Equals(mine.Name, name, StringComparison.OrdinalIgnoreCase)
+            && mine.ParentPid >= 0
             && cpuAhead is > -20 and < 500
             && ioAhead is >= 0 and < 64 * 1024 * 1024;
     }
@@ -134,12 +187,14 @@ internal static partial class ProcessSnapshot
                         if (!KernelPseudoProcesses.Contains(image))
                         {
                             var name = image.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? image[..^4] : image;
+                            var parentPid = (int)Marshal.ReadIntPtr(entry, InheritedFromUniqueProcessIdOffset);
                             var ticks = Marshal.ReadInt64(entry, UserTimeOffset) + Marshal.ReadInt64(entry, KernelTimeOffset);
                             into[pid] = new ProcessCounters(
                                 name,
                                 ticks / (double)TimeSpan.TicksPerMillisecond,
                                 (ulong)Marshal.ReadInt64(entry, ReadTransferCountOffset) + (ulong)Marshal.ReadInt64(entry, WriteTransferCountOffset),
-                                (ulong)Marshal.ReadInt64(entry, OtherTransferCountOffset));
+                                (ulong)Marshal.ReadInt64(entry, OtherTransferCountOffset),
+                                parentPid);
                         }
                     }
 

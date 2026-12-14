@@ -130,6 +130,11 @@ public partial class App : Application
                 () => _monitoring.GetLatestActivePlan(),
                 request =>
                 {
+                    if (!NotificationPolicy.ShouldShowCountdownWindow(store, request))
+                    {
+                        return Task.FromResult(CountdownOutcome.Confirmed);
+                    }
+
                     var tcs = new TaskCompletionSource<CountdownOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
                     Dispatcher.UIThread.Post(() =>
                     {
@@ -138,6 +143,7 @@ public partial class App : Application
                             var win = new PowerActionCountdownWindow(request)
                             {
                                 Topmost = true,
+                                ShowActivated = !request.AllowDelay,
                                 WindowStartupLocation = WindowStartupLocation.CenterScreen
                             };
                             win.Closed += (_, _) => tcs.TrySetResult(win.Outcome);
@@ -283,6 +289,7 @@ public partial class App : Application
 
             _mainWindow = new MainWindow(_mainViewModel, store, _dialogService);
             _dialogService.PrimaryWindow = _mainWindow;
+            _dialogService.PassiveNoticeSink = (msg, isErr) => _mainViewModel?.ShowFeedback(msg, isErr);
             desktop.MainWindow = _mainWindow;
 
             var settingsStore = store;
@@ -359,20 +366,9 @@ public partial class App : Application
             if (!startInTray)
             {
                 _mainWindow.Show();
-
-                if (!string.Equals(store.GetAppSetting("setup_completed"), "true", StringComparison.OrdinalIgnoreCase))
-                {
-                    Dispatcher.UIThread.Post(async () =>
-                    {
-                        if (_mainWindow is null) return;
-                        var dlg = CreateOnboarding();
-                        await dlg.ShowDialog<bool>(_mainWindow);
-                        blockersVm.ReloadFromStore();
-                        _ = powerSettingsVm.RefreshAsync();
-                        settingsVm.ReloadChangeLogAndSettingsFromStore();
-                    });
-                }
             }
+            // Hands-free by default: never auto-pop OnboardingDialog on first run; Setup Wizard stays available manually in Settings.
+            _ = NotificationPolicy.ShouldAutoShowOnboardingOnStartup();
 
             _monitoring.Start();
             _updateService.Start();
@@ -380,23 +376,31 @@ public partial class App : Application
         catch (Exception ex)
         {
             CrashLogger.LogException("App.OnFrameworkInitializationCompleted", ex);
-            try
+            var startInTrayOnError = desktop.Args?.Any(a => string.Equals(a, "--tray", StringComparison.OrdinalIgnoreCase)) ?? false;
+            if (startInTrayOnError)
             {
-                var alert = new AlertDialog(
-                    "WakeGuard Startup Error",
-                    $"WakeGuard failed to initialize:\n\n{ex.Message}\n\nDetails logged to:\n{CrashLogger.LogFilePath}",
-                    isError: true)
-                {
-                    WindowStartupLocation = WindowStartupLocation.CenterScreen,
-                    Topmost = true
-                };
-                alert.Closed += (_, _) => ExitApplication(1);
-                alert.Show();
-            }
-            catch (Exception alertEx)
-            {
-                CrashLogger.LogException("App.StartupAlertDialog", alertEx);
                 ExitApplication(1);
+            }
+            else
+            {
+                try
+                {
+                    var alert = new AlertDialog(
+                        "WakeGuard Startup Error",
+                        $"WakeGuard failed to initialize:\n\n{ex.Message}\n\nDetails logged to:\n{CrashLogger.LogFilePath}",
+                        isError: true)
+                    {
+                        WindowStartupLocation = WindowStartupLocation.CenterScreen,
+                        Topmost = true
+                    };
+                    alert.Closed += (_, _) => ExitApplication(1);
+                    alert.Show();
+                }
+                catch (Exception alertEx)
+                {
+                    CrashLogger.LogException("App.StartupAlertDialog", alertEx);
+                    ExitApplication(1);
+                }
             }
         }
 
@@ -415,6 +419,11 @@ public partial class App : Application
 
     private void ShowOffenderToast(OffenderToastAlert alert, WakeGuardStore store)
     {
+        if (!NotificationPolicy.IsToastNotificationsEnabled(store))
+        {
+            return;
+        }
+
         Dispatcher.UIThread.Post(() =>
         {
             var req = alert.Request;

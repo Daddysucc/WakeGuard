@@ -8,7 +8,10 @@
     Title="Confirm Power Configuration Change"
     Icon="avares://WakeGuard.App/Assets/WakeGuard.ico"
     Width="580"
-    SizeToContent="Height"
+    Height="430"
+    MinWidth="520"
+    MinHeight="340"
+    SizeToContent="Manual"
     WindowStartupLocation="CenterOwner"
     CanResize="False"
     ShowInTaskbar="False"
@@ -40,56 +43,60 @@
         </Border>
 
         <Border Grid.Row="1" Classes="card" CornerRadius="0" BorderThickness="0" Padding="18">
-            <StackPanel>
-                <TextBlock
-                    x:Name="HeaderText"
-                    FontSize="15.5"
-                    FontWeight="SemiBold"
-                    Foreground="{DynamicResource TextPrimaryBrush}"
-                    TextWrapping="Wrap" />
+            <Grid RowDefinitions="*,Auto" RowSpacing="12">
+                <ScrollViewer Grid.Row="0" VerticalScrollBarVisibility="Auto">
+                    <StackPanel>
+                        <TextBlock
+                            x:Name="HeaderText"
+                            FontSize="15.5"
+                            FontWeight="SemiBold"
+                            Foreground="{DynamicResource TextPrimaryBrush}"
+                            TextWrapping="Wrap" />
 
-                <TextBlock
-                    x:Name="DescriptionText"
-                    Margin="0,6,0,10"
-                    FontSize="12.5"
-                    Foreground="{DynamicResource TextSecondaryBrush}"
-                    TextWrapping="Wrap" />
+                        <TextBlock
+                            x:Name="DescriptionText"
+                            Margin="0,6,0,10"
+                            FontSize="12.5"
+                            Foreground="{DynamicResource TextSecondaryBrush}"
+                            TextWrapping="Wrap" />
 
-                <Border
-                    x:Name="WarningBanner"
-                    Margin="0,0,0,10"
-                    Padding="10,8"
-                    CornerRadius="6"
-                    Background="{DynamicResource StatusWarnBgBrush}"
-                    BorderBrush="{DynamicResource StatusWarnBrush}"
-                    BorderThickness="1"
-                    IsVisible="False">
-                    <TextBlock
-                        x:Name="WarningText"
-                        Foreground="{DynamicResource StatusWarnBrush}"
-                        FontSize="12"
-                        TextWrapping="Wrap" />
-                </Border>
+                        <Border
+                            x:Name="WarningBanner"
+                            Margin="0,0,0,10"
+                            Padding="10,8"
+                            CornerRadius="6"
+                            Background="{DynamicResource StatusWarnBgBrush}"
+                            BorderBrush="{DynamicResource StatusWarnBrush}"
+                            BorderThickness="1"
+                            IsVisible="False">
+                            <TextBlock
+                                x:Name="WarningText"
+                                Foreground="{DynamicResource StatusWarnBrush}"
+                                FontSize="12"
+                                TextWrapping="Wrap" />
+                        </Border>
 
-                <StackPanel Spacing="4">
-                    <TextBlock
-                        Text="Exact command(s) to execute:"
-                        FontSize="11.5"
-                        Foreground="{DynamicResource TextMutedBrush}" />
-                    <TextBox
-                        x:Name="CommandsTextBox"
-                        Theme="{StaticResource MonospacePreviewBox}"
-                        MaxHeight="160" />
-                </StackPanel>
+                        <StackPanel Spacing="4">
+                            <TextBlock
+                                Text="Exact command(s) to execute:"
+                                FontSize="11.5"
+                                Foreground="{DynamicResource TextMutedBrush}" />
+                            <TextBox
+                                x:Name="CommandsTextBox"
+                                Theme="{StaticResource MonospacePreviewBox}"
+                                MaxHeight="160" />
+                        </StackPanel>
 
-                <CheckBox
-                    x:Name="DontAskAgainCheckBox"
-                    Margin="0,12,0,0"
-                    Content="Don't ask again for block/unblock"
-                    IsVisible="False" />
+                        <CheckBox
+                            x:Name="DontAskAgainCheckBox"
+                            Margin="0,12,0,0"
+                            Content="Don't ask again for block/unblock"
+                            IsVisible="False" />
+                    </StackPanel>
+                </ScrollViewer>
 
                 <StackPanel
-                    Margin="0,16,0,0"
+                    Grid.Row="1"
                     Orientation="Horizontal"
                     HorizontalAlignment="Right"
                     Spacing="8">
@@ -107,7 +114,7 @@
                         MinWidth="105"
                         Click="OnConfirmClick" />
                 </StackPanel>
-            </StackPanel>
+            </Grid>
         </Border>
     </Grid>
 </Window>

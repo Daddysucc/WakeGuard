@@ -299,6 +299,8 @@ public sealed partial class HeuristicAutoSleepEvaluator
             case HeuristicBaselineTracker.KeyCpu when t.CpuUsagePercent >= 3.0 && !string.IsNullOrWhiteSpace(t.TopCpuProcessName):
                 extra.Add($"mostly {FriendlyAppName(t.TopCpuProcessName)}");
                 break;
+            case HeuristicBaselineTracker.KeyNetworkDown:
+            case HeuristicBaselineTracker.KeyNetworkUp:
             case HeuristicBaselineTracker.KeyNetwork:
                 if (t.NetworkUploadKBps + t.NetworkDownloadKBps >= 1.0)
                 {
@@ -446,10 +448,11 @@ public sealed partial class HeuristicAutoSleepEvaluator
         var screenHolding = false;
         if (string.Equals(t.UserNotificationStateText, "PresentationMode", StringComparison.Ordinal))
         {
-            screen.Add($"Presentation mode is on{(fullscreen is not null ? $" ({FriendlyAppName(fullscreen)})" : string.Empty)} · " + (screenCounts
-                ? "keeps the PC awake while you present"
-                : "doesn't count while the PC is locked or the screen is off"));
-            screenHolding |= screenCounts;
+            var activePresenting = !t.IsSessionLocked;
+            screen.Add($"Presentation mode is on{(fullscreen is not null ? $" ({FriendlyAppName(fullscreen)})" : string.Empty)} · " + (activePresenting
+                ? "keeps the screen and PC awake while you present"
+                : "doesn't count while the PC is locked"));
+            screenHolding |= activePresenting;
         }
         else if (fullscreen is not null && !fullscreenIsGame && !videoFullscreen)
         {

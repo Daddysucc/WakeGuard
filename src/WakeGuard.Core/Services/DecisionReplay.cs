@@ -37,7 +37,7 @@ public sealed record ReplayReport(
 /// </summary>
 public static class DecisionReplay
 {
-    public static readonly TimeSpan DefaultPrematureWindow = TimeSpan.FromMinutes(10);
+    public static readonly TimeSpan DefaultPrematureWindow = HeuristicAutoSleepEvaluator.PrematureSleepWindow;
     /// <summary>Away this long with no hold counts as "awake while away".</summary>
     public static readonly TimeSpan AwayFor = TimeSpan.FromMinutes(10);
     /// <summary>A longer gap between ticks means WakeGuard wasn't running or the PC was really off / asleep.</summary>

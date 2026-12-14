@@ -15,17 +15,24 @@ namespace WakeGuard.App.Tests;
 
 public sealed class AvaloniaHeadlessFixture
 {
+    private static readonly object InitGate = new();
+    private static bool _initialized;
+
     public AvaloniaHeadlessFixture()
     {
-        if (Application.Current is null)
+        lock (InitGate)
         {
-            AppBuilder
-                .Configure<App>()
-                .UseHeadless(new AvaloniaHeadlessPlatformOptions
-                {
-                    UseHeadlessDrawing = true
-                })
-                .SetupWithoutStarting();
+            if (!_initialized && Application.Current is null)
+            {
+                _initialized = true;
+                AppBuilder
+                    .Configure<App>()
+                    .UseHeadless(new AvaloniaHeadlessPlatformOptions
+                    {
+                        UseHeadlessDrawing = true
+                    })
+                    .SetupWithoutStarting();
+            }
         }
     }
 
@@ -47,7 +54,13 @@ public sealed class AvaloniaHeadlessFixture
     }
 }
 
-public sealed class StartupSmokeTests(AvaloniaHeadlessFixture fx) : IClassFixture<AvaloniaHeadlessFixture>
+[CollectionDefinition("AvaloniaHeadless")]
+public sealed class AvaloniaHeadlessCollection : ICollectionFixture<AvaloniaHeadlessFixture>
+{
+}
+
+[Collection("AvaloniaHeadless")]
+public sealed class StartupSmokeTests(AvaloniaHeadlessFixture fx)
 {
     [Fact]
     public void App_And_AfterglowTheme_MaterializeAllResources_WithoutThrowing()
@@ -80,9 +93,10 @@ public sealed class StartupSmokeTests(AvaloniaHeadlessFixture fx) : IClassFixtur
             var mainWindow = new MainWindow();
             Assert.True(mainWindow.ShowInTaskbar);
             Assert.NotNull(mainWindow.Icon);
-            // The main window is the compact Afterglow-style dashboard: fixed width, sized to its content
-            Assert.False(mainWindow.CanResize);
-            Assert.Equal(SizeToContent.Height, mainWindow.SizeToContent);
+            Assert.True(mainWindow.CanResize);
+            Assert.Equal(SizeToContent.Manual, mainWindow.SizeToContent);
+            Assert.True(mainWindow.Width >= mainWindow.MinWidth && mainWindow.MinWidth >= 700);
+            Assert.True(mainWindow.Height >= mainWindow.MinHeight && mainWindow.MinHeight >= 500);
 
             mainWindow.Show();
             mainWindow.Close();

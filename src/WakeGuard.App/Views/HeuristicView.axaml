@@ -654,7 +654,13 @@
                                 </Grid>
                             </Border>
 
-                            <ListBox Grid.Row="1" Classes="data-table" ItemsSource="{Binding SignalRows}">
+                            <ListBox
+                                x:Name="SignalRowsListBox"
+                                Grid.Row="1"
+                                Classes="data-table"
+                                MaxHeight="340"
+                                ScrollViewer.VerticalScrollBarVisibility="Auto"
+                                ItemsSource="{Binding SignalRows}">
                                 <ListBox.ItemTemplate>
                                     <DataTemplate x:DataType="vm:HeuristicSignalRowViewModel">
                                         <Border
@@ -914,7 +920,12 @@
                             FontSize="12.5"
                             FontWeight="SemiBold"
                             Foreground="{DynamicResource TextPrimaryBrush}" />
-                        <ItemsControl ItemsSource="{Binding ActiveMitigations}">
+                        <ScrollViewer
+                            x:Name="ActiveMitigationsScrollViewer"
+                            MaxHeight="240"
+                            VerticalScrollBarVisibility="Auto"
+                            HorizontalScrollBarVisibility="Disabled">
+                            <ItemsControl ItemsSource="{Binding ActiveMitigations}">
                             <ItemsControl.ItemTemplate>
                                 <DataTemplate x:DataType="vm:HeuristicMitigationRowViewModel">
                                     <Border Classes="inset" Padding="12,10" Margin="0,0,0,6">
@@ -966,6 +977,7 @@
                                 </DataTemplate>
                             </ItemsControl.ItemTemplate>
                         </ItemsControl>
+                        </ScrollViewer>
                     </StackPanel>
 
                     <!-- Recent Ghost Wakes -->
@@ -976,7 +988,12 @@
                             FontSize="12.5"
                             FontWeight="SemiBold"
                             Foreground="{DynamicResource TextPrimaryBrush}" />
-                        <ItemsControl ItemsSource="{Binding RecentGhostWakes}">
+                        <ScrollViewer
+                            x:Name="RecentGhostWakesScrollViewer"
+                            MaxHeight="200"
+                            VerticalScrollBarVisibility="Auto"
+                            HorizontalScrollBarVisibility="Disabled">
+                            <ItemsControl ItemsSource="{Binding RecentGhostWakes}">
                             <ItemsControl.ItemTemplate>
                                 <DataTemplate x:DataType="models:GhostWakeIncident">
                                     <Border Classes="inset" Padding="10,8" Margin="0,0,0,4">
@@ -991,6 +1008,7 @@
                                 </DataTemplate>
                             </ItemsControl.ItemTemplate>
                         </ItemsControl>
+                        </ScrollViewer>
                     </StackPanel>
 
                     <!-- Learned From You -->
@@ -1006,7 +1024,12 @@
                             FontSize="11.5"
                             TextWrapping="Wrap"
                             Foreground="{DynamicResource TextMutedBrush}" />
-                        <ItemsControl ItemsSource="{Binding LearnedFromYou}">
+                        <ScrollViewer
+                            x:Name="LearnedFromYouScrollViewer"
+                            MaxHeight="260"
+                            VerticalScrollBarVisibility="Auto"
+                            HorizontalScrollBarVisibility="Disabled">
+                            <ItemsControl ItemsSource="{Binding LearnedFromYou}">
                             <ItemsControl.ItemTemplate>
                                 <DataTemplate x:DataType="vm:LearnedAdjustmentRowViewModel">
                                     <Border Classes="inset" Padding="10,8" Margin="0,0,0,4">
@@ -1033,6 +1056,7 @@
                                 </DataTemplate>
                             </ItemsControl.ItemTemplate>
                         </ItemsControl>
+                        </ScrollViewer>
                     </StackPanel>
                 </StackPanel>
             </Border>

@@ -91,8 +91,10 @@
                         </Border>
 
                         <ListBox
+                            x:Name="BlockersListBox"
                             Grid.Row="1"
                             Classes="data-table"
+                            ScrollViewer.VerticalScrollBarVisibility="Auto"
                             ItemsSource="{Binding FilteredEntities}"
                             SelectedItem="{Binding SelectedRow}">
                             <ListBox.ContextMenu>
@@ -375,74 +377,92 @@
                                 <Border Classes="divider" />
 
                                 <TextBlock Text="Observed Paths / Hardware Instance IDs" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondaryBrush}" />
-                                <ItemsControl ItemsSource="{Binding SelectedInstances}">
-                                    <ItemsControl.ItemTemplate>
-                                        <DataTemplate x:DataType="models:RequestEntityInstance">
-                                            <Border Classes="inset" Padding="8,6" Margin="0,0,0,4">
-                                                <StackPanel Spacing="2">
-                                                    <TextBlock Text="{Binding RawCallerName}" FontSize="11.5" Foreground="{DynamicResource TextPrimaryBrush}" TextWrapping="Wrap" />
-                                                    <TextBlock Classes="tnum" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}">
-                                                        <Run Text="Seen " />
-                                                        <Run Text="{Binding SeenCount}" />
-                                                        <Run Text="x &#x00B7; Override active: " />
-                                                        <Run Text="{Binding IsOverrideActive}" />
-                                                    </TextBlock>
-                                                </StackPanel>
-                                            </Border>
-                                        </DataTemplate>
-                                    </ItemsControl.ItemTemplate>
-                                </ItemsControl>
+                                <ScrollViewer
+                                    x:Name="BlockerInstancesScrollViewer"
+                                    MaxHeight="180"
+                                    VerticalScrollBarVisibility="Auto"
+                                    HorizontalScrollBarVisibility="Disabled">
+                                    <ItemsControl ItemsSource="{Binding SelectedInstances}">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate x:DataType="models:RequestEntityInstance">
+                                                <Border Classes="inset" Padding="8,6" Margin="0,0,0,4">
+                                                    <StackPanel Spacing="2">
+                                                        <TextBlock Text="{Binding RawCallerName}" FontSize="11.5" Foreground="{DynamicResource TextPrimaryBrush}" TextWrapping="Wrap" />
+                                                        <TextBlock Classes="tnum" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}">
+                                                            <Run Text="Seen " />
+                                                            <Run Text="{Binding SeenCount}" />
+                                                            <Run Text="x &#x00B7; Override active: " />
+                                                            <Run Text="{Binding IsOverrideActive}" />
+                                                        </TextBlock>
+                                                    </StackPanel>
+                                                </Border>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                </ScrollViewer>
 
                                 <TextBlock Text="Violation History" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondaryBrush}" />
                                 <TextBlock Text="No violations recorded yet." FontSize="11.5" Foreground="{DynamicResource TextMutedBrush}" IsVisible="{Binding HasNoViolations}" />
-                                <ItemsControl ItemsSource="{Binding SelectedViolations}">
-                                    <ItemsControl.ItemTemplate>
-                                        <DataTemplate x:DataType="vm:EntityViolationHistoryItem">
-                                            <Border Classes="inset" Padding="8,6" Margin="0,0,0,4">
-                                                <StackPanel Spacing="2">
-                                                    <TextBlock Classes="tnum" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}">
-                                                        <Run Text="{Binding TimestampText}" />
-                                                        <Run Text=" &#x00B7; " />
-                                                        <Run Text="{Binding KindText}" />
-                                                    </TextBlock>
-                                                    <TextBlock FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap">
-                                                        <Run Text="{Binding DurationText}" />
-                                                        <Run Text=" &#x00B7; Plan: " />
-                                                        <Run Text="{Binding PlanName}" />
-                                                        <Run Text=" &#x00B7; " />
-                                                        <Run Text="{Binding RequestTypes}" />
-                                                    </TextBlock>
-                                                    <TextBlock Text="{Binding Reason}" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" TextWrapping="Wrap" IsVisible="{Binding HasReason}" />
-                                                    <TextBlock Text="{Binding AudioSessionsSummary}" FontSize="11" Foreground="{DynamicResource AccentTextBrush}" TextWrapping="Wrap" IsVisible="{Binding HasAudioSummary}" />
-                                                </StackPanel>
-                                            </Border>
-                                        </DataTemplate>
-                                    </ItemsControl.ItemTemplate>
-                                </ItemsControl>
+                                <ScrollViewer
+                                    x:Name="BlockerViolationsScrollViewer"
+                                    MaxHeight="180"
+                                    VerticalScrollBarVisibility="Auto"
+                                    HorizontalScrollBarVisibility="Disabled">
+                                    <ItemsControl ItemsSource="{Binding SelectedViolations}">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate x:DataType="vm:EntityViolationHistoryItem">
+                                                <Border Classes="inset" Padding="8,6" Margin="0,0,0,4">
+                                                    <StackPanel Spacing="2">
+                                                        <TextBlock Classes="tnum" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}">
+                                                            <Run Text="{Binding TimestampText}" />
+                                                            <Run Text=" &#x00B7; " />
+                                                            <Run Text="{Binding KindText}" />
+                                                        </TextBlock>
+                                                        <TextBlock FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap">
+                                                            <Run Text="{Binding DurationText}" />
+                                                            <Run Text=" &#x00B7; Plan: " />
+                                                            <Run Text="{Binding PlanName}" />
+                                                            <Run Text=" &#x00B7; " />
+                                                            <Run Text="{Binding RequestTypes}" />
+                                                        </TextBlock>
+                                                        <TextBlock Text="{Binding Reason}" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" TextWrapping="Wrap" IsVisible="{Binding HasReason}" />
+                                                        <TextBlock Text="{Binding AudioSessionsSummary}" FontSize="11" Foreground="{DynamicResource AccentTextBrush}" TextWrapping="Wrap" IsVisible="{Binding HasAudioSummary}" />
+                                                    </StackPanel>
+                                                </Border>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                </ScrollViewer>
 
                                 <TextBlock Text="Override Change History" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondaryBrush}" />
                                 <TextBlock Text="No override changes recorded yet." FontSize="11.5" Foreground="{DynamicResource TextMutedBrush}" IsVisible="{Binding HasNoChangeLog}" />
-                                <ItemsControl ItemsSource="{Binding SelectedChangeLog}">
-                                    <ItemsControl.ItemTemplate>
-                                        <DataTemplate x:DataType="vm:EntityChangeHistoryItem">
-                                            <Border Classes="inset" Padding="8,6" Margin="0,0,0,4">
-                                                <StackPanel Spacing="2">
-                                                    <TextBlock Classes="tnum" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}">
-                                                        <Run Text="{Binding TimestampText}" />
-                                                        <Run Text=" &#x00B7; " />
-                                                        <Run Text="{Binding ActionText}" />
-                                                    </TextBlock>
-                                                    <TextBlock FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap">
-                                                        <Run Text="{Binding TransitionText}" />
-                                                        <Run Text=" (" />
-                                                        <Run Text="{Binding InitiatorText}" />
-                                                        <Run Text=")" />
-                                                    </TextBlock>
-                                                </StackPanel>
-                                            </Border>
-                                        </DataTemplate>
-                                    </ItemsControl.ItemTemplate>
-                                </ItemsControl>
+                                <ScrollViewer
+                                    x:Name="BlockerChangeLogScrollViewer"
+                                    MaxHeight="180"
+                                    VerticalScrollBarVisibility="Auto"
+                                    HorizontalScrollBarVisibility="Disabled">
+                                    <ItemsControl ItemsSource="{Binding SelectedChangeLog}">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate x:DataType="vm:EntityChangeHistoryItem">
+                                                <Border Classes="inset" Padding="8,6" Margin="0,0,0,4">
+                                                    <StackPanel Spacing="2">
+                                                        <TextBlock Classes="tnum" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}">
+                                                            <Run Text="{Binding TimestampText}" />
+                                                            <Run Text=" &#x00B7; " />
+                                                            <Run Text="{Binding ActionText}" />
+                                                        </TextBlock>
+                                                        <TextBlock FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap">
+                                                            <Run Text="{Binding TransitionText}" />
+                                                            <Run Text=" (" />
+                                                            <Run Text="{Binding InitiatorText}" />
+                                                            <Run Text=")" />
+                                                        </TextBlock>
+                                                    </StackPanel>
+                                                </Border>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                </ScrollViewer>
 
                                 <Expander
                                     Header="Technical Details"

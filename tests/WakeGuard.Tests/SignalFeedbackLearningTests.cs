@@ -89,16 +89,17 @@ public sealed class SignalFeedbackLearningTests
 
         t.RecordSignalFeedback(activity, cared: true, T0);
 
-        Assert.Equal(1.10, t.GetFeedbackMultiplier(HeuristicBaselineTracker.KeyGpu, T0), 3);
-        Assert.Equal(1.05, t.GetFeedbackMultiplier(HeuristicBaselineTracker.KeyCpu, T0), 3);
-        Assert.Equal(1.025, t.GetFeedbackMultiplier(HeuristicBaselineTracker.KeyNetwork, T0), 3);
+        // Sum-normalized blame splitting: total activity = 2.0 + 1.0 + 0.2 = 3.2 (shares sum to 1.0)
+        Assert.Equal(1.0 + 0.10 * (2.0 / 3.2), t.GetFeedbackMultiplier(HeuristicBaselineTracker.KeyGpu, T0), 3);
+        Assert.Equal(1.0 + 0.10 * (1.0 / 3.2), t.GetFeedbackMultiplier(HeuristicBaselineTracker.KeyCpu, T0), 3);
+        Assert.Equal(1.0 + 0.10 * (0.2 / 3.2), t.GetFeedbackMultiplier(HeuristicBaselineTracker.KeyNetwork, T0), 3);
         Assert.Equal(1.0, t.GetFeedbackMultiplier(HeuristicBaselineTracker.KeyDiskIo, T0), 3);
 
         t.RecordSignalFeedback(activity, cared: false, T0);
 
-        Assert.Equal(1.05, t.GetFeedbackMultiplier(HeuristicBaselineTracker.KeyGpu, T0), 3);
-        Assert.Equal(1.025, t.GetFeedbackMultiplier(HeuristicBaselineTracker.KeyCpu, T0), 3);
-        Assert.Equal(1.0125, t.GetFeedbackMultiplier(HeuristicBaselineTracker.KeyNetwork, T0), 3);
+        Assert.Equal(1.0 + 0.05 * (2.0 / 3.2), t.GetFeedbackMultiplier(HeuristicBaselineTracker.KeyGpu, T0), 3);
+        Assert.Equal(1.0 + 0.05 * (1.0 / 3.2), t.GetFeedbackMultiplier(HeuristicBaselineTracker.KeyCpu, T0), 3);
+        Assert.Equal(1.0 + 0.05 * (0.2 / 3.2), t.GetFeedbackMultiplier(HeuristicBaselineTracker.KeyNetwork, T0), 3);
     }
 
     [Fact]

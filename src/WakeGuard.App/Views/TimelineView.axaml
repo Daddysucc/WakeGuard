@@ -234,6 +234,7 @@
                             <ListBox
                                 x:Name="TimelineListBox"
                                 Classes="data-table"
+                                ScrollViewer.VerticalScrollBarVisibility="Auto"
                                 ItemsSource="{Binding FilteredEntries}"
                                 SelectedItem="{Binding SelectedEntry}"
                                 IsVisible="{Binding !HasNoEntries}">

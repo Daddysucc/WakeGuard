@@ -40,6 +40,8 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
     private readonly IGameDetectionProvider _gameDetectionProvider;
     private readonly IRemoteSessionProvider _remoteSessionProvider;
     private readonly IWebcamUsageProvider _webcamProvider;
+    private readonly IMediaTransportProvider _mediaTransportProvider;
+    private readonly ISystemHoldProvider _systemHoldProvider;
     private readonly Func<DisplayState>? _displayStateProvider;
     private int _resetBaselinesRequested;
 
@@ -74,7 +76,9 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
         IReadOnlyList<string> PlayingApps,
         double MaxPeak,
         IReadOnlyList<string> MicApps,
-        IReadOnlyList<string> WebcamApps);
+        IReadOnlyList<string> WebcamApps,
+        bool IsBluetoothAudioActive,
+        MediaTransportSnapshot MediaTransport);
 
     private readonly BackgroundRefresher _audioRefresher = new("Audio/mic/webcam");
     private readonly BackgroundRefresher _resourceRefresher = new("GPU/disk counters");
@@ -92,7 +96,7 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
     private DateTimeOffset _lastStreamingSampleUtc = DateTimeOffset.MinValue;
 
     private DateTimeOffset _lastAudioSampleUtc = DateTimeOffset.MinValue;
-    private volatile AudioCache _audioCache = new([], 0, [], []);
+    private volatile AudioCache _audioCache = new([], 0, [], [], false, MediaTransportSnapshot.Empty);
 
     private static readonly TimeSpan ResourceInterval = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan TopCpuInterval = TimeSpan.FromSeconds(30);
@@ -107,12 +111,19 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
     private volatile bool _liveUiActive;
     private DateTimeOffset _lastResourceSampleUtc = DateTimeOffset.MinValue;
     private double _cachedGpuPercent;
+    private double _cachedGpu3DPercent;
+    private double _cachedGpuComputePercent;
     private double _cachedGpuVideoDecodePercent;
+    private double _cachedGpuVideoEncodePercent;
+    private string? _cachedTopGpuProcessName;
     private bool _cachedGpuAvailable;
     private double _cachedDiskMBps;
     private bool _cachedDiskAvailable;
+    private volatile SafeIoHoldSnapshot _cachedSafeIoHold = SafeIoHoldSnapshot.Empty;
+    private int _cachedHasExternalMonitorState = -1;
+    private int _hasSampledDisplayTopology;
     private DateTimeOffset _lastTopCpuSampleUtc = DateTimeOffset.MinValue;
-    private Dictionary<int, ProcessCounters> _prevProcCpuMs = new();
+    private IReadOnlyDictionary<int, ProcessCounters> _prevProcCpuMs = new Dictionary<int, ProcessCounters>();
     private string? _cachedTopCpuProcessName;
     private readonly RequestOwnerActivitySampler _requestOwnerSampler;
     private readonly InputIdleFilter.PhysicalKeyTransitionTracker _physicalKeyTracker = new();
@@ -135,7 +146,9 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
         IGameDetectionProvider? gameDetectionProvider = null,
         IRemoteSessionProvider? remoteSessionProvider = null,
         IWebcamUsageProvider? webcamProvider = null,
-        Func<DisplayState>? displayStateProvider = null)
+        Func<DisplayState>? displayStateProvider = null,
+        IMediaTransportProvider? mediaTransportProvider = null,
+        ISystemHoldProvider? systemHoldProvider = null)
     {
         _topIoSampler = new TopIoProcessSampler(_ioAttribution);
         _requestOwnerSampler = new RequestOwnerActivitySampler(_ioAttribution);
@@ -144,6 +157,8 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
         _remoteSessionProvider = remoteSessionProvider ?? new WindowsRemoteSessionProvider();
         _webcamProvider = webcamProvider ?? new WindowsWebcamUsageProvider();
         _displayStateProvider = displayStateProvider;
+        _mediaTransportProvider = mediaTransportProvider ?? new WindowsGsmtcMediaProvider();
+        _systemHoldProvider = systemHoldProvider ?? new WindowsSystemHoldProvider();
     }
 
     /// <summary>Whether a WakeGuard window is showing live readouts, which want the GPU and disk read more often.</summary>
@@ -179,14 +194,21 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
             _hasCursorBaseline = false;
             _prevAdapterBytes.Clear();
             _prevAdapterSplit = new(StringComparer.OrdinalIgnoreCase);
-            _prevProcCpuMs = new(); // replaced, not cleared: a background top-CPU sample may be reading it
+            _prevProcCpuMs = new Dictionary<int, ProcessCounters>(); // replaced, not cleared: a background top-CPU sample may be reading it
             _cachedTopCpuProcessName = null;
             _lastTopCpuSampleUtc = DateTimeOffset.MinValue;
             _pdhDiskHasBaseline = false;
             _pdhGpuHasBaseline = false;
             _cachedDiskMBps = 0;
             _cachedGpuPercent = 0;
+            _cachedGpu3DPercent = 0;
+            _cachedGpuComputePercent = 0;
             _cachedGpuVideoDecodePercent = 0;
+            _cachedGpuVideoEncodePercent = 0;
+            _cachedTopGpuProcessName = null;
+            _cachedSafeIoHold = SafeIoHoldSnapshot.Empty;
+            Volatile.Write(ref _hasSampledDisplayTopology, 0);
+            WriteCachedHasExternalMonitor(null);
             _lastResourceSampleUtc = DateTimeOffset.MinValue;
             _xInputTracker.Reset();
             Array.Clear(_xInputSlotNextProbeUtc);
@@ -212,13 +234,16 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
         double maxPeak = 0;
         IReadOnlyList<string> micApps = [];
         IReadOnlyList<string> webcamApps = [];
+        var isBluetoothAudio = false;
+        MediaTransportSnapshot? mediaTransport = null;
         if (pollAudioPlayback)
         {
             if (nowUtc - _lastAudioSampleUtc >= TimeSpan.FromSeconds(2)
                 && _audioRefresher.TryStart(() =>
                 {
-                    var (playing, peak, mics) = SampleAudibleAudioAndMicApps();
-                    _audioCache = new AudioCache(playing, peak, mics, _webcamProvider.GetActiveWebcamApps());
+                    var (playing, peak, mics, btActive) = SampleAudibleAudioAndMicApps();
+                    var media = _mediaTransportProvider.Sample(nowUtc);
+                    _audioCache = new AudioCache(playing, peak, mics, _webcamProvider.GetActiveWebcamApps(), btActive, media);
                 }))
             {
                 _lastAudioSampleUtc = nowUtc;
@@ -229,6 +254,8 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
             maxPeak = audio.MaxPeak;
             micApps = audio.MicApps;
             webcamApps = audio.WebcamApps;
+            isBluetoothAudio = audio.IsBluetoothAudioActive;
+            mediaTransport = audio.MediaTransport;
         }
 
         var (isFullscreen, fullscreenApp, foregroundApp, qunsText, isSessionLocked) = pollFullscreen
@@ -238,11 +265,16 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
         var displayPowerState = _displayStateProvider?.Invoke() ?? DisplayState.On;
 
         double gpuPct = _cachedGpuPercent;
+        double gpu3DPct = _cachedGpu3DPercent;
+        double gpuComputePct = _cachedGpuComputePercent;
         double gpuVideoDecodePct = _cachedGpuVideoDecodePercent;
+        double gpuVideoEncodePct = _cachedGpuVideoEncodePercent;
+        string? topGpuProc = _cachedTopGpuProcessName;
         bool gpuAvail = _cachedGpuAvailable;
         double diskMBps = _cachedDiskMBps;
         bool diskAvail = _cachedDiskAvailable;
         string? topCpuProc = _cachedTopCpuProcessName;
+        SafeIoHoldSnapshot safeIoHold = _cachedSafeIoHold;
 
         if (pollSystemResources)
         {
@@ -269,11 +301,16 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
                 _cachedTopCpuProcessName = null;
             }
             gpuPct = _cachedGpuPercent;
+            gpu3DPct = _cachedGpu3DPercent;
+            gpuComputePct = _cachedGpuComputePercent;
             gpuVideoDecodePct = _cachedGpuVideoDecodePercent;
+            gpuVideoEncodePct = _cachedGpuVideoEncodePercent;
+            topGpuProc = _cachedTopGpuProcessName;
             gpuAvail = _cachedGpuAvailable;
             diskMBps = _cachedDiskMBps;
             diskAvail = _cachedDiskAvailable;
             topCpuProc = _cachedTopCpuProcessName;
+            safeIoHold = _cachedSafeIoHold;
 
             // Which app is moving the data, while disk or network is busy (downloads, uploads, sync, backups)
             if (totalNetKBps >= 100.0 || diskMBps >= 1.0)
@@ -382,7 +419,17 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
             TopDiskProcessName: pollSystemResources ? topIo.TopDiskName : null,
             TopDiskKBps: pollSystemResources ? topIo.TopDiskKBps : 0,
             NetworkUploadKBps: _lastUploadKBps,
-            NetworkDownloadKBps: _lastDownloadKBps);
+            NetworkDownloadKBps: _lastDownloadKBps,
+            HasExternalMonitor: pollSystemResources || pollFullscreen ? EnsureDisplayTopologyInitialized() : ReadCachedHasExternalMonitor(),
+            Gpu3DPercent: gpu3DPct,
+            GpuComputePercent: gpuComputePct,
+            GpuVideoEncodePercent: gpuVideoEncodePct,
+            TopGpuProcessName: topGpuProc,
+            MediaTransport: mediaTransport,
+            HasOtherActiveUserSession: remoteSession?.HasOtherActiveUserSession ?? false,
+            OtherActiveUserSessionName: remoteSession?.OtherActiveUserSessionName,
+            IsBluetoothAudioOutputActive: isBluetoothAudio,
+            SafeIoHold: safeIoHold);
     }
 
     public IReadOnlyList<string> GetNetworkAdapterNames()
@@ -800,11 +847,12 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
         return (anyConnected, idle);
     }
 
-    private (IReadOnlyList<string> PlayingApps, double MaxPeak, IReadOnlyList<string> MicApps) SampleAudibleAudioAndMicApps()
+    private (IReadOnlyList<string> PlayingApps, double MaxPeak, IReadOnlyList<string> MicApps, bool IsBluetoothAudioActive) SampleAudibleAudioAndMicApps()
     {
         IReadOnlyList<string> playNames = [];
         double maxPeak = 0;
         IReadOnlyList<string> micNames = [];
+        var isBluetoothAudio = false;
 
         try
         {
@@ -820,6 +868,7 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
             if (playing.Count > 0)
             {
                 maxPeak = playing.Max(s => (double)s.PeakLevel);
+                isBluetoothAudio = playing.Any(s => s.IsBluetoothDevice);
                 playNames = playing
                     .Select(s => s.ProcessName.Trim())
                     .Where(n => !string.IsNullOrWhiteSpace(n))
@@ -854,7 +903,7 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
             // Keep resilient if WASAPI capture enumeration fails
         }
 
-        return (playNames, maxPeak, micNames);
+        return (playNames, maxPeak, micNames, isBluetoothAudio);
     }
 
     private static (bool IsFullscreen, string? FullscreenAppName, string? ForegroundAppName, string StateText, bool IsSessionLocked) SampleFullscreenState()
@@ -1161,6 +1210,139 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
         {
             // Keep telemetry resilient if PDH counters are disabled or resetting
         }
+
+        try
+        {
+            WriteCachedHasExternalMonitor(SampleHasExternalMonitor());
+            Volatile.Write(ref _hasSampledDisplayTopology, 1);
+        }
+        catch
+        {
+            WriteCachedHasExternalMonitor(null);
+        }
+
+        try
+        {
+            _cachedSafeIoHold = _systemHoldProvider.Sample(nowUtc);
+        }
+        catch
+        {
+            _cachedSafeIoHold = SafeIoHoldSnapshot.Empty;
+        }
+    }
+
+    private bool? ReadCachedHasExternalMonitor() =>
+        Volatile.Read(ref _cachedHasExternalMonitorState) switch
+        {
+            0 => false,
+            1 => true,
+            _ => null
+        };
+
+    private void WriteCachedHasExternalMonitor(bool? value) =>
+        Volatile.Write(ref _cachedHasExternalMonitorState, value is null ? -1 : value.Value ? 1 : 0);
+
+    private bool? EnsureDisplayTopologyInitialized()
+    {
+        if (Interlocked.Exchange(ref _hasSampledDisplayTopology, 1) == 0)
+        {
+            WriteCachedHasExternalMonitor(SampleHasExternalMonitor());
+        }
+        return ReadCachedHasExternalMonitor();
+    }
+
+    /// <summary>
+    /// Queries Windows active display paths via <c>QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS)</c> to distinguish
+    /// docked/external-monitor topologies (<c>true</c>) from internal-panel-only laptops (<c>false</c>). Returns
+    /// <see langword="null"/> when zero active physical display paths exist (e.g., RDP or headless sessions).
+    /// </summary>
+    internal static bool? SampleHasExternalMonitor()
+    {
+        const uint qdcOnlyActivePaths = 0x00000002;
+        const int errorInsufficientBuffer = 122;
+        const int pathStride = 72;
+        const int modeStride = 64;
+        const int outputTechOffset = 36;
+        const int targetAvailOffset = 64;
+        const int flagsOffset = 68;
+        const int pathActiveFlag = 0x00000001;
+        const int techOther = -1;
+        const int techLvds = 6;
+        const int techDisplayPortEmbedded = 11;
+        const int techUdiEmbedded = 13;
+        const int techIndirectVirtual = 17;
+        const int techInternal = unchecked((int)0x80000000);
+
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            var pathsBuf = IntPtr.Zero;
+            var modesBuf = IntPtr.Zero;
+            try
+            {
+                if (GetDisplayConfigBufferSizes(qdcOnlyActivePaths, out var numPaths, out var numModes) != 0 || numPaths == 0)
+                {
+                    return null;
+                }
+
+                pathsBuf = Marshal.AllocHGlobal(checked((int)numPaths * pathStride));
+                modesBuf = Marshal.AllocHGlobal(checked((int)Math.Max(1u, numModes) * modeStride));
+
+                var rc = QueryDisplayConfig(qdcOnlyActivePaths, ref numPaths, pathsBuf, ref numModes, modesBuf, IntPtr.Zero);
+                if (rc == errorInsufficientBuffer)
+                {
+                    continue;
+                }
+                if (rc != 0)
+                {
+                    return null;
+                }
+
+                var physicalCount = 0;
+                var hasExternal = false;
+                for (var i = 0; i < (int)numPaths; i++)
+                {
+                    var offset = i * pathStride;
+                    var flags = Marshal.ReadInt32(pathsBuf, offset + flagsOffset);
+                    var targetAvailable = Marshal.ReadInt32(pathsBuf, offset + targetAvailOffset);
+                    if ((flags & pathActiveFlag) == 0 || targetAvailable == 0)
+                    {
+                        continue;
+                    }
+
+                    var tech = Marshal.ReadInt32(pathsBuf, offset + outputTechOffset);
+                    if (tech == techOther || tech == techIndirectVirtual)
+                    {
+                        continue;
+                    }
+
+                    physicalCount++;
+                    var isInternal = tech is techLvds or techDisplayPortEmbedded or techUdiEmbedded or techInternal;
+                    if (!isInternal)
+                    {
+                        hasExternal = true;
+                    }
+                }
+
+                return physicalCount == 0 ? null : hasExternal;
+            }
+            catch
+            {
+                return null;
+            }
+            finally
+            {
+                if (pathsBuf != IntPtr.Zero)
+                {
+                    Marshal.FreeHGlobal(pathsBuf);
+                }
+                if (modesBuf != IntPtr.Zero)
+                {
+                    Marshal.FreeHGlobal(modesBuf);
+                }
+            }
+        }
+
+        return null;
     }
 
     private string? SampleTopCpuProcessName(DateTimeOffset nowUtc, DateTimeOffset previousSampleUtc)
@@ -1170,15 +1352,14 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
             || elapsedSec > TopCpuStaleAfter.TotalSeconds
             || elapsedSec <= 0;
         var prevProcCpuMs = _prevProcCpuMs;
-        var current = new Dictionary<int, ProcessCounters>();
 
-        if (ProcessSnapshot.TryReadChecked(current))
+        if (ProcessSnapshot.TryReadCached(nowUtc, out var cachedCounters, out var cachedTree))
         {
-            _prevProcCpuMs = current;
-            return isStaleBaseline ? null : BusiestProcess(current, prevProcCpuMs, elapsedSec);
+            _prevProcCpuMs = cachedCounters;
+            return isStaleBaseline ? null : BusiestProcess(cachedCounters, prevProcCpuMs, elapsedSec, cachedTree);
         }
-        current.Clear();
 
+        var current = new Dictionary<int, ProcessCounters>();
         try
         {
             foreach (var p in Process.GetProcesses())
@@ -1214,7 +1395,7 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
         }
 
         _prevProcCpuMs = current;
-        return isStaleBaseline ? null : BusiestProcess(current, prevProcCpuMs, elapsedSec);
+        return isStaleBaseline ? null : BusiestProcess(current, prevProcCpuMs, elapsedSec, tree: null);
     }
 
     /// <summary>
@@ -1222,29 +1403,39 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
     /// <see cref="TopCpuMinMsPerSecond"/> (a rate, so it means the same at any sampling interval).
     /// </summary>
     private static string? BusiestProcess(
-        Dictionary<int, ProcessCounters> current,
-        Dictionary<int, ProcessCounters> previous,
-        double elapsedSec)
+        IReadOnlyDictionary<int, ProcessCounters> current,
+        IReadOnlyDictionary<int, ProcessCounters> previous,
+        double elapsedSec,
+        IReadOnlyDictionary<int, ProcessTreeNode>? tree)
     {
-        string? topName = null;
-        var topRate = TopCpuMinMsPerSecond;
-        foreach (var (pid, (name, cpuMs, _, _)) in current)
+        Dictionary<int, ProcessTreeNode>? ownedTree = null;
+        if (tree is null)
+        {
+            ownedTree = new Dictionary<int, ProcessTreeNode>(current.Count);
+            foreach (var (pid, c) in current)
+            {
+                ownedTree[pid] = new ProcessTreeNode(pid, c.ParentPid, c.Name);
+            }
+        }
+
+        var rateByPid = new Dictionary<int, double>();
+        foreach (var (pid, counters) in current)
         {
             if (pid <= 4
-                || string.IsNullOrWhiteSpace(name)
+                || string.IsNullOrWhiteSpace(counters.Name)
                 || !previous.TryGetValue(pid, out var prev)
-                || !string.Equals(prev.Name, name, StringComparison.OrdinalIgnoreCase))
+                || !string.Equals(prev.Name, counters.Name, StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }
-            var rate = (cpuMs - prev.CpuMs) / elapsedSec;
-            if (rate > topRate)
+            var rate = (counters.CpuMs - prev.CpuMs) / elapsedSec;
+            if (rate > 0)
             {
-                topRate = rate;
-                topName = name;
+                rateByPid[pid] = rate;
             }
         }
-        return topName;
+
+        return ParentProcessAttribution.ResolveTopWeightedProcess(rateByPid, tree ?? ownedTree!, TopCpuMinMsPerSecond);
     }
 
     private void SamplePdhDiskCounter()
@@ -1265,7 +1456,11 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
 
         if (_disposed)
         {
-            CloseQuery(ref _pdhDiskQuery, ref _pdhDiskCounter);
+            if (_mediaTransportProvider is IDisposable disposableMedia)
+        {
+            disposableMedia.Dispose();
+        }
+        CloseQuery(ref _pdhDiskQuery, ref _pdhDiskCounter);
             return;
         }
 
@@ -1344,12 +1539,16 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
                 _pdhGpuHasBaseline = true;
                 _lastGpuQueryRefreshUtc = nowUtc;
 
-                var gpuSum = ReadGpuUtilizationArray(_pdhGpuCounter, out var okGpu, out var gpuVideoDecodePct);
+                var gpu = ReadGpuUtilizationArray(_pdhGpuCounter, out var okGpu);
                 if (okGpu)
                 {
                     _cachedGpuAvailable = true;
-                    _cachedGpuPercent = Math.Clamp(gpuSum, 0.0, 100.0);
-                    _cachedGpuVideoDecodePercent = gpuVideoDecodePct;
+                    _cachedGpuPercent = Math.Clamp(gpu.TotalPercent, 0.0, 100.0);
+                    _cachedGpu3DPercent = gpu.ThreeDPercent;
+                    _cachedGpuComputePercent = gpu.ComputePercent;
+                    _cachedGpuVideoDecodePercent = gpu.VideoDecodePercent;
+                    _cachedGpuVideoEncodePercent = gpu.VideoEncodePercent;
+                    _cachedTopGpuProcessName = ResolveGpuTopOwnerName(gpu.PidUsage, nowUtc);
                 }
                 return;
             }
@@ -1373,15 +1572,27 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
 
         if (_pdhGpuCounter != IntPtr.Zero)
         {
-            var gpuSum = ReadGpuUtilizationArray(_pdhGpuCounter, out var okGpu, out var gpuVideoDecodePct);
+            var gpu = ReadGpuUtilizationArray(_pdhGpuCounter, out var okGpu);
             if (okGpu)
             {
                 _cachedGpuAvailable = true;
-                _cachedGpuPercent = Math.Clamp(gpuSum, 0.0, 100.0);
-                _cachedGpuVideoDecodePercent = gpuVideoDecodePct;
+                _cachedGpuPercent = Math.Clamp(gpu.TotalPercent, 0.0, 100.0);
+                _cachedGpu3DPercent = gpu.ThreeDPercent;
+                _cachedGpuComputePercent = gpu.ComputePercent;
+                _cachedGpuVideoDecodePercent = gpu.VideoDecodePercent;
+                _cachedGpuVideoEncodePercent = gpu.VideoEncodePercent;
+                _cachedTopGpuProcessName = ResolveGpuTopOwnerName(gpu.PidUsage, nowUtc);
             }
         }
     }
+
+    private readonly record struct GpuEngineMetrics(
+        double TotalPercent,
+        double ThreeDPercent,
+        double ComputePercent,
+        double VideoDecodePercent,
+        double VideoEncodePercent,
+        IReadOnlyDictionary<int, double>? PidUsage);
 
     private static void CloseQuery(ref IntPtr queryHandle, ref IntPtr counterHandle)
     {
@@ -1393,16 +1604,30 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
         }
     }
 
-    private static double ReadGpuUtilizationArray(IntPtr counter, out bool succeeded, out double videoDecodePercent)
+    private static string? ResolveGpuTopOwnerName(IReadOnlyDictionary<int, double>? pidUsage, DateTimeOffset nowUtc)
+    {
+        if (pidUsage is null || pidUsage.Count == 0)
+        {
+            return null;
+        }
+
+        if (!ProcessSnapshot.TryReadCached(nowUtc, out _, out var tree) || tree.Count == 0)
+        {
+            return null;
+        }
+
+        return ParentProcessAttribution.ResolveTopWeightedProcess(pidUsage, tree, minWeight: 5.0);
+    }
+
+    private static GpuEngineMetrics ReadGpuUtilizationArray(IntPtr counter, out bool succeeded)
     {
         succeeded = false;
-        videoDecodePercent = 0;
         uint bufSize = 0;
         uint itemCount = 0;
         var rc = PdhGetFormattedCounterArray(counter, PdhFmtDouble, ref bufSize, ref itemCount, IntPtr.Zero);
         if (rc != unchecked((int)0x800007D2) || bufSize == 0) // PDH_MORE_DATA
         {
-            return 0;
+            return default;
         }
 
         var buffer = Marshal.AllocHGlobal((int)bufSize);
@@ -1411,11 +1636,12 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
             rc = PdhGetFormattedCounterArray(counter, PdhFmtDouble, ref bufSize, ref itemCount, buffer);
             if (rc != 0)
             {
-                return 0;
+                return default;
             }
 
             succeeded = true;
             var engineBuckets = new Dictionary<(string Luid, string Engine), double>();
+            var pidUsage = new Dictionary<int, double>();
             var stride = Marshal.SizeOf<PDH_FMT_COUNTERVALUE_ITEM>();
 
             for (uint i = 0; i < itemCount; i++)
@@ -1437,24 +1663,54 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
                 engineBuckets[bucketKey] = engineBuckets.TryGetValue(bucketKey, out var existing)
                     ? existing + val
                     : val;
+
+                var pid = ExtractGpuPid(name);
+                if (pid > 4)
+                {
+                    pidUsage[pid] = pidUsage.TryGetValue(pid, out var prevPidVal) ? prevPidVal + val : val;
+                }
             }
 
             // Sum processes within each (adapter LUID, engine type) bucket, then take the max bucket
             // just like Windows Task Manager so concurrent 3D + Copy or iGPU + dGPU doesn't double-count.
-            videoDecodePercent = Math.Clamp(
-                engineBuckets
-                    .Where(kv => IsVideoDecodeEngine(kv.Key.Engine))
-                    .Select(kv => kv.Value)
-                    .DefaultIfEmpty(0.0)
-                    .Max(),
-                0.0,
-                100.0);
-            return engineBuckets.Count > 0 ? Math.Min(100.0, engineBuckets.Values.Max()) : 0.0;
+            double MaxBucketWhere(Func<string, bool> pred) =>
+                Math.Clamp(
+                    engineBuckets
+                        .Where(kv => pred(kv.Key.Engine))
+                        .Select(kv => kv.Value)
+                        .DefaultIfEmpty(0.0)
+                        .Max(),
+                    0.0,
+                    100.0);
+
+            return new GpuEngineMetrics(
+                TotalPercent: engineBuckets.Count > 0 ? Math.Min(100.0, engineBuckets.Values.Max()) : 0.0,
+                ThreeDPercent: MaxBucketWhere(IsThreeDEngine),
+                ComputePercent: MaxBucketWhere(IsComputeEngine),
+                VideoDecodePercent: MaxBucketWhere(IsVideoDecodeEngine),
+                VideoEncodePercent: MaxBucketWhere(IsVideoEncodeEngine),
+                PidUsage: pidUsage);
         }
         finally
         {
             Marshal.FreeHGlobal(buffer);
         }
+    }
+
+    private static int ExtractGpuPid(string instanceName)
+    {
+        var idx = instanceName.IndexOf("pid_", StringComparison.OrdinalIgnoreCase);
+        if (idx < 0)
+        {
+            return 0;
+        }
+        var start = idx + 4;
+        var end = instanceName.IndexOf('_', start);
+        if (end <= start)
+        {
+            return 0;
+        }
+        return int.TryParse(instanceName.AsSpan(start, end - start), out var pid) ? pid : 0;
     }
 
     private static (string Luid, string Engine) ExtractGpuEngineBucket(string instanceName)
@@ -1484,10 +1740,29 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
         return (luid, eng);
     }
 
+    public static bool IsThreeDEngine(string? engineName) =>
+        !string.IsNullOrWhiteSpace(engineName)
+        && (string.Equals(engineName, "3D", StringComparison.OrdinalIgnoreCase)
+            || engineName.StartsWith("3D_", StringComparison.OrdinalIgnoreCase)
+            || engineName.StartsWith("HighPriority3D", StringComparison.OrdinalIgnoreCase));
+
+    public static bool IsComputeEngine(string? engineName) =>
+        !string.IsNullOrWhiteSpace(engineName)
+        && (engineName.StartsWith("Compute", StringComparison.OrdinalIgnoreCase)
+            || engineName.StartsWith("HighPriorityCompute", StringComparison.OrdinalIgnoreCase)
+            || engineName.StartsWith("Cuda", StringComparison.OrdinalIgnoreCase));
+
     public static bool IsVideoDecodeEngine(string? engineName) =>
         !string.IsNullOrWhiteSpace(engineName)
         && (engineName.StartsWith("VideoDecode", StringComparison.OrdinalIgnoreCase)
             || engineName.StartsWith("Video Decode", StringComparison.OrdinalIgnoreCase));
+
+    public static bool IsVideoEncodeEngine(string? engineName) =>
+        !string.IsNullOrWhiteSpace(engineName)
+        && (engineName.StartsWith("VideoEncode", StringComparison.OrdinalIgnoreCase)
+            || engineName.StartsWith("Video Encode", StringComparison.OrdinalIgnoreCase)
+            || engineName.StartsWith("VideoCodec", StringComparison.OrdinalIgnoreCase)
+            || engineName.StartsWith("Video Codec", StringComparison.OrdinalIgnoreCase));
 
     public void Dispose()
     {
@@ -1504,6 +1779,10 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
             return;
         }
 
+        if (_mediaTransportProvider is IDisposable disposableMedia)
+        {
+            disposableMedia.Dispose();
+        }
         CloseQuery(ref _pdhDiskQuery, ref _pdhDiskCounter);
         CloseQuery(ref _pdhGpuQuery, ref _pdhGpuCounter);
         CloseQuery(ref _pdhGpuStagingQuery, ref _pdhGpuStagingCounter);
@@ -1607,4 +1886,16 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
 
     [DllImport("pdh.dll")]
     private static extern int PdhCloseQuery(IntPtr hQuery);
+
+    [DllImport("user32.dll")]
+    private static extern int GetDisplayConfigBufferSizes(uint flags, out uint numPathArrayElements, out uint numModeInfoArrayElements);
+
+    [DllImport("user32.dll")]
+    private static extern int QueryDisplayConfig(
+        uint flags,
+        ref uint numPathArrayElements,
+        IntPtr pathArray,
+        ref uint numModeInfoArrayElements,
+        IntPtr modeInfoArray,
+        IntPtr currentTopologyId);
 }

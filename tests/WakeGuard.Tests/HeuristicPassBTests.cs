@@ -412,19 +412,23 @@ public sealed class HeuristicPassBTests
             Assert.Equal(HeuristicPhase.BackgroundWork, r.Phase);
         }
 
-        // Job finishes cleanly while user stays >= 25m away
+        // Job finishes cleanly -> EMA decays, 50s burst bridge completes, 75s quiet confirm snaps cooldown to 2.5m
         workProvider.CpuPercent = 1.5;
         workProvider.DiskIoMBps = 0.1;
         HeuristicEvaluationResult? postJob = null;
-        for (var m = 22; m <= 24; m++)
+        for (var m = 22; m <= 26; m++)
         {
             postJob = eval.Evaluate(cfg, workProvider.Sample(12, false, false, true, true, true, [], null), T0.AddMinutes(m));
+            if (postJob.IsPostJobCooldownActive)
+            {
+                break;
+            }
         }
 
         Assert.NotNull(postJob);
         Assert.Equal(HeuristicPhase.QuietObservation, postJob!.Phase);
         Assert.True(postJob.IsPostJobCooldownActive);
-        Assert.Equal(TimeSpan.FromMinutes(7.5), postJob.QuietTarget);
+        Assert.Equal(TimeSpan.FromMinutes(HeuristicAutoSleepEvaluator.PostJobSnapCooldownMinutesAc), postJob.QuietTarget);
         Assert.Equal("Post-Job Cooldown", postJob.ActivityContextLabel);
     }
 
@@ -904,7 +908,8 @@ public sealed class HeuristicPassBTests
 
         Assert.True(tracker.GetRecord(HeuristicBaselineTracker.KeyCpu).QuietSampleMinutes >= 20.0);
         Assert.True(tracker.GetRecord(HeuristicBaselineTracker.KeyGpu).QuietSampleMinutes >= 20.0);
-        Assert.True(tracker.GetRecord(HeuristicBaselineTracker.KeyNetwork).QuietSampleMinutes >= 20.0);
+        Assert.True(tracker.GetRecord(HeuristicBaselineTracker.KeyNetworkDown).QuietSampleMinutes >= 20.0);
+        Assert.True(tracker.GetRecord(HeuristicBaselineTracker.KeyNetworkUp).QuietSampleMinutes >= 20.0);
         Assert.True(tracker.GetRecord(HeuristicBaselineTracker.KeyDiskIo).IsPruned);
         Assert.NotNull(last);
         Assert.Equal(100, last!.BaselineMaturityPercent);
@@ -1100,7 +1105,7 @@ public sealed class HeuristicPassBTests
         var cfg = new HeuristicConfig { Sensitivity = HeuristicSensitivity.Balanced };
         eval.Reset(T0);
 
-        // Active PC use (keyboard idle 5s, CPU 22%): IsLearningQuietBaselineNow is false, WorkSamples grow
+        // Attended active PC use (keyboard idle 5s, CPU 22%): IsLearningQuietBaselineNow is false, and attended load must NOT inflate unattended WorkP50
         var activeProvider = new PassBTelemetryProvider
         {
             KeyboardIdle = TimeSpan.FromSeconds(5),
@@ -1113,10 +1118,25 @@ public sealed class HeuristicPassBTests
         Assert.False(activeRes2.IsLearningQuietBaselineNow);
         var activeCpu = activeRes2.Signals.Single(s => s.SignalKey == HeuristicBaselineTracker.KeyCpu);
         Assert.Equal(0, activeCpu.QuietSampleMinutes, 2);
-        Assert.True(activeCpu.WorkSampleMinutes >= 1.0);
-        Assert.False(string.IsNullOrWhiteSpace(activeCpu.WorkAverageText));
-        Assert.False(string.IsNullOrWhiteSpace(activeCpu.EffectiveThresholdText));
-        Assert.Contains("when busy", activeCpu.ReasonText, StringComparison.Ordinal);
+        Assert.Equal(0, activeCpu.WorkSampleMinutes, 2);
+
+        // Unattended background work (>= 5m idle, CPU 22%, GPU 30%): IsLearningQuietBaselineNow stays false and unattended WorkSamples grow
+        var unattendedWorkProvider = new PassBTelemetryProvider
+        {
+            KeyboardIdle = TimeSpan.FromMinutes(10),
+            MouseIdle = TimeSpan.FromMinutes(10),
+            CpuPercent = 22.0,
+            GpuPercent = 30.0
+        };
+        eval.Evaluate(cfg, unattendedWorkProvider.Sample(12, false, false, true, true, true, [], null), T0.AddMinutes(4));
+        var workRes = eval.Evaluate(cfg, unattendedWorkProvider.Sample(12, false, false, true, true, true, [], null), T0.AddMinutes(6));
+        Assert.True(workRes.ShouldHoldSystemAwake);
+        var workCpu = workRes.Signals.Single(s => s.SignalKey == HeuristicBaselineTracker.KeyCpu);
+        Assert.Equal(0, workCpu.QuietSampleMinutes, 2);
+        Assert.True(workCpu.WorkSampleMinutes >= 1.0);
+        Assert.False(string.IsNullOrWhiteSpace(workCpu.WorkAverageText));
+        Assert.False(string.IsNullOrWhiteSpace(workCpu.EffectiveThresholdText));
+        Assert.Contains("when busy", workCpu.ReasonText, StringComparison.Ordinal);
 
         // Transition to >= 5m idle with quiet signals -> IsLearningQuietBaselineNow becomes true & quiet samples grow
         var idleProvider = new PassBTelemetryProvider
@@ -1126,8 +1146,8 @@ public sealed class HeuristicPassBTests
             CpuPercent = 2.0,
             GpuPercent = 1.0
         };
-        var idleRes1 = eval.Evaluate(cfg, idleProvider.Sample(12, false, false, true, true, true, [], null), T0.AddMinutes(5));
-        var idleRes2 = eval.Evaluate(cfg, idleProvider.Sample(12, false, false, true, true, true, [], null), T0.AddMinutes(6));
+        var idleRes1 = eval.Evaluate(cfg, idleProvider.Sample(12, false, false, true, true, true, [], null), T0.AddMinutes(7));
+        var idleRes2 = eval.Evaluate(cfg, idleProvider.Sample(12, false, false, true, true, true, [], null), T0.AddMinutes(8));
         Assert.True(idleRes1.IsLearningQuietBaselineNow);
         Assert.True(idleRes2.IsLearningQuietBaselineNow);
         Assert.True(idleRes2.Signals.Single(s => s.SignalKey == HeuristicBaselineTracker.KeyCpu).QuietSampleMinutes > 0);

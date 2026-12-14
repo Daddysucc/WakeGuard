@@ -114,6 +114,7 @@ public sealed class HeuristicSignalRowViewModel : ObservableObject
     /// <summary>CPU, GPU, Network and Disk I/O: the signals with a learned quiet floor and work highs.</summary>
     public static bool IsLearnedLoadSignal(string signalKey) =>
         signalKey is HeuristicBaselineTracker.KeyCpu or HeuristicBaselineTracker.KeyGpu
+            or HeuristicBaselineTracker.KeyNetworkDown or HeuristicBaselineTracker.KeyNetworkUp
             or HeuristicBaselineTracker.KeyNetwork or HeuristicBaselineTracker.KeyDiskIo;
 
     public static string FormatFloorEdge(string? baselineText)
@@ -152,6 +153,7 @@ public sealed class LearnedAdjustmentRowViewModel(LearnedAdjustment adjustment)
         LearnedAdjustmentKind.AppSleepPatience => "Wait before sleep",
         LearnedAdjustmentKind.AppDisplayPatience => "Wait before screen off",
         LearnedAdjustmentKind.MediaPatience => "Media",
+        LearnedAdjustmentKind.HibernateCaution => "Hibernate caution",
         _ => adjustment.Kind.ToString()
     };
 }

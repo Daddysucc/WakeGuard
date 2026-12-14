@@ -29,6 +29,16 @@ public interface IWebcamUsageProvider
     IReadOnlyList<string> GetActiveWebcamApps();
 }
 
+public interface IMediaTransportProvider
+{
+    MediaTransportSnapshot Sample(DateTimeOffset nowUtc);
+}
+
+public interface ISystemHoldProvider
+{
+    SafeIoHoldSnapshot Sample(DateTimeOffset nowUtc);
+}
+
 public interface ISystemTelemetryProvider
 {
     SystemTelemetrySnapshot Sample(

@@ -630,8 +630,29 @@ public sealed partial class WasapiAudioSessionProvider : IAudioSessionProvider
                 peak,
                 IsMuted: sessionMuted,
                 SessionVolume: sessionVol,
-                IsSystemSounds: session.IsSystemSounds));
+                IsSystemSounds: session.IsSystemSounds,
+                IsBluetoothDevice: IsBluetoothEndpoint(endpoint.InstanceId, endpoint.FriendlyName)));
         }
+    }
+
+    public static bool IsBluetoothEndpoint(string? instanceId, string? friendlyName)
+    {
+        if (!string.IsNullOrWhiteSpace(instanceId)
+            && (instanceId.Contains("BTHENUM", StringComparison.OrdinalIgnoreCase)
+                || instanceId.Contains("BTHHFENUM", StringComparison.OrdinalIgnoreCase)
+                || instanceId.Contains("BTHLE", StringComparison.OrdinalIgnoreCase)
+                || instanceId.Contains("BLUETOOTH", StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
+        if (string.IsNullOrWhiteSpace(instanceId) && !string.IsNullOrWhiteSpace(friendlyName))
+        {
+            return friendlyName.Contains("Bluetooth", StringComparison.OrdinalIgnoreCase)
+                || friendlyName.Contains("Hands-Free AG Audio", StringComparison.OrdinalIgnoreCase);
+        }
+
+        return false;
     }
 
     private static (string FriendlyName, string? InstanceId) ReadEndpointProperties(IMMDevice device, string? fallbackId)

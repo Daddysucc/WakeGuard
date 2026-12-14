@@ -996,7 +996,7 @@ public sealed class GameDetectionAndRdpTests
         }
         Assert.True(res.ShouldTriggerSleepWarning);
         Assert.Contains("Moonlight left streaming", res.GameStatusNote, StringComparison.Ordinal);
-        Assert.Equal(0, res.Signals.Single(s => s.SignalKey == HeuristicBaselineTracker.KeyNetwork).EffectiveContribution);
+        Assert.Equal(0, res.Signals.Single(s => s.SignalKey == HeuristicBaselineTracker.KeyNetworkDown).EffectiveContribution);
 
         // Another app's big download still keeps it awake
         var dl = new HeuristicAutoSleepEvaluator(new HeuristicBaselineTracker(null, T0));

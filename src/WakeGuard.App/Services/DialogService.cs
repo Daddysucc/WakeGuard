@@ -43,6 +43,11 @@ public sealed class DialogService
 
     public Window? SettingsWindow { get; set; }
 
+    /// <summary>
+    /// Optional passive in-app feedback callback (e.g. MainWindow status banner) used instead of floating popup toasts.
+    /// </summary>
+    public Action<string, bool>? PassiveNoticeSink { get; set; }
+
     public bool IsBlockUnblockConfirmationSkipped() =>
         string.Equals(_store.GetAppSetting(SkipBlockUnblockConfirmKey), "true", StringComparison.OrdinalIgnoreCase);
 
@@ -182,17 +187,16 @@ public sealed class DialogService
 
     public void ShowInfoBannerNotice(string title, string headline, string details)
     {
-        Dispatcher.UIThread.Post(() =>
+        var summary = string.IsNullOrWhiteSpace(title) ? headline : $"{title}: {headline}";
+        if (!string.IsNullOrWhiteSpace(details))
         {
-            var toast = new ToastNotificationWindow(
-                title,
-                headline,
-                details,
-                audioHint: null,
-                showOffenderActions: false,
-                autoCloseAfter: TimeSpan.FromSeconds(6));
-            toast.Show();
-        });
+            summary = $"{summary} — {details}";
+        }
+
+        if (PassiveNoticeSink is { } sink)
+        {
+            Dispatcher.UIThread.Post(() => sink(summary, false));
+        }
     }
 
     private async Task<T?> ShowDialogSafeAsync<T>(Window dialog)

@@ -1,3 +1,4 @@
+using System.Globalization;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
@@ -13,6 +14,8 @@ public partial class MainWindow : Window
 {
     private const string WindowLeftKey = "window_left";
     private const string WindowTopKey = "window_top";
+    private const string WindowWidthKey = "window_width";
+    private const string WindowHeightKey = "window_height";
 
     private readonly MainWindowViewModel _viewModel;
     private readonly WakeGuardStore _store;
@@ -127,10 +130,25 @@ public partial class MainWindow : Window
         }
     }
 
-    // The dashboard window has a fixed width and sizes to its content (as Afterglow's does); only its
-    // position is remembered.
+    // The dashboard window uses fixed manual sizing with user-resizable bounds persisted across launches.
     private void RestoreWindowBounds()
     {
+        if (double.TryParse(_store.GetAppSetting(WindowWidthKey), NumberStyles.Float, CultureInfo.InvariantCulture, out var w)
+            && double.IsFinite(w)
+            && w >= MinWidth
+            && w <= 4096)
+        {
+            Width = w;
+        }
+
+        if (double.TryParse(_store.GetAppSetting(WindowHeightKey), NumberStyles.Float, CultureInfo.InvariantCulture, out var h)
+            && double.IsFinite(h)
+            && h >= MinHeight
+            && h <= 2400)
+        {
+            Height = h;
+        }
+
         if (int.TryParse(_store.GetAppSetting(WindowLeftKey), out var left)
             && int.TryParse(_store.GetAppSetting(WindowTopKey), out var top)
             && Screens.All.Any(s =>
@@ -152,8 +170,16 @@ public partial class MainWindow : Window
         try
         {
             var now = DateTimeOffset.UtcNow;
-            _store.SetAppSetting(WindowLeftKey, Position.X.ToString(), now);
-            _store.SetAppSetting(WindowTopKey, Position.Y.ToString(), now);
+            if (double.IsFinite(Width) && Width >= MinWidth)
+            {
+                _store.SetAppSetting(WindowWidthKey, ((int)Math.Round(Width)).ToString(CultureInfo.InvariantCulture), now);
+            }
+            if (double.IsFinite(Height) && Height >= MinHeight)
+            {
+                _store.SetAppSetting(WindowHeightKey, ((int)Math.Round(Height)).ToString(CultureInfo.InvariantCulture), now);
+            }
+            _store.SetAppSetting(WindowLeftKey, Position.X.ToString(CultureInfo.InvariantCulture), now);
+            _store.SetAppSetting(WindowTopKey, Position.Y.ToString(CultureInfo.InvariantCulture), now);
         }
         catch
         {

@@ -137,7 +137,7 @@ public sealed class AppCareLearningTests
         }
 
         var disk = last!.Signals.Single(x => x.SignalKey == HeuristicBaselineTracker.KeyDiskIo);
-        var network = last.Signals.Single(x => x.SignalKey == HeuristicBaselineTracker.KeyNetwork);
+        var network = last.Signals.Single(x => x.SignalKey == HeuristicBaselineTracker.KeyNetworkDown);
         Assert.Equal(0, disk.EffectiveContribution);
         Assert.Contains("MsMpEng", disk.ReasonText);
         Assert.True(network.ActivityScore > 0, $"network was switched off: {network.ReasonText}");

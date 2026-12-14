@@ -39,6 +39,7 @@ public static class HeuristicStatusNarrator
 
     private static bool IsLoad(string key) =>
         key is HeuristicBaselineTracker.KeyCpu or HeuristicBaselineTracker.KeyGpu
+            or HeuristicBaselineTracker.KeyNetworkDown or HeuristicBaselineTracker.KeyNetworkUp
             or HeuristicBaselineTracker.KeyNetwork or HeuristicBaselineTracker.KeyDiskIo;
 
     private static string ToolTipFor(HeuristicSignalScore s)

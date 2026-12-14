@@ -94,4 +94,112 @@ public sealed class PassBTelemetryHelpersTests
         // Active packaged UWP app after boot (process-independent) -> true
         Assert.True(WindowsWebcamUsageProvider.IsActiveWebcamEntry(afterBoot, 0, boot, isNonPackaged: false, "WindowsCamera", _ => false));
     }
+
+    [Theory]
+    [InlineData("3D", true, false, false)]
+    [InlineData("HighPriority3D", true, false, false)]
+    [InlineData("Compute_0", false, true, false)]
+    [InlineData("Cuda", false, true, false)]
+    [InlineData("HighPriorityCompute", false, true, false)]
+    [InlineData("VideoEncode_0", false, false, true)]
+    [InlineData("Video Encode", false, false, true)]
+    [InlineData("VideoCodec_0", false, false, true)]
+    [InlineData("Copy", false, false, false)]
+    public void GpuEngineClassifiers_SplitThreeDComputeAndVideoEncode(
+        string engineName, bool expect3D, bool expectCompute, bool expectEncode)
+    {
+        Assert.Equal(expect3D, WindowsSystemTelemetryProvider.IsThreeDEngine(engineName));
+        Assert.Equal(expectCompute, WindowsSystemTelemetryProvider.IsComputeEngine(engineName));
+        Assert.Equal(expectEncode, WindowsSystemTelemetryProvider.IsVideoEncodeEngine(engineName));
+    }
+
+    [Fact]
+    public void NativeGsmtcAndSystemHoldProviders_AndTelemetryDiWiring_RunSafely()
+    {
+        using var gsmtc = new WindowsGsmtcMediaProvider();
+        var mediaSnap = gsmtc.Sample(DateTimeOffset.UtcNow);
+        Assert.NotNull(mediaSnap);
+
+        var holdProvider = new WindowsSystemHoldProvider();
+        var holdSnap = holdProvider.Sample(DateTimeOffset.UtcNow);
+        Assert.NotNull(holdSnap);
+
+        // Live QueryDisplayConfig helper executes cleanly without throwing (bool? on physical hosts, null if headless)
+        _ = WindowsSystemTelemetryProvider.SampleHasExternalMonitor();
+
+        var audioStub = new StubAudioSessionProvider([
+            new AudioSessionInfo(4242, "spotify", null, "ep1", "WH-1000XM5", @"BTHENUM\Dev_1", 0.5f, IsBluetoothDevice: true)
+        ]);
+        var remoteStub = new StubRemoteSessionProvider(new RemoteSessionSnapshot(
+            IsRdpSessionActive: false, null, null, 0, null,
+            HasOtherActiveUserSession: true, OtherActiveUserSessionName: "Bob"));
+        var mediaStub = new StubMediaTransportProvider(new MediaTransportSnapshot(
+            HasSession: true, MediaTransportPlaybackStatus.Playing, MediaTransportType.Music, "Spotify"));
+        var ioHoldStub = new StubSystemHoldProvider(new SafeIoHoldSnapshot(HasActivePrintSpoolerJobs: true, PrintSpoolerJobCount: 1));
+
+        using var provider = new WindowsSystemTelemetryProvider(
+            audioStub,
+            remoteSessionProvider: remoteStub,
+            mediaTransportProvider: mediaStub,
+            systemHoldProvider: ioHoldStub);
+
+        var snap = provider.Sample(
+            mouseJitterTolerancePx: 4,
+            pollXInput: false,
+            includeProcesses: false,
+            pollAudioPlayback: true,
+            pollFullscreen: false,
+            pollSystemResources: true,
+            activeExternalRequests: [],
+            activePlan: null,
+            pollRemoteSession: true);
+
+        Assert.True(snap.HasOtherActiveUserSession);
+        Assert.Equal("Bob", snap.OtherActiveUserSessionName);
+
+        // Allow background refreshers a brief moment to populate the async caches safely
+        var deadline = Environment.TickCount64 + 2000;
+        while (Environment.TickCount64 < deadline)
+        {
+            snap = provider.Sample(
+                mouseJitterTolerancePx: 4,
+                pollXInput: false,
+                includeProcesses: false,
+                pollAudioPlayback: true,
+                pollFullscreen: false,
+                pollSystemResources: true,
+                activeExternalRequests: [],
+                activePlan: null,
+                pollRemoteSession: true);
+            if (snap.IsBluetoothAudioOutputActive && snap.SafeIoHold is { HasActivePrintSpoolerJobs: true })
+            {
+                break;
+            }
+            Thread.Sleep(25);
+        }
+
+        Assert.True(snap.IsBluetoothAudioOutputActive);
+        Assert.Equal(MediaTransportPlaybackStatus.Playing, snap.MediaTransport?.PlaybackStatus);
+        Assert.True(snap.SafeIoHold?.HasActivePrintSpoolerJobs);
+    }
+
+    private sealed class StubAudioSessionProvider(IReadOnlyList<AudioSessionInfo> render) : WakeGuard.Core.Interop.IAudioSessionProvider
+    {
+        public IReadOnlyList<AudioSessionInfo> GetActiveRenderSessions() => render;
+    }
+
+    private sealed class StubRemoteSessionProvider(RemoteSessionSnapshot snap) : IRemoteSessionProvider
+    {
+        public RemoteSessionSnapshot Sample() => snap;
+    }
+
+    private sealed class StubMediaTransportProvider(MediaTransportSnapshot snap) : IMediaTransportProvider
+    {
+        public MediaTransportSnapshot Sample(DateTimeOffset nowUtc) => snap;
+    }
+
+    private sealed class StubSystemHoldProvider(SafeIoHoldSnapshot snap) : ISystemHoldProvider
+    {
+        public SafeIoHoldSnapshot Sample(DateTimeOffset nowUtc) => snap;
+    }
 }

@@ -52,12 +52,13 @@ internal sealed class TopIoProcessSampler(IoAttribution attribution)
         var elapsedSec = _previousUtc == DateTimeOffset.MinValue ? 0 : (nowUtc - _previousUtc).TotalSeconds;
         var connected = NetworkConnectionOwners.Snapshot(nowUtc);
         var current = new Dictionary<int, (string Name, ulong ReadWrite, ulong Other)>();
+        IReadOnlyDictionary<int, ProcessTreeNode>? tree = null;
         var samples = new List<ProcessIoSample>();
 
-        // One kernel snapshot of every process; asking each one in turn is the fallback
-        var snapshot = new Dictionary<int, ProcessCounters>();
-        if (ProcessSnapshot.TryReadChecked(snapshot))
+        // One shared kernel snapshot of every process; asking each one in turn is the fallback
+        if (ProcessSnapshot.TryReadCached(nowUtc, out var snapshot, out var cachedTree))
         {
+            tree = cachedTree;
             foreach (var (pid, counters) in snapshot)
             {
                 current[pid] = (counters.Name, counters.ReadWrite, counters.Other);
@@ -96,7 +97,8 @@ internal sealed class TopIoProcessSampler(IoAttribution attribution)
 
         _previous = current;
         _previousUtc = nowUtc;
-        _result = samples.Count > 0 ? attribution.Attribute(samples, diskKBps) : Empty;
+        var rolledSamples = tree is { Count: > 0 } ? ParentProcessAttribution.RollupIoSamples(samples, tree) : samples;
+        _result = rolledSamples.Count > 0 ? attribution.Attribute(rolledSamples, diskKBps) : Empty;
     }
 
     /// <summary>Readings further apart than this (the PC was quiet or asleep in between) start afresh.</summary>

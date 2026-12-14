@@ -8,7 +8,10 @@
     Title="Add Manual Power Request Override"
     Icon="avares://WakeGuard.App/Assets/WakeGuard.ico"
     Width="510"
-    SizeToContent="Height"
+    Height="420"
+    MinWidth="460"
+    MinHeight="360"
+    SizeToContent="Manual"
     WindowStartupLocation="CenterOwner"
     CanResize="False"
     ShowInTaskbar="False"
@@ -40,61 +43,65 @@
         </Border>
 
         <Border Grid.Row="1" Classes="card" CornerRadius="0" BorderThickness="0" Padding="18">
-            <StackPanel Spacing="12">
-                <StackPanel Spacing="4">
-                    <TextBlock Text="Caller Type" Classes="control-label" />
-                    <ComboBox x:Name="CallerTypeCombo" SelectedIndex="0" MinWidth="180">
-                        <ComboBoxItem Content="PROCESS" Tag="Process" />
-                        <ComboBoxItem Content="SERVICE" Tag="Service" />
-                        <ComboBoxItem Content="DRIVER" Tag="Driver" />
-                    </ComboBox>
-                </StackPanel>
+            <Grid RowDefinitions="*,Auto" RowSpacing="12">
+                <ScrollViewer Grid.Row="0" VerticalScrollBarVisibility="Auto">
+                    <StackPanel Spacing="12">
+                        <StackPanel Spacing="4">
+                            <TextBlock Text="Caller Type" Classes="control-label" />
+                            <ComboBox x:Name="CallerTypeCombo" SelectedIndex="0" MinWidth="180">
+                                <ComboBoxItem Content="PROCESS" Tag="Process" />
+                                <ComboBoxItem Content="SERVICE" Tag="Service" />
+                                <ComboBoxItem Content="DRIVER" Tag="Driver" />
+                            </ComboBox>
+                        </StackPanel>
 
-                <StackPanel Spacing="4">
-                    <TextBlock
-                        Text="Exact Caller Name (e.g., app.exe or full Driver string with Hardware ID)"
-                        Classes="control-label"
-                        TextWrapping="Wrap" />
-                    <TextBox x:Name="CallerNameBox" />
-                </StackPanel>
+                        <StackPanel Spacing="4">
+                            <TextBlock
+                                Text="Exact Caller Name (e.g., app.exe or full Driver string with Hardware ID)"
+                                Classes="control-label"
+                                TextWrapping="Wrap" />
+                            <TextBox x:Name="CallerNameBox" />
+                        </StackPanel>
 
-                <StackPanel Spacing="6">
-                    <TextBlock Text="Request Types to Override" Classes="control-label" />
-                    <WrapPanel Orientation="Horizontal">
-                        <CheckBox x:Name="DisplayCheck" Content="DISPLAY" Margin="0,0,16,6" />
-                        <CheckBox x:Name="SystemCheck" Content="SYSTEM" IsChecked="True" Margin="0,0,16,6" />
-                        <CheckBox x:Name="AwayModeCheck" Content="AWAYMODE" Margin="0,0,16,6" />
-                        <CheckBox x:Name="ExecutionCheck" Content="EXECUTION" Margin="0,0,16,6" />
-                    </WrapPanel>
-                </StackPanel>
+                        <StackPanel Spacing="6">
+                            <TextBlock Text="Request Types to Override" Classes="control-label" />
+                            <WrapPanel Orientation="Horizontal">
+                                <CheckBox x:Name="DisplayCheck" Content="DISPLAY" Margin="0,0,16,6" />
+                                <CheckBox x:Name="SystemCheck" Content="SYSTEM" IsChecked="True" Margin="0,0,16,6" />
+                                <CheckBox x:Name="AwayModeCheck" Content="AWAYMODE" Margin="0,0,16,6" />
+                                <CheckBox x:Name="ExecutionCheck" Content="EXECUTION" Margin="0,0,16,6" />
+                            </WrapPanel>
+                        </StackPanel>
 
-                <StackPanel Spacing="4">
-                    <TextBlock Text="Optional Note" Classes="control-label" />
-                    <TextBox
-                        x:Name="NoteBox"
-                        AcceptsReturn="True"
-                        Height="68"
-                        TextWrapping="Wrap"
-                        VerticalContentAlignment="Top" />
-                </StackPanel>
+                        <StackPanel Spacing="4">
+                            <TextBlock Text="Optional Note" Classes="control-label" />
+                            <TextBox
+                                x:Name="NoteBox"
+                                AcceptsReturn="True"
+                                Height="68"
+                                TextWrapping="Wrap"
+                                VerticalContentAlignment="Top" />
+                        </StackPanel>
 
-                <Border
-                    x:Name="ValidationBanner"
-                    Padding="10,7"
-                    CornerRadius="6"
-                    Background="{DynamicResource StatusBadBgBrush}"
-                    BorderBrush="{DynamicResource StatusBadBrush}"
-                    BorderThickness="1"
-                    IsVisible="False">
-                    <TextBlock
-                        x:Name="ValidationText"
-                        FontSize="12"
-                        Foreground="{DynamicResource DangerTextBrush}"
-                        TextWrapping="Wrap" />
-                </Border>
+                        <Border
+                            x:Name="ValidationBanner"
+                            Padding="10,7"
+                            CornerRadius="6"
+                            Background="{DynamicResource StatusBadBgBrush}"
+                            BorderBrush="{DynamicResource StatusBadBrush}"
+                            BorderThickness="1"
+                            IsVisible="False">
+                            <TextBlock
+                                x:Name="ValidationText"
+                                FontSize="12"
+                                Foreground="{DynamicResource DangerTextBrush}"
+                                TextWrapping="Wrap" />
+                        </Border>
+                    </StackPanel>
+                </ScrollViewer>
 
                 <StackPanel
-                    Margin="0,4,0,0"
+                    Grid.Row="1"
                     Orientation="Horizontal"
                     HorizontalAlignment="Right"
                     Spacing="8">
@@ -111,7 +118,7 @@
                         MinWidth="115"
                         Click="OnAddClick" />
                 </StackPanel>
-            </StackPanel>
+            </Grid>
         </Border>
     </Grid>
 </Window>

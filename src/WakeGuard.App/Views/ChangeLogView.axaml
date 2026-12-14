@@ -65,8 +65,10 @@
                         </Border>
 
                         <ListBox
+                            x:Name="ChangeLogListBox"
                             Grid.Row="1"
                             Classes="data-table"
+                            ScrollViewer.VerticalScrollBarVisibility="Auto"
                             ItemsSource="{Binding ChangeLogEntries}"
                             SelectedItem="{Binding SelectedChangeLogEntry}">
                             <ListBox.ItemTemplate>

@@ -13,6 +13,7 @@
     Height="700"
     MinWidth="740"
     MinHeight="560"
+    SizeToContent="Manual"
     WindowStartupLocation="CenterOwner"
     ExtendClientAreaToDecorationsHint="True"
     ExtendClientAreaTitleBarHeightHint="0"

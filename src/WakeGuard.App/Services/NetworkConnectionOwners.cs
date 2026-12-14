@@ -14,37 +14,57 @@ internal static partial class NetworkConnectionOwners
     private static readonly TimeSpan CacheFor = TimeSpan.FromSeconds(5);
     private static readonly object Gate = new();
     private static IReadOnlySet<int> _cached = new HashSet<int>();
+    private static (bool Active, string? Label) _cachedInboundServer;
     private static DateTimeOffset _cachedAtUtc = DateTimeOffset.MinValue;
 
     public static IReadOnlySet<int> Snapshot(DateTimeOffset nowUtc)
     {
         lock (Gate)
         {
-            if (nowUtc - _cachedAtUtc >= CacheFor || nowUtc < _cachedAtUtc)
-            {
-                var pids = new HashSet<int>();
-                try
-                {
-                    AddTcp(pids, AfInet);
-                    AddTcp(pids, AfInet6);
-                    AddUdp(pids, AfInet);
-                    AddUdp(pids, AfInet6);
-                }
-                catch
-                {
-                    // Tables unavailable: no process counts as connected, so nothing is attributed to the network
-                }
-                pids.Remove(0);
-                pids.Remove(4);
-                _cached = pids;
-                _cachedAtUtc = nowUtc;
-            }
+            EnsureFreshLocked(nowUtc);
             return _cached;
         }
     }
 
-    private static void AddTcp(HashSet<int> pids, int family)
+    public static (bool Active, string? Label) GetInboundServerSession(DateTimeOffset nowUtc)
     {
+        lock (Gate)
+        {
+            EnsureFreshLocked(nowUtc);
+            return _cachedInboundServer;
+        }
+    }
+
+    private static void EnsureFreshLocked(DateTimeOffset nowUtc)
+    {
+        if (nowUtc - _cachedAtUtc < CacheFor && nowUtc >= _cachedAtUtc)
+        {
+            return;
+        }
+
+        var pids = new HashSet<int>();
+        string? inboundLabel = null;
+        try
+        {
+            AddTcp(pids, AfInet, ref inboundLabel);
+            AddTcp(pids, AfInet6, ref inboundLabel);
+            AddUdp(pids, AfInet);
+            AddUdp(pids, AfInet6);
+        }
+        catch
+        {
+            // Tables unavailable: no process counts as connected, so nothing is attributed to the network
+        }
+        pids.Remove(0);
+        pids.Remove(4);
+        _cached = pids;
+        _cachedInboundServer = (inboundLabel is not null, inboundLabel);
+        _cachedAtUtc = nowUtc;
+    }
+
+    private static void AddTcp(HashSet<int> pids, int family, ref string? inboundLabel)
+    {
+        string? foundLabel = null;
         WithTable(family, isTcp: true, (table, count) =>
         {
             for (var i = 0; i < count; i++)
@@ -58,6 +78,7 @@ internal static partial class NetworkConnectionOwners
                     if (state == TcpStateEstablished && !IsLoopbackOrAnyV4(remote))
                     {
                         pids.Add(Marshal.ReadInt32(row + 20));
+                        foundLabel ??= ClassifyInboundServerPort(ReadPortHostOrder(row + 8));
                     }
                 }
                 else
@@ -68,11 +89,28 @@ internal static partial class NetworkConnectionOwners
                     if (state == TcpStateEstablished && !IsLoopbackOrAnyV6(row + 24))
                     {
                         pids.Add(Marshal.ReadInt32(row + 52));
+                        foundLabel ??= ClassifyInboundServerPort(ReadPortHostOrder(row + 20));
                     }
                 }
             }
         });
+        inboundLabel ??= foundLabel;
     }
+
+    private static int ReadPortHostOrder(IntPtr ptr)
+    {
+        var raw = Marshal.ReadInt32(ptr);
+        return ((raw & 0xFF) << 8) | ((raw >> 8) & 0xFF);
+    }
+
+    private static string? ClassifyInboundServerPort(int localPort) => localPort switch
+    {
+        445 => "SMB (port 445)",
+        32400 => "Plex media server (port 32400)",
+        8096 => "Jellyfin/Emby media server (port 8096)",
+        8920 => "Jellyfin/Emby HTTPS (port 8920)",
+        _ => null
+    };
 
     private static void AddUdp(HashSet<int> pids, int family)
     {

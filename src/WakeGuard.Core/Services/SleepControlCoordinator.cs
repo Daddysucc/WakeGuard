@@ -1428,6 +1428,7 @@ public sealed class SleepControlCoordinator : IDisposable
         var wantBlockDisplay = eval.ShouldHoldSystemAwake && eval.Phase switch
         {
             HeuristicPhase.ActiveUse => eval.HoldOrQuietReason.StartsWith("active game", StringComparison.Ordinal)
+                                        || eval.HoldOrQuietReason.StartsWith("presentation mode active", StringComparison.Ordinal)
                                         || eval.HoldOrQuietReason.StartsWith("fullscreen app or video", StringComparison.Ordinal)
                                         || eval.HoldOrQuietReason.StartsWith("video playback", StringComparison.Ordinal)
                                         || eval.HoldOrQuietReason.StartsWith("active Remote Desktop (RDP)", StringComparison.Ordinal)

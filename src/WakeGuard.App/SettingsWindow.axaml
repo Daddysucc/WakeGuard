@@ -14,6 +14,7 @@
     Height="800"
     MinWidth="1000"
     MinHeight="620"
+    SizeToContent="Manual"
     ExtendClientAreaToDecorationsHint="True"
     ExtendClientAreaTitleBarHeightHint="0"
     WindowDecorations="BorderOnly"

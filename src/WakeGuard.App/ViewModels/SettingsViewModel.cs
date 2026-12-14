@@ -227,7 +227,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     [ObservableProperty] private string _graceBufferSecondsText = "60";
     [ObservableProperty] private string _snapshotRetentionDaysText = "14";
     [ObservableProperty] private bool _minimizeToTray = true;
-    [ObservableProperty] private bool _toastNotificationsEnabled = true;
+    [ObservableProperty] private bool _toastNotificationsEnabled;
+    [ObservableProperty] private bool _preSleepCountdownPopupEnabled;
     [ObservableProperty] private bool _skipBlockUnblockConfirmation;
     [ObservableProperty] private AppThemePreference _selectedTheme = AppThemePreference.System;
     [ObservableProperty] private string _gameAllowlistText = string.Empty;
@@ -475,9 +476,16 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     partial void OnToastNotificationsEnabledChanged(bool value)
     {
         if (_isSuppressingSettingSaves) return;
-        SaveLoggedAppSetting("toast_notifications_enabled", "App › Toast notifications", value ? "true" : "false", DateTimeOffset.UtcNow);
+        SaveLoggedAppSetting(NotificationPolicy.ToastNotificationsEnabledKey, "App › Toast notifications", value ? "true" : "false", DateTimeOffset.UtcNow);
         _monitoring.ReloadRuntimeSettings();
         _showFeedback($"In-app alert toast popups {(value ? "enabled" : "disabled")}.", false);
+    }
+
+    partial void OnPreSleepCountdownPopupEnabledChanged(bool value)
+    {
+        if (_isSuppressingSettingSaves) return;
+        SaveLoggedAppSetting(NotificationPolicy.PreSleepCountdownPopupEnabledKey, "App › Pre-sleep countdown popup", value ? "true" : "false", DateTimeOffset.UtcNow);
+        _showFeedback($"Optional pre-sleep countdown popup {(value ? "enabled" : "disabled")}.", false);
     }
 
     partial void OnSkipBlockUnblockConfirmationChanged(bool value)
@@ -598,7 +606,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             GraceBufferSecondsText = _store.GetAppSetting("grace_buffer_seconds") ?? "60";
             SnapshotRetentionDaysText = _store.GetAppSetting("snapshot_retention_days") ?? "14";
             MinimizeToTray = !string.Equals(_store.GetAppSetting("minimize_to_tray"), "false", StringComparison.OrdinalIgnoreCase);
-            ToastNotificationsEnabled = !string.Equals(_store.GetAppSetting("toast_notifications_enabled"), "false", StringComparison.OrdinalIgnoreCase);
+            ToastNotificationsEnabled = NotificationPolicy.IsToastNotificationsEnabled(_store);
+            PreSleepCountdownPopupEnabled = NotificationPolicy.IsPreSleepCountdownPopupEnabled(_store);
             SkipBlockUnblockConfirmation = string.Equals(_store.GetAppSetting(DialogService.SkipBlockUnblockConfirmKey), "true", StringComparison.OrdinalIgnoreCase);
             SelectedTheme = _configStore.LoadThemePreference();
             GameAllowlistText = string.Join(", ", _sleepControl.Settings.GameFilters?.Allowlist ?? []);

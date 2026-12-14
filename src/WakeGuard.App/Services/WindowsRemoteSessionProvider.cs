@@ -13,6 +13,7 @@ public sealed class WindowsRemoteSessionProvider : IRemoteSessionProvider
 {
     private const int SmRemoteSession = 0x1000;
     private const int WtsActive = 0;
+    private const int WtsUserName = 5;
     private const int WtsClientName = 10;
     private const int WtsClientProtocolType = 16;
     private const ushort RdpProtocolType = 2;
@@ -38,8 +39,11 @@ public sealed class WindowsRemoteSessionProvider : IRemoteSessionProvider
         try
         {
             var currentSessionIsRemote = GetSystemMetrics(SmRemoteSession) != 0;
+            var currentSessionId = ProcessIdToSessionId(Environment.ProcessId, out var sid) ? sid : -1;
             var activeRdpCount = 0;
             string? clientName = null;
+            var hasOtherActiveUser = false;
+            string? otherActiveUserName = null;
 
             var pSessions = IntPtr.Zero;
             try
@@ -55,13 +59,22 @@ public sealed class WindowsRemoteSessionProvider : IRemoteSessionProvider
                             continue;
                         }
 
+                        var sessionUser = TryGetSessionString(info.SessionID, WtsUserName);
+                        if (info.SessionID != currentSessionId
+                            && info.SessionID > 0
+                            && !string.IsNullOrWhiteSpace(sessionUser))
+                        {
+                            hasOtherActiveUser = true;
+                            otherActiveUserName ??= sessionUser;
+                        }
+
                         if (!TryGetSessionProtocol(info.SessionID, out var protocol) || protocol != RdpProtocolType)
                         {
                             continue;
                         }
 
                         activeRdpCount++;
-                        clientName ??= TryGetSessionClientName(info.SessionID);
+                        clientName ??= TryGetSessionString(info.SessionID, WtsClientName);
                     }
                 }
             }
@@ -73,13 +86,17 @@ public sealed class WindowsRemoteSessionProvider : IRemoteSessionProvider
                 }
             }
 
-            if (currentSessionIsRemote || activeRdpCount > 0)
+            if (currentSessionIsRemote || activeRdpCount > 0 || hasOtherActiveUser)
             {
+                var isRdp = currentSessionIsRemote || activeRdpCount > 0;
                 return new RemoteSessionSnapshot(
-                    IsRdpSessionActive: true,
-                    SessionProtocol: "RDP",
+                    IsRdpSessionActive: isRdp,
+                    SessionProtocol: isRdp ? "RDP" : null,
                     ClientName: clientName,
-                    ActiveRdpSessionCount: Math.Max(1, activeRdpCount));
+                    ActiveRdpSessionCount: isRdp ? Math.Max(1, activeRdpCount) : 0,
+                    StreamingHost: null,
+                    HasOtherActiveUserSession: hasOtherActiveUser,
+                    OtherActiveUserSessionName: otherActiveUserName);
             }
         }
         catch
@@ -115,12 +132,12 @@ public sealed class WindowsRemoteSessionProvider : IRemoteSessionProvider
         return false;
     }
 
-    private static string? TryGetSessionClientName(int sessionId)
+    private static string? TryGetSessionString(int sessionId, int wtsInfoClass)
     {
         var pBuf = IntPtr.Zero;
         try
         {
-            if (WTSQuerySessionInformation(IntPtr.Zero, sessionId, WtsClientName, out pBuf, out var bytes)
+            if (WTSQuerySessionInformation(IntPtr.Zero, sessionId, wtsInfoClass, out pBuf, out var bytes)
                 && pBuf != IntPtr.Zero
                 && bytes > 0)
             {
@@ -138,6 +155,9 @@ public sealed class WindowsRemoteSessionProvider : IRemoteSessionProvider
 
         return null;
     }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool ProcessIdToSessionId(int dwProcessId, out int pSessionId);
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     private struct WTS_SESSION_INFO

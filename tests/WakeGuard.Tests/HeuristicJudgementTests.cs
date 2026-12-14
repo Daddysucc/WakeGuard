@@ -101,9 +101,10 @@ public sealed class HeuristicJudgementTests
     {
         var cfg = new HeuristicConfig { Sensitivity = HeuristicSensitivity.Balanced };
         var (eval, tracker, now) = WarmedUp(cfg);
+        eval.Reset(now);
 
         // A sync agent trickling just above the quiet threshold all night: chatter, not work
-        var chatter = tracker.ComputeEffectiveThreshold(HeuristicBaselineTracker.KeyNetwork, 2.5) * 1.8;
+        var chatter = tracker.ComputeEffectiveThreshold(HeuristicBaselineTracker.KeyNetworkDown, 2.5) * 1.8;
         var slept = false;
         for (var i = 1; i <= 240 && !slept; i++)
         {
@@ -112,7 +113,7 @@ public sealed class HeuristicJudgementTests
         }
 
         Assert.True(slept);
-        Assert.True(tracker.GetRecord(HeuristicBaselineTracker.KeyNetwork).IsPruned);
+        Assert.True(tracker.GetRecord(HeuristicBaselineTracker.KeyNetworkDown).IsPruned);
     }
 
     [Fact]
@@ -120,14 +121,15 @@ public sealed class HeuristicJudgementTests
     {
         var cfg = new HeuristicConfig { Sensitivity = HeuristicSensitivity.Balanced };
         var (eval, tracker, now) = WarmedUp(cfg);
+        eval.Reset(now);
 
-        var threshold = tracker.ComputeEffectiveThreshold(HeuristicBaselineTracker.KeyNetwork, 2.5);
+        var threshold = tracker.ComputeEffectiveThreshold(HeuristicBaselineTracker.KeyNetworkDown, 2.5);
         for (var i = 1; i <= 120; i++)
         {
             now += Tick;
             eval.Evaluate(cfg, Snapshot(TimeSpan.FromMinutes(60 + i / 2.0), net: threshold * 1.8), now);
         }
-        Assert.True(tracker.GetRecord(HeuristicBaselineTracker.KeyNetwork).IsPruned);
+        Assert.True(tracker.GetRecord(HeuristicBaselineTracker.KeyNetworkDown).IsPruned);
 
         HeuristicEvaluationResult? last = null;
         for (var i = 1; i <= 20; i++)
@@ -137,7 +139,7 @@ public sealed class HeuristicJudgementTests
         }
 
         Assert.Equal(HeuristicPhase.BackgroundWork, last!.Phase);
-        Assert.Contains(last.Signals, s => s.SignalKey == HeuristicBaselineTracker.KeyNetwork && s.IsRelativeSurge);
+        Assert.Contains(last.Signals, s => s.SignalKey == HeuristicBaselineTracker.KeyNetworkDown && s.IsRelativeSurge);
     }
 
     private static readonly ExternalRequestInfo ExportRequest = new(

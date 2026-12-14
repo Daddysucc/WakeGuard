@@ -54,7 +54,7 @@ public sealed class MonitoringService : IDisposable
     private int _pollIntervalSeconds = 30;
     private volatile bool _liveUiActive;
     private DateTimeOffset _lastPollUtc = DateTimeOffset.MinValue;
-    private bool _toastNotificationsEnabled = true;
+    private bool _toastNotificationsEnabled;
 
     private Task? _loopTask;
     private IReadOnlyList<ParsedPowerOverride> _cachedOverrides = [];
@@ -109,10 +109,7 @@ public sealed class MonitoringService : IDisposable
         var pollSec = ParseClampedInt(_store.GetAppSetting("poll_interval_seconds"), 30, 5, 300);
         var graceSec = ParseClampedInt(_store.GetAppSetting("grace_buffer_seconds"), 60, 0, 600);
         var retentionDays = ParseClampedInt(_store.GetAppSetting("snapshot_retention_days"), 14, 1, 365);
-        _toastNotificationsEnabled = !string.Equals(
-            _store.GetAppSetting("toast_notifications_enabled"),
-            "false",
-            StringComparison.OrdinalIgnoreCase);
+        _toastNotificationsEnabled = NotificationPolicy.IsToastNotificationsEnabled(_store);
 
         _pollIntervalSeconds = pollSec;
         if (_loopTimer is { } timer)
