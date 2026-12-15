@@ -25,6 +25,7 @@ public sealed partial class WindowsHardwareProfileProvider : IHardwareProfilePro
     private const uint D3d12FeatureArchitecture1 = 16u;
 
     private static readonly TimeSpan WmiQueryTimeout = TimeSpan.FromSeconds(3);
+    private static readonly TimeSpan GpuQueryTimeout = TimeSpan.FromSeconds(3);
     private static readonly Guid IidIdxgifactory1 = new("770aae78-f26f-4dba-a829-253c83d1b387");
     private static readonly Guid IidId3d12Device = new("189819f1-1db6-4b57-be54-1821339b85f7");
 
@@ -412,10 +413,44 @@ public sealed partial class WindowsHardwareProfileProvider : IHardwareProfilePro
 
     internal static (string PrimaryGpuName, bool HasDiscreteGpu) ReadGpuInfo()
     {
-        var adapters = EnumerateDxgiAdapters();
+        var adapters = EnumerateDxgiAdaptersWithTimeout();
         var hasDiscrete = GpuArchitectureClassifier.HasDiscreteGpu(adapters);
         var primaryName = GpuArchitectureClassifier.SelectPrimaryGpuName(adapters, ReadFallbackGpuNameFromRegistry());
         return (primaryName, hasDiscrete);
+    }
+
+    private static List<GpuAdapterFacts> EnumerateDxgiAdaptersWithTimeout()
+    {
+        List<GpuAdapterFacts>? result = null;
+        var completed = false;
+        try
+        {
+            var worker = new Thread(() =>
+            {
+                result = EnumerateDxgiAdapters();
+                Volatile.Write(ref completed, true);
+            })
+            {
+                IsBackground = true,
+                Name = "WakeGuard-GpuProbe"
+            };
+            if (OperatingSystem.IsWindows())
+            {
+                worker.SetApartmentState(ApartmentState.MTA);
+            }
+            worker.Start();
+
+            if (worker.Join(GpuQueryTimeout) && Volatile.Read(ref completed) && result is not null)
+            {
+                return result;
+            }
+        }
+        catch
+        {
+            // Fail closed on restricted/headless environments
+        }
+
+        return [];
     }
 
     private static unsafe List<GpuAdapterFacts> EnumerateDxgiAdapters()

@@ -35,7 +35,7 @@ jobs:
         run: dotnet build WakeGuard.sln --configuration Release
 
       - name: Run tests
-        run: dotnet test WakeGuard.sln --configuration Release --no-build --verbosity minimal --logger "trx;LogFilePrefix=results" --results-directory TestResults
+        run: dotnet test WakeGuard.sln --configuration Release --no-build --verbosity minimal --blame-hang-dump-type none --blame-hang-timeout 45s --logger "trx;LogFilePrefix=results" --results-directory TestResults
 
       # Job logs need admin rights to read; annotations don't, so failures are readable from the run's summary
       - name: Report failed tests
@@ -50,6 +50,17 @@ jobs:
               $text = "$($r.Output.ErrorInfo.Message)`n$($r.Output.ErrorInfo.StackTrace)"
               $msg = $text -replace '%', '%25' -replace "`r", '' -replace "`n", '%0A'
               Write-Output "::error title=$($r.testName)::$msg"
+            }
+          }
+          Get-ChildItem TestResults -Filter *Sequence*.xml -Recurse | ForEach-Object {
+            [xml]$seq = Get-Content $_.FullName -Raw
+            $tests = @($seq.SelectNodes('//Test'))
+            $active = @($tests | Where-Object { $_.GetAttribute('Completed') -ne 'true' } | ForEach-Object { $_.GetAttribute('Name') })
+            if ($active.Count -eq 0 -and $tests.Count -gt 0) {
+              $active = @($tests[-1].GetAttribute('Name'))
+            }
+            if ($active.Count -gt 0) {
+              Write-Output "::error title=Hung tests ($($_.Name))::$($active -join ', ')"
             }
           }
 
