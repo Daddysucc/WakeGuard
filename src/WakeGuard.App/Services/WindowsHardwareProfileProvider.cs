@@ -24,6 +24,7 @@ public sealed partial class WindowsHardwareProfileProvider : IHardwareProfilePro
     private const uint D3d12FeatureArchitecture = 0u;
     private const uint D3d12FeatureArchitecture1 = 16u;
 
+    private static readonly TimeSpan WmiQueryTimeout = TimeSpan.FromSeconds(3);
     private static readonly Guid IidIdxgifactory1 = new("770aae78-f26f-4dba-a829-253c83d1b387");
     private static readonly Guid IidId3d12Device = new("189819f1-1db6-4b57-be54-1821339b85f7");
 
@@ -82,6 +83,50 @@ public sealed partial class WindowsHardwareProfileProvider : IHardwareProfilePro
 
     internal static (IReadOnlyList<int>? ChassisTypes, int? PcSystemType, int? OsProductType) ReadWmiPlatformFacts()
     {
+        IReadOnlyList<int>? chassisTypes = null;
+        int? pcSystemType = null;
+        int? osProductType = null;
+        var completed = false;
+
+        try
+        {
+            // WbemScripting.SWbemLocator is ThreadingModel=Apartment (STA); isolating it on its own STA thread
+            // prevents COM from deadlocking against an unpumped STA UI/test thread when called from an MTA thread.
+            var worker = new Thread(() =>
+            {
+                (chassisTypes, pcSystemType, osProductType) = ReadWmiPlatformFactsCore();
+                Volatile.Write(ref completed, true);
+            })
+            {
+                IsBackground = true,
+                Name = "WakeGuard-WmiProbe"
+            };
+            if (OperatingSystem.IsWindows())
+            {
+                worker.SetApartmentState(ApartmentState.STA);
+            }
+            worker.Start();
+
+            if (!worker.Join(WmiQueryTimeout) || !Volatile.Read(ref completed))
+            {
+                chassisTypes = null;
+                pcSystemType = null;
+                osProductType = null;
+            }
+        }
+        catch
+        {
+            chassisTypes = null;
+            pcSystemType = null;
+            osProductType = null;
+        }
+
+        osProductType ??= ReadOsProductTypeFromRegistry();
+        return (chassisTypes, pcSystemType, osProductType);
+    }
+
+    private static (IReadOnlyList<int>? ChassisTypes, int? PcSystemType, int? OsProductType) ReadWmiPlatformFactsCore()
+    {
         List<int>? chassisTypes = null;
         int? pcSystemType = null;
         int? osProductType = null;
@@ -122,7 +167,6 @@ public sealed partial class WindowsHardwareProfileProvider : IHardwareProfilePro
             ReleaseCom(locator);
         }
 
-        osProductType ??= ReadOsProductTypeFromRegistry();
         return (chassisTypes, pcSystemType, osProductType);
     }
 

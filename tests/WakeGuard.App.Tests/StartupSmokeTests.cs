@@ -447,6 +447,16 @@ public sealed class StartupSmokeTests(AvaloniaHeadlessFixture fx)
         Assert.Contains(runner.ExecutedCommands, c => c.Arguments.Any(a => string.Equals(a, "/delete", StringComparison.OrdinalIgnoreCase)));
     }
 
+    [Fact]
+    public async Task WindowsHardwareProfileProvider_ReadWmiPlatformFacts_DoesNotDeadlockFromMtaThreadUnderAvaloniaHeadless()
+    {
+        _ = fx.App;
+
+        var facts = await Task.Run(() => WindowsHardwareProfileProvider.ReadWmiPlatformFacts())
+            .WaitAsync(TimeSpan.FromSeconds(8));
+        Assert.Contains(facts.OsProductType, new int?[] { 1, 2, 3 });
+    }
+
     private sealed class StubProcessRunner(params ProcessResult[] responses) : IProcessRunner
     {
         private readonly Queue<ProcessResult> _queue = new(responses);
