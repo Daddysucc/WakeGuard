@@ -42,7 +42,9 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
     private readonly IWebcamUsageProvider _webcamProvider;
     private readonly IMediaTransportProvider _mediaTransportProvider;
     private readonly ISystemHoldProvider _systemHoldProvider;
+    private readonly IHumanPresenceProvider _humanPresenceProvider;
     private readonly Func<DisplayState>? _displayStateProvider;
+    private readonly Func<bool?>? _lidClosedProvider;
     private int _resetBaselinesRequested;
 
     private ulong _prevIdleTime;
@@ -78,7 +80,9 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
         IReadOnlyList<string> MicApps,
         IReadOnlyList<string> WebcamApps,
         bool IsBluetoothAudioActive,
-        MediaTransportSnapshot MediaTransport);
+        bool IsBluetoothHeadsetConnected,
+        MediaTransportSnapshot MediaTransport,
+        HumanPresenceSnapshot HumanPresence);
 
     private readonly BackgroundRefresher _audioRefresher = new("Audio/mic/webcam");
     private readonly BackgroundRefresher _resourceRefresher = new("GPU/disk counters");
@@ -96,7 +100,7 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
     private DateTimeOffset _lastStreamingSampleUtc = DateTimeOffset.MinValue;
 
     private DateTimeOffset _lastAudioSampleUtc = DateTimeOffset.MinValue;
-    private volatile AudioCache _audioCache = new([], 0, [], [], false, MediaTransportSnapshot.Empty);
+    private volatile AudioCache _audioCache = new([], 0, [], [], false, false, MediaTransportSnapshot.Empty, HumanPresenceSnapshot.Unavailable);
 
     private static readonly TimeSpan ResourceInterval = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan TopCpuInterval = TimeSpan.FromSeconds(30);
@@ -116,9 +120,9 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
     private double _cachedGpuVideoDecodePercent;
     private double _cachedGpuVideoEncodePercent;
     private string? _cachedTopGpuProcessName;
-    private bool _cachedGpuAvailable;
+    private volatile bool _cachedGpuAvailable;
     private double _cachedDiskMBps;
-    private bool _cachedDiskAvailable;
+    private volatile bool _cachedDiskAvailable;
     private volatile SafeIoHoldSnapshot _cachedSafeIoHold = SafeIoHoldSnapshot.Empty;
     private int _cachedHasExternalMonitorState = -1;
     private int _hasSampledDisplayTopology;
@@ -139,6 +143,12 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
     private IntPtr _pdhGpuStagingCounter = IntPtr.Zero;
     private DateTimeOffset _lastGpuQueryRefreshUtc = DateTimeOffset.MinValue;
     private bool _pdhGpuHasBaseline;
+    private IntPtr _pdhThermalQuery = IntPtr.Zero;
+    private IntPtr _pdhThermalCounter = IntPtr.Zero;
+    private bool _pdhThermalInitialized;
+    private int _shouldProbeThermal;
+    private long _lastThermalSampleUtcTicks = DateTimeOffset.MinValue.Ticks;
+    private long _cachedThermalBits = BitConverter.DoubleToInt64Bits(double.NaN);
     private bool _disposed;
 
     public WindowsSystemTelemetryProvider(
@@ -148,7 +158,9 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
         IWebcamUsageProvider? webcamProvider = null,
         Func<DisplayState>? displayStateProvider = null,
         IMediaTransportProvider? mediaTransportProvider = null,
-        ISystemHoldProvider? systemHoldProvider = null)
+        ISystemHoldProvider? systemHoldProvider = null,
+        IHumanPresenceProvider? humanPresenceProvider = null,
+        Func<bool?>? lidClosedProvider = null)
     {
         _topIoSampler = new TopIoProcessSampler(_ioAttribution);
         _requestOwnerSampler = new RequestOwnerActivitySampler(_ioAttribution);
@@ -159,6 +171,8 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
         _displayStateProvider = displayStateProvider;
         _mediaTransportProvider = mediaTransportProvider ?? new WindowsGsmtcMediaProvider();
         _systemHoldProvider = systemHoldProvider ?? new WindowsSystemHoldProvider();
+        _humanPresenceProvider = humanPresenceProvider ?? new WindowsHumanPresenceSensorProvider();
+        _lidClosedProvider = lidClosedProvider;
     }
 
     /// <summary>Whether a WakeGuard window is showing live readouts, which want the GPU and disk read more often.</summary>
@@ -235,15 +249,19 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
         IReadOnlyList<string> micApps = [];
         IReadOnlyList<string> webcamApps = [];
         var isBluetoothAudio = false;
+        var isBluetoothHeadsetConnected = false;
         MediaTransportSnapshot? mediaTransport = null;
+        HumanPresenceSnapshot? humanPresence = null;
         if (pollAudioPlayback)
         {
             if (nowUtc - _lastAudioSampleUtc >= TimeSpan.FromSeconds(2)
                 && _audioRefresher.TryStart(() =>
                 {
                     var (playing, peak, mics, btActive) = SampleAudibleAudioAndMicApps();
+                    var btConnected = btActive || _audioProvider.HasConnectedBluetoothAudioEndpoint();
                     var media = _mediaTransportProvider.Sample(nowUtc);
-                    _audioCache = new AudioCache(playing, peak, mics, _webcamProvider.GetActiveWebcamApps(), btActive, media);
+                    var hpd = _humanPresenceProvider.Sample(nowUtc);
+                    _audioCache = new AudioCache(playing, peak, mics, _webcamProvider.GetActiveWebcamApps(), btActive, btConnected, media, hpd);
                 }))
             {
                 _lastAudioSampleUtc = nowUtc;
@@ -255,7 +273,9 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
             micApps = audio.MicApps;
             webcamApps = audio.WebcamApps;
             isBluetoothAudio = audio.IsBluetoothAudioActive;
+            isBluetoothHeadsetConnected = audio.IsBluetoothHeadsetConnected;
             mediaTransport = audio.MediaTransport;
+            humanPresence = audio.HumanPresence;
         }
 
         var (isFullscreen, fullscreenApp, foregroundApp, qunsText, isSessionLocked) = pollFullscreen
@@ -369,6 +389,27 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
             remoteSession = _remoteSessionProvider.Sample() with { StreamingHost = _streamingSampler.ActiveHost };
         }
 
+        var lidClosed = _lidClosedProvider?.Invoke();
+        var shouldProbeThermal = hasBattery && isOnBattery && lidClosed == true;
+        Volatile.Write(ref _shouldProbeThermal, shouldProbeThermal ? 1 : 0);
+        double? thermalCelsius;
+        if (!shouldProbeThermal)
+        {
+            WriteCachedThermalCelsius(null);
+            thermalCelsius = null;
+        }
+        else
+        {
+            var lastThermalTicks = Volatile.Read(ref _lastThermalSampleUtcTicks);
+            if ((lastThermalTicks == DateTimeOffset.MinValue.Ticks
+                    || nowUtc.Ticks - lastThermalTicks >= ResourceInterval.Ticks)
+                && _resourceRefresher.TryStart(() => SampleSystemResources(nowUtc)))
+            {
+                _lastResourceSampleUtc = nowUtc;
+            }
+            thermalCelsius = ReadCachedThermalCelsius();
+        }
+
         var topIo = _topIoSampler.Result;
         return new SystemTelemetrySnapshot(
             SampledUtc: nowUtc,
@@ -429,7 +470,11 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
             HasOtherActiveUserSession: remoteSession?.HasOtherActiveUserSession ?? false,
             OtherActiveUserSessionName: remoteSession?.OtherActiveUserSessionName,
             IsBluetoothAudioOutputActive: isBluetoothAudio,
-            SafeIoHold: safeIoHold);
+            SafeIoHold: safeIoHold,
+            HumanPresence: humanPresence,
+            IsLidClosed: lidClosed,
+            IsBluetoothHeadsetConnected: isBluetoothHeadsetConnected,
+            ThermalCelsius: thermalCelsius);
     }
 
     public IReadOnlyList<string> GetNetworkAdapterNames()
@@ -727,22 +772,25 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
             || label.Contains("PANGP", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static (bool HasBattery, bool IsOnBattery, int BatteryPercent) SampleBattery()
+    internal static int? NormalizeWin32BatteryPercent(byte rawPercent) =>
+        rawPercent <= 100 ? rawPercent : null;
+
+    private static (bool HasBattery, bool IsOnBattery, int? BatteryPercent) SampleBattery()
     {
         if (!GetSystemPowerStatus(out var status))
         {
-            return (false, false, 0);
+            return (false, false, null);
         }
 
         // 128 = no system battery; 255 = unknown
         var hasBattery = (status.BatteryFlag & 128) == 0 && status.BatteryFlag != 255;
         if (!hasBattery)
         {
-            return (false, false, 0);
+            return (false, false, null);
         }
 
         var onBattery = status.ACLineStatus == 0;
-        var pct = status.BatteryLifePercent <= 100 ? status.BatteryLifePercent : 100;
+        var pct = NormalizeWin32BatteryPercent(status.BatteryLifePercent);
         return (true, onBattery, pct);
     }
 
@@ -1229,6 +1277,22 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
         {
             _cachedSafeIoHold = SafeIoHoldSnapshot.Empty;
         }
+
+        try
+        {
+            if (Volatile.Read(ref _shouldProbeThermal) != 0)
+            {
+                SampleThermalCelsius(nowUtc);
+            }
+            else
+            {
+                WriteCachedThermalCelsius(null);
+            }
+        }
+        catch
+        {
+            // Keep telemetry resilient if thermal PDH counters are unavailable
+        }
     }
 
     private bool? ReadCachedHasExternalMonitor() =>
@@ -1258,6 +1322,12 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
     /// </summary>
     internal static bool? SampleHasExternalMonitor()
     {
+        var topo = SampleDisplayTopology();
+        return topo.ActiveDisplayCount == 0 ? null : topo.HasExternalMonitor;
+    }
+
+    internal static (int ActiveDisplayCount, bool HasExternalMonitor, bool HasInternalPanel, bool HasTvOrAvrDisplay) SampleDisplayTopology()
+    {
         const uint qdcOnlyActivePaths = 0x00000002;
         const int errorInsufficientBuffer = 122;
         const int pathStride = 72;
@@ -1268,6 +1338,9 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
         const int pathActiveFlag = 0x00000001;
         const int techOther = -1;
         const int techLvds = 6;
+        const int techComposite = 2;
+        const int techSvideo = 1;
+        const int techComponent = 3;
         const int techDisplayPortEmbedded = 11;
         const int techUdiEmbedded = 13;
         const int techIndirectVirtual = 17;
@@ -1281,7 +1354,7 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
             {
                 if (GetDisplayConfigBufferSizes(qdcOnlyActivePaths, out var numPaths, out var numModes) != 0 || numPaths == 0)
                 {
-                    return null;
+                    return (0, false, false, false);
                 }
 
                 pathsBuf = Marshal.AllocHGlobal(checked((int)numPaths * pathStride));
@@ -1294,11 +1367,13 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
                 }
                 if (rc != 0)
                 {
-                    return null;
+                    return (0, false, false, false);
                 }
 
                 var physicalCount = 0;
                 var hasExternal = false;
+                var hasInternal = false;
+                var hasTvOrAvr = false;
                 for (var i = 0; i < (int)numPaths; i++)
                 {
                     var offset = i * pathStride;
@@ -1317,17 +1392,25 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
 
                     physicalCount++;
                     var isInternal = tech is techLvds or techDisplayPortEmbedded or techUdiEmbedded or techInternal;
-                    if (!isInternal)
+                    if (isInternal)
+                    {
+                        hasInternal = true;
+                    }
+                    else
                     {
                         hasExternal = true;
+                        if (tech is techComposite or techSvideo or techComponent)
+                        {
+                            hasTvOrAvr = true;
+                        }
                     }
                 }
 
-                return physicalCount == 0 ? null : hasExternal;
+                return (physicalCount, hasExternal, hasInternal, hasTvOrAvr && !hasInternal);
             }
             catch
             {
-                return null;
+                return (0, false, false, false);
             }
             finally
             {
@@ -1342,7 +1425,7 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
             }
         }
 
-        return null;
+        return (0, false, false, false);
     }
 
     private string? SampleTopCpuProcessName(DateTimeOffset nowUtc, DateTimeOffset previousSampleUtc)
@@ -1460,12 +1543,17 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
         {
             disposableMedia.Dispose();
         }
+        if (_humanPresenceProvider is IDisposable disposableHpd)
+        {
+            disposableHpd.Dispose();
+        }
         CloseQuery(ref _pdhDiskQuery, ref _pdhDiskCounter);
             return;
         }
 
         if (_pdhDiskQuery == IntPtr.Zero || PdhCollectQueryData(_pdhDiskQuery) != 0)
         {
+            _cachedDiskAvailable = false;
             return;
         }
 
@@ -1475,14 +1563,34 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
             return;
         }
 
-        if (_pdhDiskCounter != IntPtr.Zero
-            && PdhGetFormattedCounterValue(_pdhDiskCounter, PdhFmtDouble, out _, out var diskVal) == 0
-            && diskVal.CStatus == 0)
+        if (_pdhDiskCounter == IntPtr.Zero)
         {
-            _cachedDiskAvailable = true;
-            _cachedDiskMBps = Math.Max(0.0, diskVal.DoubleValue / 1048576.0);
-            _topIoSampler.ObserveDiskRate(_cachedDiskMBps, DateTimeOffset.UtcNow);
+            _cachedDiskAvailable = false;
+            return;
         }
+
+        var fmtRc = PdhGetFormattedCounterValue(_pdhDiskCounter, PdhFmtDouble, out _, out var diskVal);
+        var (avail, mbps) = InterpretDiskCounterSample(true, fmtRc, diskVal.CStatus, diskVal.DoubleValue, _cachedDiskMBps);
+        _cachedDiskAvailable = avail;
+        if (avail)
+        {
+            _cachedDiskMBps = mbps;
+            _topIoSampler.ObserveDiskRate(mbps, DateTimeOffset.UtcNow);
+        }
+    }
+
+    internal static (bool Available, double MBps) InterpretDiskCounterSample(
+        bool collectOk,
+        int formatStatus,
+        uint cStatus,
+        double bytesPerSec,
+        double previousMBps)
+    {
+        if (!collectOk || formatStatus != 0 || cStatus != 0 || !double.IsFinite(bytesPerSec))
+        {
+            return (false, previousMBps);
+        }
+        return (true, Math.Max(0.0, bytesPerSec / 1048576.0));
     }
 
     private void SamplePdhGpuWildcardCounters(DateTimeOffset nowUtc)
@@ -1772,6 +1880,15 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
         }
 
         _disposed = true;
+        if (_mediaTransportProvider is IDisposable disposableMedia)
+        {
+            disposableMedia.Dispose();
+        }
+        if (_humanPresenceProvider is IDisposable disposableHpd)
+        {
+            disposableHpd.Dispose();
+        }
+
         if (_resourceRefresher.IsBusy)
         {
             // A PDH collect is still running on these handles; closing them under it is unsafe, and the
@@ -1779,13 +1896,102 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
             return;
         }
 
-        if (_mediaTransportProvider is IDisposable disposableMedia)
-        {
-            disposableMedia.Dispose();
-        }
         CloseQuery(ref _pdhDiskQuery, ref _pdhDiskCounter);
         CloseQuery(ref _pdhGpuQuery, ref _pdhGpuCounter);
         CloseQuery(ref _pdhGpuStagingQuery, ref _pdhGpuStagingCounter);
+        CloseQuery(ref _pdhThermalQuery, ref _pdhThermalCounter);
+    }
+
+    private double? ReadCachedThermalCelsius()
+    {
+        var v = BitConverter.Int64BitsToDouble(Volatile.Read(ref _cachedThermalBits));
+        return double.IsNaN(v) ? null : v;
+    }
+
+    private void WriteCachedThermalCelsius(double? value)
+    {
+        Volatile.Write(ref _cachedThermalBits, BitConverter.DoubleToInt64Bits(value ?? double.NaN));
+    }
+
+    private void SampleThermalCelsius(DateTimeOffset nowUtc)
+    {
+        if (_disposed || Volatile.Read(ref _shouldProbeThermal) == 0)
+        {
+            WriteCachedThermalCelsius(null);
+            return;
+        }
+
+        var lastTicks = Volatile.Read(ref _lastThermalSampleUtcTicks);
+        if (lastTicks != DateTimeOffset.MinValue.Ticks
+            && nowUtc.Ticks - lastTicks < ResourceInterval.Ticks)
+        {
+            return;
+        }
+        Volatile.Write(ref _lastThermalSampleUtcTicks, nowUtc.Ticks);
+
+        try
+        {
+            if (!_pdhThermalInitialized)
+            {
+                _pdhThermalInitialized = true;
+                if (PdhOpenQuery(null, IntPtr.Zero, out _pdhThermalQuery) == 0)
+                {
+                    _ = PdhAddEnglishCounter(_pdhThermalQuery, @"\Thermal Zone Information(*)\Temperature", IntPtr.Zero, out _pdhThermalCounter);
+                }
+            }
+
+            if (_pdhThermalQuery == IntPtr.Zero || _pdhThermalCounter == IntPtr.Zero || PdhCollectQueryData(_pdhThermalQuery) != 0)
+            {
+                return;
+            }
+
+            uint bufSize = 0;
+            uint itemCount = 0;
+            var rc = PdhGetFormattedCounterArray(_pdhThermalCounter, PdhFmtDouble, ref bufSize, ref itemCount, IntPtr.Zero);
+            if (rc != unchecked((int)0x800007D2) || bufSize == 0)
+            {
+                return;
+            }
+
+            var buffer = Marshal.AllocHGlobal((int)bufSize);
+            try
+            {
+                if (PdhGetFormattedCounterArray(_pdhThermalCounter, PdhFmtDouble, ref bufSize, ref itemCount, buffer) != 0)
+                {
+                    return;
+                }
+
+                var stride = Marshal.SizeOf<PDH_FMT_COUNTERVALUE_ITEM>();
+                double? maxCelsius = null;
+                for (uint i = 0; i < itemCount; i++)
+                {
+                    var item = Marshal.PtrToStructure<PDH_FMT_COUNTERVALUE_ITEM>(IntPtr.Add(buffer, (int)(i * stride)));
+                    if (item.FmtValue.CStatus != 0)
+                    {
+                        continue;
+                    }
+                    var rawK = item.FmtValue.DoubleValue;
+                    if (!double.IsFinite(rawK) || rawK < 250.0 || rawK > 420.0)
+                    {
+                        continue;
+                    }
+                    var celsius = Math.Round(rawK - 273.15, 1);
+                    if (!maxCelsius.HasValue || celsius > maxCelsius.Value)
+                    {
+                        maxCelsius = celsius;
+                    }
+                }
+                WriteCachedThermalCelsius(Volatile.Read(ref _shouldProbeThermal) != 0 ? maxCelsius : null);
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buffer);
+            }
+        }
+        catch
+        {
+            // Keep previous thermal cache cleanly unless probing was disabled
+        }
     }
 
     /// <summary>

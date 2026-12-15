@@ -4,6 +4,11 @@ using WakeGuard.Core.Models;
 
 namespace WakeGuard.Core.Services;
 
+public sealed record ReplayDecisionTrace(
+    DateTimeOffset AtUtc,
+    HeuristicPhase Phase,
+    string DecisionReason);
+
 /// <summary>How a run of Heuristic over a decision log went, beside what really happened when it was recorded.</summary>
 public sealed record ReplayReport(
     TimeSpan Covered,
@@ -15,7 +20,11 @@ public sealed record ReplayReport(
     int LoggedSleeps,
     int LoggedPrematureSleeps,
     int LoggedCancels,
-    IReadOnlyList<DateTimeOffset> SleepTimesUtc)
+    IReadOnlyList<DateTimeOffset> SleepTimesUtc,
+    IReadOnlyList<ReplayDecisionTrace>? DecisionReasons = null,
+    int EmergencyHibernates = 0,
+    HeuristicBaselineState? FinalBaselineState = null,
+    double MaxCompositeWorkScore = 0)
 {
     public string Format()
     {
@@ -23,6 +32,10 @@ public sealed record ReplayReport(
         sb.AppendLine(CultureInfo.InvariantCulture, $"Replayed {Covered.TotalHours:F1}h ({Ticks} ticks).");
         sb.AppendLine(CultureInfo.InvariantCulture, $"Replay:   {Sleeps} sleeps, {PrematureSleeps} premature (you came back soon after), {AwakeWhileAwayMinutes:F0} min awake while you were away with nothing holding it, {AsleepMinutes:F0} min asleep.");
         sb.AppendLine(CultureInfo.InvariantCulture, $"Recorded: {LoggedSleeps} sleeps, {LoggedPrematureSleeps} premature, {LoggedCancels} countdowns cancelled or delayed.");
+        if (DecisionReasons is { Count: > 0 })
+        {
+            sb.AppendLine(CultureInfo.InvariantCulture, $"Decisions: {DecisionReasons.Count} transitions; last={DecisionReasons[^1].DecisionReason}");
+        }
         return sb.ToString();
     }
 }
@@ -49,14 +62,16 @@ public static class DecisionReplay
         IEnumerable<DecisionLogEntry> entries,
         HeuristicConfig config,
         HeuristicBaselineState? startingState = null,
-        TimeSpan? prematureWindow = null)
+        TimeSpan? prematureWindow = null,
+        bool isModernStandbyS0ix = false)
     {
         var window = prematureWindow ?? DefaultPrematureWindow;
         HeuristicAutoSleepEvaluator? eval = null;
         DateTimeOffset? first = null, prev = null;
-        int ticks = 0, sleeps = 0, premature = 0, loggedSleeps = 0, loggedPremature = 0, loggedCancels = 0;
-        double awakeAway = 0, asleep = 0;
+        int ticks = 0, sleeps = 0, premature = 0, loggedSleeps = 0, loggedPremature = 0, loggedCancels = 0, emergencyHibernates = 0;
+        double awakeAway = 0, asleep = 0, maxCompositeScore = 0;
         var sleepTimes = new List<DateTimeOffset>();
+        var decisionTraces = new List<ReplayDecisionTrace>();
         DateTimeOffset? simSleptAt = null;
         DateTimeOffset? loggedSleptAt = null, loggedWokeAt = null;
 
@@ -129,15 +144,31 @@ public static class DecisionReplay
                 dt = TimeSpan.Zero;
             }
 
-            var r = eval.Evaluate(config, snap, at);
+            var r = eval.Evaluate(config, snap, at, isModernStandbyS0ix);
             ticks++;
+            maxCompositeScore = Math.Max(maxCompositeScore, r.CompositeWorkScore);
+            if (!string.IsNullOrWhiteSpace(r.DecisionReason)
+                && (decisionTraces.Count == 0
+                    || decisionTraces[^1].Phase != r.Phase
+                    || !string.Equals(decisionTraces[^1].DecisionReason, r.DecisionReason, StringComparison.Ordinal)))
+            {
+                decisionTraces.Add(new ReplayDecisionTrace(at, r.Phase, r.DecisionReason));
+            }
+            if (r.ShouldTurnOffDisplays)
+            {
+                eval.MarkDisplayTurnedOff(at);
+            }
             if (snap.RawLastInputIdle >= AwayFor && !r.ShouldHoldSystemAwake)
             {
                 awakeAway += dt.TotalMinutes;
             }
             if (r.Phase == HeuristicPhase.PreSleepCountdown)
             {
-                eval.NoteSleepExecuted(at);
+                if (r.IsEmergencyHibernateActive)
+                {
+                    emergencyHibernates++;
+                }
+                eval.NoteSleepExecuted(at, hibernated: r.IsEmergencyHibernateActive);
                 sleeps++;
                 sleepTimes.Add(at);
                 simSleptAt = at;
@@ -146,6 +177,7 @@ public static class DecisionReplay
 
         return new ReplayReport(
             first is { } f && prev is { } l ? l - f : TimeSpan.Zero,
-            ticks, sleeps, premature, awakeAway, asleep, loggedSleeps, loggedPremature, loggedCancels, sleepTimes);
+            ticks, sleeps, premature, awakeAway, asleep, loggedSleeps, loggedPremature, loggedCancels, sleepTimes,
+            decisionTraces, emergencyHibernates, eval?.Tracker.State, maxCompositeScore);
     }
 }

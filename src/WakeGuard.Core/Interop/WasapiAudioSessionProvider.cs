@@ -9,6 +9,8 @@ public interface IAudioSessionProvider
     IReadOnlyList<AudioSessionInfo> GetActiveRenderSessions();
 
     IReadOnlyList<AudioSessionInfo> GetActiveCaptureSessions() => [];
+
+    bool HasConnectedBluetoothAudioEndpoint() => false;
 }
 
 /// <summary>
@@ -57,6 +59,21 @@ public sealed partial class WasapiAudioSessionProvider : IAudioSessionProvider
 
     public IReadOnlyList<AudioSessionInfo> GetActiveCaptureSessions() =>
         EnumerateActiveSessions(ECapture);
+
+    public bool HasConnectedBluetoothAudioEndpoint()
+    {
+        lock (Gate)
+        {
+            foreach (var endpoint in Endpoints.Values)
+            {
+                if (IsBluetoothEndpoint(endpoint.InstanceId, endpoint.FriendlyName))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
 
     /// <summary>
     /// What's kept per audio device between samples: listing devices and their sessions is the costly part of a

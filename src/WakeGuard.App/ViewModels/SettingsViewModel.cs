@@ -211,9 +211,19 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             new(AppThemePreference.Dark, "Dark")
         ];
         SelectedTheme = _configStore.LoadThemePreference();
+
+        ArchetypeChoices =
+        [
+            new(MachineArchetype.Auto, "Auto (Use Detected)"),
+            new(MachineArchetype.DesktopGamingWorkstation, "Desktop / Gaming Workstation"),
+            new(MachineArchetype.ModernStandbyLaptop, "Modern Standby Laptop"),
+            new(MachineArchetype.HtpcHomeServer, "HTPC / Home Server")
+        ];
+        _selectedArchetypeOverride = _sleepControl.Settings.ArchetypeOverride;
     }
 
     public IReadOnlyList<EnumChoice<AppThemePreference>> ThemeChoices { get; }
+    public IReadOnlyList<EnumChoice<MachineArchetype>> ArchetypeChoices { get; }
     public ObservableCollection<ChangeLogRowViewModel> ChangeLogEntries { get; } = [];
 
     [ObservableProperty] private ChangeLogRowViewModel? _selectedChangeLogEntry;
@@ -231,7 +241,20 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     [ObservableProperty] private bool _preSleepCountdownPopupEnabled;
     [ObservableProperty] private bool _skipBlockUnblockConfirmation;
     [ObservableProperty] private AppThemePreference _selectedTheme = AppThemePreference.System;
+    [ObservableProperty] private MachineArchetype _selectedArchetypeOverride = MachineArchetype.Auto;
     [ObservableProperty] private string _gameAllowlistText = string.Empty;
+
+    public string DetectedArchetypeDescription
+    {
+        get
+        {
+            var detectedLabel = MachineArchetypeDetector.FormatLabel(_sleepControl.DetectedArchetype == MachineArchetype.Auto
+                ? _sleepControl.EffectiveArchetype
+                : _sleepControl.DetectedArchetype);
+            var standbyLabel = _sleepControl.IsModernStandbyS0ix ? "Modern Standby S0ix" : "Classic S3";
+            return $"Detected automatically at startup: {detectedLabel} ({standbyLabel}). Override only if you prefer a different starting preset.";
+        }
+    }
     [ObservableProperty] private string _gameIgnoreListText = string.Empty;
 
     // Task Scheduler state
@@ -509,6 +532,15 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         _showFeedback($"Theme switched to {value}.", false);
     }
 
+    partial void OnSelectedArchetypeOverrideChanged(MachineArchetype value)
+    {
+        if (_isSuppressingSettingSaves) return;
+        _sleepControl.SetArchetypeOverride(value);
+        OnPropertyChanged(nameof(DetectedArchetypeDescription));
+        ReloadChangeLog();
+        _showFeedback($"Machine profile set to {MachineArchetypeDetector.FormatLabel(value)}.", false);
+    }
+
     [RelayCommand]
     private void ApplyGameLists()
     {
@@ -610,6 +642,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             PreSleepCountdownPopupEnabled = NotificationPolicy.IsPreSleepCountdownPopupEnabled(_store);
             SkipBlockUnblockConfirmation = string.Equals(_store.GetAppSetting(DialogService.SkipBlockUnblockConfirmKey), "true", StringComparison.OrdinalIgnoreCase);
             SelectedTheme = _configStore.LoadThemePreference();
+            SelectedArchetypeOverride = _sleepControl.Settings.ArchetypeOverride;
+            OnPropertyChanged(nameof(DetectedArchetypeDescription));
             GameAllowlistText = string.Join(", ", _sleepControl.Settings.GameFilters?.Allowlist ?? []);
             GameIgnoreListText = string.Join(", ", _sleepControl.Settings.GameFilters?.IgnoreList ?? []);
         }
@@ -902,6 +936,50 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         catch (Exception ex)
         {
             _showFeedback($"Import failed: {ex.Message}", true);
+        }
+    }
+
+    [RelayCommand]
+    private async Task ExportLearnedProfileJsonAsync()
+    {
+        var path = await _dialogService.PickSaveFileAsync(
+            "Export WakeGuard Learned Profile",
+            $"wakeguard-learned-profile-{DateTime.Now:yyyyMMdd-HHmm}.json",
+            "json",
+            "JSON files");
+        if (string.IsNullOrWhiteSpace(path)) return;
+
+        try
+        {
+            var json = _sleepControl.ExportLearnedProfileJson();
+            await File.WriteAllTextAsync(path, json);
+            _showFeedback($"Exported WakeGuard learned profile to {path}", false);
+        }
+        catch (Exception ex)
+        {
+            _showFeedback($"Learned profile export failed: {ex.Message}", true);
+        }
+    }
+
+    [RelayCommand]
+    private async Task ImportLearnedProfileJsonAsync()
+    {
+        var path = await _dialogService.PickOpenJsonFileAsync("Import WakeGuard Learned Profile JSON");
+        if (string.IsNullOrWhiteSpace(path)) return;
+
+        try
+        {
+            var json = await File.ReadAllTextAsync(path);
+            var res = await _sleepControl.ImportLearnedProfileJsonAsync(json).ConfigureAwait(true);
+            ReloadChangeLogAndSettingsFromStore();
+            _onStateMutated();
+            _showFeedback(
+                $"Imported learned profile (schema v{res.SourceSchemaVersion} → v{res.MigratedToVersion}, pruned {res.PrunedEntries} stale app entry/entries).",
+                false);
+        }
+        catch (Exception ex)
+        {
+            _showFeedback($"Learned profile import failed: {ex.Message}", true);
         }
     }
 

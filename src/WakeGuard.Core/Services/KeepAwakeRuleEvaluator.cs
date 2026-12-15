@@ -196,12 +196,13 @@ public sealed class KeepAwakeRuleEvaluator
         if (config.BatteryRuleEnabled)
         {
             var threshold = Math.Clamp(config.BatteryThresholdPercent, 5, 95);
-            var satisfied = telemetry.HasBattery && telemetry.IsOnBattery && telemetry.BatteryPercent <= threshold;
+            var satisfied = telemetry.HasBattery && telemetry.IsOnBattery && telemetry.BatteryPercent is int bp && bp <= threshold;
+            var pctText = telemetry.BatteryPercent is int pct ? $"{pct}%" : "unknown";
             var reading = !telemetry.HasBattery
                 ? "No battery (Desktop)"
                 : telemetry.IsOnBattery
-                    ? $"On battery ({telemetry.BatteryPercent}%)"
-                    : $"Plugged in ({telemetry.BatteryPercent}%)";
+                    ? $"On battery ({pctText})"
+                    : $"Plugged in ({pctText})";
 
             details.Add(new RuleEvaluationDetail(
                 RuleName: "Battery",
@@ -213,10 +214,12 @@ public sealed class KeepAwakeRuleEvaluator
                 HoldingReasonText: !telemetry.HasBattery
                     ? "No battery detected (desktop PC)"
                     : !telemetry.IsOnBattery
-                        ? $"AC power connected ({telemetry.BatteryPercent}%)"
+                        ? $"AC power connected ({pctText})"
                         : satisfied
-                            ? $"Battery dropped to {telemetry.BatteryPercent}% (≤ {threshold}%)"
-                            : $"Battery is {telemetry.BatteryPercent}% (waiting for ≤ {threshold}%)"));
+                            ? $"Battery dropped to {pctText} (≤ {threshold}%)"
+                            : telemetry.BatteryPercent.HasValue
+                                ? $"Battery is {pctText} (waiting for ≤ {threshold}%)"
+                                : "Battery level is currently unknown"));
         }
 
         if (details.Count == 0)

@@ -398,12 +398,57 @@ public sealed class HeuristicConfig
     public bool AdaptiveHibernate { get; set; } = true;
 
     /// <summary>
+    /// On battery-powered laptops: if the lid is closed and battery charge drops rapidly or thermal telemetry rises
+    /// while idle ("hot-bag"), bypass heuristic holds and hibernate immediately.
+    /// </summary>
+    public bool EnableLidClosedHotBagGuard { get; set; } = true;
+
+    /// <summary>
     /// Keep a local log of what Heuristic saw and decided (14 days, never sent anywhere), so its judgement can be
     /// replayed and measured. Off by default: it's for tuning, and writes to disk all day.
     /// </summary>
     public bool KeepDecisionLog { get; set; }
     public int MediaLeftPlayingMinutes { get; set; } = 240;
 }
+
+public enum StandbyMode
+{
+    Unknown = 0,
+    ClassicS3 = 1,
+    ModernStandbyS0ix = 2
+}
+
+public enum MachineArchetype
+{
+    Auto = 0,
+    DesktopGamingWorkstation = 1,
+    ModernStandbyLaptop = 2,
+    HtpcHomeServer = 3
+}
+
+public sealed record SystemPowerCapabilities(
+    StandbyMode StandbyMode,
+    bool IsModernStandbyS0ix,
+    bool SupportsS3,
+    bool IsHibernateAvailable,
+    bool HasLid,
+    bool HasBattery,
+    bool AoAcConnectivitySupported = false);
+
+public sealed record HardwareProfileSnapshot(
+    string CpuName,
+    string PrimaryGpuName,
+    bool HasDiscreteGpu,
+    bool HasBattery,
+    bool IsModernStandbyS0ix,
+    bool SupportsS3,
+    bool IsHibernateAvailable,
+    bool HasLid,
+    int ActiveDisplayCount,
+    bool HasExternalMonitor,
+    bool HasInternalPanel,
+    bool HasInboundServerActivityOrShares,
+    bool HasTvOrAvrDisplay = false);
 
 public sealed class SleepControlSettings
 {
@@ -414,6 +459,8 @@ public sealed class SleepControlSettings
     public HeuristicConfig Heuristic { get; set; } = new();
     public GameFilterLists GameFilters { get; set; } = new();
     public int PowerActionCountdownSeconds { get; set; } = 15;
+    public MachineArchetype DetectedArchetype { get; set; } = MachineArchetype.Auto;
+    public MachineArchetype ArchetypeOverride { get; set; } = MachineArchetype.Auto;
 }
 
 public sealed record SystemTelemetrySnapshot(
@@ -423,7 +470,7 @@ public sealed record SystemTelemetrySnapshot(
     IReadOnlyDictionary<string, double> AdapterNetworkKBps,
     bool HasBattery,
     bool IsOnBattery,
-    int BatteryPercent,
+    int? BatteryPercent,
     IReadOnlySet<string> RunningProcessNames,
     TimeSpan RawLastInputIdle,
     TimeSpan KeyboardIdle,
@@ -475,7 +522,55 @@ public sealed record SystemTelemetrySnapshot(
     bool HasOtherActiveUserSession = false,
     string? OtherActiveUserSessionName = null,
     bool IsBluetoothAudioOutputActive = false,
-    SafeIoHoldSnapshot? SafeIoHold = null);
+    SafeIoHoldSnapshot? SafeIoHold = null,
+    HumanPresenceSnapshot? HumanPresence = null,
+    bool? IsLidClosed = null,
+    bool IsBluetoothHeadsetConnected = false,
+    double? ThermalCelsius = null);
+
+/// <summary>Multi-label activity flags smoothed independently for Empirical Bayes break/patience modeling.</summary>
+[Flags]
+public enum ActivityFlags
+{
+    Normal = 0,
+    Gaming = 1 << 0,
+    WatchingVideo = 1 << 1,
+    ListeningAudio = 1 << 2,
+    Creating = 1 << 3,
+    Call = 1 << 4,
+    Remote = 1 << 5,
+    Locked = 1 << 6
+}
+
+/// <summary>2-state departure transition tag for break-length prediction.</summary>
+public enum DepartureTransitionKind
+{
+    MidTask = 0,
+    CleanExit = 1
+}
+
+/// <summary>Windows Human Presence Sensor (HPD) state.</summary>
+public enum HumanPresenceState
+{
+    Unavailable = 0,
+    Unknown = 1,
+    Present = 2,
+    Engaged = 3,
+    NotPresent = 4
+}
+
+/// <summary>Snapshot from <c>Windows.Devices.Sensors.HumanPresenceSensor</c> when hardware is present.</summary>
+public sealed record HumanPresenceSnapshot(
+    bool IsAvailable,
+    HumanPresenceState State,
+    DateTimeOffset? StateChangedUtc = null)
+{
+    public static HumanPresenceSnapshot Unavailable { get; } = new(false, HumanPresenceState.Unavailable);
+
+    public bool IsPresentOrEngaged => IsAvailable && State is HumanPresenceState.Present or HumanPresenceState.Engaged;
+
+    public bool IsNotPresent => IsAvailable && State == HumanPresenceState.NotPresent;
+}
 
 public enum MediaTransportPlaybackStatus
 {
@@ -636,7 +731,12 @@ public sealed record HeuristicEvaluationResult(
     bool IsLearningQuietBaselineNow = false,
     // Per wakelock (keyed by its canonical key): a readable name and what's happening to it, for the dashboard
     IReadOnlyDictionary<string, WakelockNote>? WakelockNotes = null,
-    TimeSpan? MediaTimelineHintRemaining = null);
+    TimeSpan? MediaTimelineHintRemaining = null,
+    ActivityFlags ActiveActivities = ActivityFlags.Normal,
+    DepartureTransitionKind DepartureTransition = DepartureTransitionKind.MidTask,
+    bool IsEmergencyHibernateActive = false,
+    string? EmergencyHibernateReason = null,
+    string? DecisionReason = null);
 
 /// <summary>A wakelock described for people: its readable name, a one-line summary, and the full explanation.</summary>
 public sealed record WakelockNote(string Name, string Summary, string Full);

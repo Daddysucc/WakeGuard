@@ -152,8 +152,10 @@ public sealed class LearnedAdjustmentRowViewModel(LearnedAdjustment adjustment)
         LearnedAdjustmentKind.AppCare => "App",
         LearnedAdjustmentKind.AppSleepPatience => "Wait before sleep",
         LearnedAdjustmentKind.AppDisplayPatience => "Wait before screen off",
+        LearnedAdjustmentKind.ActivityDisplayPatience => "Wait before screen off",
         LearnedAdjustmentKind.MediaPatience => "Media",
         LearnedAdjustmentKind.HibernateCaution => "Hibernate caution",
+        LearnedAdjustmentKind.AppActivity => "Recognised app",
         _ => adjustment.Kind.ToString()
     };
 }
@@ -321,6 +323,12 @@ public sealed partial class HeuristicViewModel : ObservableObject
     [ObservableProperty] private string _quietWindowText = "0s / 15m";
     [ObservableProperty] private bool _hasSessionPatience;
     [ObservableProperty] private string _sessionPatienceDetailText = string.Empty;
+    [ObservableProperty] private string _decisionReasonText = string.Empty;
+    [ObservableProperty] private bool _hasDecisionReason;
+    [ObservableProperty] private string _sevenDayOutcomesText = "0 premature sleeps · 0m awake while away";
+    [ObservableProperty] private string _sevenDayOutcomesDetailText = "Last 7 days (0 sleeps recorded)";
+    [ObservableProperty] private string _learningConfidenceText = "Still learning (0/6 local breaks)";
+    [ObservableProperty] private string _learningConfidenceDetailText = "Normal breaks (prior n0=6)";
 
     [ObservableProperty] private bool _hasAllowedRequestBanner;
     [ObservableProperty] private string _allowedRequestBannerText = string.Empty;
@@ -670,11 +678,25 @@ public sealed partial class HeuristicViewModel : ObservableObject
             _lastSavedFilterSignature = currentFilterSig;
         }
 
+        if (live.SevenDayOutcomes is { } outcomes)
+        {
+            SevenDayOutcomesText = $"{outcomes.PrematureSleeps} premature sleeps · {outcomes.AwakeWhileAwayMinutes:F0}m awake while away";
+            SevenDayOutcomesDetailText = $"Last {outcomes.Days} days ({outcomes.Sleeps} {(outcomes.Sleeps == 1 ? "sleep" : "sleeps")} recorded)";
+        }
+
+        if (live.LearningConfidence is { } confidence)
+        {
+            LearningConfidenceText = confidence.Label;
+            LearningConfidenceDetailText = confidence.Detail;
+        }
+
         if (live.HeuristicEval is { } eval)
         {
             PhaseBadgeText = FormatPhase(eval.Phase);
             ModeBannerTitle = "Heuristic Auto-Sleep Active (Autopilot)";
             ModeBannerSubtitle = eval.PlainEnglishSummary;
+            DecisionReasonText = eval.DecisionReason ?? string.Empty;
+            HasDecisionReason = !string.IsNullOrWhiteSpace(DecisionReasonText);
             BaselineMaturityPercent = eval.BaselineMaturityPercent;
             BaselineStatusText = eval.IsWarmingUp
                 ? "Still learning this PC's quiet levels — adapts quickly at first, then keeps adjusting"
@@ -763,6 +785,8 @@ public sealed partial class HeuristicViewModel : ObservableObject
             QuietWindowText = "Inactive";
             HasSessionPatience = false;
             SessionPatienceDetailText = string.Empty;
+            DecisionReasonText = string.Empty;
+            HasDecisionReason = false;
             HasAllowedRequestBanner = false;
             HasStuckRequestBanner = false;
             HasPostWakeBanner = false;

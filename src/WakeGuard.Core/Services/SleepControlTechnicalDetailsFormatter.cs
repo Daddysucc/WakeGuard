@@ -26,7 +26,8 @@ public static class SleepControlTechnicalDetailsFormatter
         sb.AppendLine($"Rule Match Mode:    {settings.KeepAwake.MatchMode}");
         sb.AppendLine($"Completion Action:  {settings.KeepAwake.CompletionAction}");
         sb.AppendLine($"CPU / Network:      CPU={telemetry.CpuUsagePercent:F1}% | Net={KeepAwakeRuleEvaluator.FormatThroughput(telemetry.TotalNetworkKBps)}");
-        sb.AppendLine($"Battery State:      {(telemetry.HasBattery ? $"{(telemetry.IsOnBattery ? "On Battery" : "AC Power")} ({telemetry.BatteryPercent}%)" : "No System Battery")}");
+        var batteryText = telemetry.BatteryPercent is int pct ? $"{pct}%" : "Unknown";
+        sb.AppendLine($"Battery State:      {(telemetry.HasBattery ? $"{(telemetry.IsOnBattery ? "On Battery" : "AC Power")} ({batteryText})" : "No System Battery")}");
         sb.AppendLine($"Last Power Command: {lastCommandText}");
 
         if (eval is not null)
@@ -83,7 +84,9 @@ public static class SleepControlTechnicalDetailsFormatter
         string executionStateSummary,
         string lastCommandText,
         bool hibernateAvailable = true,
-        bool isModernStandbyS0ix = false)
+        bool isModernStandbyS0ix = false,
+        OutcomeWindowSummary? sevenDayOutcomes = null,
+        LearningConfidenceInfo? learningConfidence = null)
     {
         var sb = new StringBuilder();
         sb.AppendLine($"Session Mode:       {settings.Mode}");
@@ -101,6 +104,11 @@ public static class SleepControlTechnicalDetailsFormatter
         sb.AppendLine($"Display Options:    AllowDisplayOffDuringWork={settings.Heuristic.AllowDisplayOffDuringBackgroundWork}, DimBeforeSleep={settings.Heuristic.TurnOffDisplaysBeforeSleep}");
         sb.AppendLine($"Sleep Action:       {settings.Heuristic.SleepAction} (warning {settings.Heuristic.PreSleepWarningSeconds}s, low-battery={settings.Heuristic.LowBatteryForceSleepPercent}%)");
         sb.AppendLine($"Power Capabilities: Hibernate={(hibernateAvailable ? "Available" : "Disabled (no hiberfil.sys)")} | Standby={(isModernStandbyS0ix ? "Modern Standby (S0ix)" : "Classic Sleep (S3)")}");
+        var effectiveArchetype = settings.ArchetypeOverride != MachineArchetype.Auto
+            ? settings.ArchetypeOverride
+            : (settings.DetectedArchetype != MachineArchetype.Auto ? settings.DetectedArchetype : MachineArchetype.DesktopGamingWorkstation);
+        sb.AppendLine($"Machine Archetype:  {MachineArchetypeDetector.FormatLabel(effectiveArchetype)} (Detected: {MachineArchetypeDetector.FormatLabel(settings.DetectedArchetype)}, Override: {MachineArchetypeDetector.FormatLabel(settings.ArchetypeOverride)})");
+        sb.AppendLine($"Hot-Bag Guard:      Enabled={settings.Heuristic.EnableLidClosedHotBagGuard} | Lid={(telemetry.IsLidClosed == true ? "Closed" : telemetry.IsLidClosed == false ? "Open" : "Unknown")} | Thermal={(telemetry.ThermalCelsius is { } tc ? $"{tc:0.#}°C" : "N/A")}");
         sb.AppendLine($"Stuck Request Rule: System={settings.Heuristic.StuckRequestThresholdMinutes}m, Display={settings.Heuristic.StuckDisplayRequestThresholdMinutes}m (DownWeight={settings.Heuristic.DownWeightStuckNonAllowedRequests})");
         sb.AppendLine($"Temp System Mit.:   Enabled={settings.Heuristic.EnableTemporarySystemMitigations} (TTL={settings.Heuristic.MitigationTtlHours}h, Probe={settings.Heuristic.MitigationProbeWindowMinutes}m)");
         sb.AppendLine($"Ghost-Wake Config:  Obs={settings.Heuristic.GhostWakeObservationMinutes}m, Threshold={settings.Heuristic.RepeatGhostWakeThreshold} in {settings.Heuristic.RepeatGhostWakeWindowDays}d, FastReSleep={(settings.Heuristic.PostGhostWakeFastSleepMinutes > 0 ? $"{settings.Heuristic.PostGhostWakeFastSleepMinutes}m" : "Off")}");
@@ -115,6 +123,14 @@ public static class SleepControlTechnicalDetailsFormatter
         sb.AppendLine($"Top Network App:    {(string.IsNullOrWhiteSpace(telemetry.TopNetworkProcessName) ? "None" : $"{telemetry.TopNetworkProcessName} ({telemetry.TopNetworkKBps:0} KB/s)")}");
         sb.AppendLine($"Top Disk App:       {(string.IsNullOrWhiteSpace(telemetry.TopDiskProcessName) ? "None" : $"{telemetry.TopDiskProcessName} ({telemetry.TopDiskKBps:0} KB/s)")}");
         sb.AppendLine($"Network Up / Down:  {telemetry.NetworkUploadKBps:0.#} / {telemetry.NetworkDownloadKBps:0.#} KB/s");
+        if (sevenDayOutcomes is not null)
+        {
+            sb.AppendLine($"7-Day Outcomes:     {sevenDayOutcomes.PrematureSleeps} premature sleeps ({sevenDayOutcomes.Sleeps} total) | {sevenDayOutcomes.AwakeWhileAwayMinutes:F0}m awake while away");
+        }
+        if (learningConfidence is not null)
+        {
+            sb.AppendLine($"Learning Status:    {learningConfidence.Label} ({learningConfidence.Detail})");
+        }
         sb.AppendLine($"Last Power Command: {lastCommandText}");
 
         sb.AppendLine();
@@ -125,7 +141,8 @@ public static class SleepControlTechnicalDetailsFormatter
             sb.AppendLine();
             sb.AppendLine($"Activity Context:   {eval.ActivityContextLabel}");
             sb.AppendLine($"Phase:              {eval.Phase} (HoldSystemAwake={eval.ShouldHoldSystemAwake})");
-            sb.AppendLine($"Work Score:         {eval.CompositeWorkScore:F2} (Hold >= {eval.HoldThreshold:F2}, Release <= {eval.ReleaseThreshold:F2})");
+            sb.AppendLine($"Decision Reason:    {eval.DecisionReason ?? eval.HoldOrQuietReason}");
+            sb.AppendLine($"Background Score:   {eval.CompositeWorkScore:F2} (Hold >= {eval.HoldThreshold:F2}, Release <= {eval.ReleaseThreshold:F2}; holds sleep after you step away)");
             sb.AppendLine($"Quiet Window:       {KeepAwakeRuleEvaluator.FormatTimeSpanCompact(eval.QuietElapsed)} / {KeepAwakeRuleEvaluator.FormatTimeSpanCompact(eval.QuietTarget)}{(eval.SessionExtraPatienceMinutes > 0 ? $" (+{eval.SessionExtraPatienceMinutes:F0}m patience)" : string.Empty)}{(eval.IsGhostWakeFastSleepActive ? " [Ghost-Wake Fast Re-Sleep]" : string.Empty)}");
             sb.AppendLine($"Decision Summary:   {eval.PlainEnglishSummary}");
             if (!string.IsNullOrWhiteSpace(eval.RoutineWindowNote))

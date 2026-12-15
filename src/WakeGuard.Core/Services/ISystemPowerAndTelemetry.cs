@@ -39,6 +39,16 @@ public interface ISystemHoldProvider
     SafeIoHoldSnapshot Sample(DateTimeOffset nowUtc);
 }
 
+public interface IHumanPresenceProvider
+{
+    HumanPresenceSnapshot Sample(DateTimeOffset nowUtc);
+}
+
+public interface IHardwareProfileProvider
+{
+    HardwareProfileSnapshot Probe();
+}
+
 public interface ISystemTelemetryProvider
 {
     SystemTelemetrySnapshot Sample(
@@ -85,6 +95,14 @@ public interface ISystemPowerController : IDisposable
     bool IsHibernateAvailable() => true;
 
     bool IsModernStandbyS0ix() => false;
+
+    SystemPowerCapabilities GetPowerCapabilities() => new(
+        StandbyMode: IsModernStandbyS0ix() ? StandbyMode.ModernStandbyS0ix : StandbyMode.ClassicS3,
+        IsModernStandbyS0ix: IsModernStandbyS0ix(),
+        SupportsS3: !IsModernStandbyS0ix(),
+        IsHibernateAvailable: IsHibernateAvailable(),
+        HasLid: false,
+        HasBattery: false);
 }
 
 public interface ISystemMitigationController

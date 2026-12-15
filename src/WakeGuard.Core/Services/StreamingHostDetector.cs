@@ -30,6 +30,20 @@ public sealed class StreamingHostDetector
         ["vncserver"] = "RealVNC"
     };
 
+    /// <summary>Maps a streaming-host display name (e.g. "Chrome Remote Desktop") back to its process name so learned hosts match process telemetry.</summary>
+    public static string ResolveProcessNameOrInput(string displayOrProcessName)
+    {
+        var trimmed = displayOrProcessName.Trim();
+        foreach (var (procName, displayName) in KnownHosts)
+        {
+            if (string.Equals(displayName, trimmed, StringComparison.OrdinalIgnoreCase))
+            {
+                return procName;
+            }
+        }
+        return trimmed;
+    }
+
     /// <summary>
     /// Hosts judged only by their own log, never by traffic: Steam moves far more data downloading games than streaming
     /// them. With no word from the log they never count as streaming. (A missed end is still released by the stream

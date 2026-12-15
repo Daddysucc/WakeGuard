@@ -518,11 +518,12 @@ public sealed partial class KeepAwakeViewModel : ObservableObject
             : live.Telemetry.AdapterNetworkKBps.TryGetValue(SelectedNetworkAdapter, out var av) ? av : 0.0;
         LiveNetworkText = KeepAwakeRuleEvaluator.FormatThroughput(netVal);
 
+        var liveBatPct = live.Telemetry.BatteryPercent is int pct ? $"{pct}%" : "Unknown";
         LiveBatteryText = !live.Telemetry.HasBattery
             ? "Desktop / No battery detected (rule safe)"
             : live.Telemetry.IsOnBattery
-                ? $"On Battery: {live.Telemetry.BatteryPercent}%"
-                : $"AC Power Connected ({live.Telemetry.BatteryPercent}%)";
+                ? $"On Battery: {liveBatPct}"
+                : $"AC Power Connected ({liveBatPct})";
 
         LiveRuleDetails.Clear();
         if (live.KeepAwakeEval is { } eval)

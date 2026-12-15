@@ -14,7 +14,8 @@ public sealed record DecisionSummary(
     double Hold,
     bool HoldAwake,
     double? SleepRemainingMinutes,
-    string? Reason);
+    string? Reason,
+    string? DecisionReason = null);
 
 /// <summary>
 /// One line of the decision log: a telemetry tick with Heuristic's decision ("tick"), or an event: "sleep" (the PC was
@@ -124,7 +125,8 @@ public sealed class DecisionLog
             Math.Round(eval.HoldThreshold, 3),
             eval.ShouldHoldSystemAwake,
             eval.SleepRemaining is { } rem ? Math.Round(rem.TotalMinutes, 2) : null,
-            eval.HoldOrQuietReason);
+            eval.HoldOrQuietReason,
+            eval.DecisionReason);
         // Which processes are running, and each adapter's traffic, aren't used by Heuristic and would dominate the log
         var snap = telemetry with
         {

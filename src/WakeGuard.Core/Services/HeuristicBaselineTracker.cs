@@ -212,6 +212,12 @@ public sealed class PendingAwayEpisode
     /// <summary>The app in front when you left (normalized), if known.</summary>
     public string? ForegroundApp { get; set; }
 
+    /// <summary>Multi-label activity flags active when the absence began.</summary>
+    public ActivityFlags StartedActivities { get; set; } = ActivityFlags.Normal;
+
+    /// <summary>2-state departure transition tag (`MidTask` vs `CleanExit`).</summary>
+    public DepartureTransitionKind DepartureTransition { get; set; } = DepartureTransitionKind.MidTask;
+
     public AwayContext Context => StartedInGame
         ? AwayContext.GameOpen
         : HadMedia
@@ -228,7 +234,7 @@ public sealed class RecurringJobRecord
 /// <summary>A job expected to start soon: which app, how it recurs, and when.</summary>
 public sealed record RecurringJob(string App, string Pattern, DateTimeOffset ExpectedUtc, int Occurrences);
 
-/// <summary>What an app has been seen doing, to recognise games, video players and streaming hosts no list knows.</summary>
+/// <summary>What an app has been seen doing, to recognise games, video players, streaming hosts and creative apps no list knows.</summary>
 public sealed class LearnedAppKindRecord
 {
     public double GameMinutes { get; set; }
@@ -238,13 +244,33 @@ public sealed class LearnedAppKindRecord
     public double StreamMinutes { get; set; }
     public int StreamOccasions { get; set; }
     public DateTimeOffset LastStreamUtc { get; set; }
+    public double CreativeMinutes { get; set; }
+    public ActivityFlags SuppressedKinds { get; set; } = ActivityFlags.Normal;
     public DateTimeOffset LastSeenUtc { get; set; }
+}
+
+/// <summary>Factorized 1D break-length counts for one single <see cref="ActivityFlags"/> label or <see cref="DepartureTransitionKind"/>.</summary>
+public sealed class ActivityAwayRecord
+{
+    public double[] AwayCounts { get; set; } = new double[AwayBuckets.Count];
+    public DateTimeOffset LastUpdatedUtc { get; set; }
+
+    /// <summary>Extra minutes before displays turn off for this activity, earned from quick-wakes.</summary>
+    public double DisplayPatienceMinutes { get; set; }
+    public DateTimeOffset DisplayPatienceUpdatedUtc { get; set; }
 }
 
 /// <summary>How long an absence will probably go on: chance of lasting the asked-for extra time, and median time left.</summary>
 public sealed record StayAwayEstimate(double Probability, double MedianRemainingMinutes, double Confidence, string ContextLabel);
 
-public sealed record RecordedAway(DateTimeOffset StartUtc, TimeSpan Duration, AwayContext Context, string? App = null, bool IsRightCensored = false);
+public sealed record RecordedAway(
+    DateTimeOffset StartUtc,
+    TimeSpan Duration,
+    AwayContext Context,
+    string? App = null,
+    bool IsRightCensored = false,
+    ActivityFlags Activities = ActivityFlags.Normal,
+    DepartureTransitionKind DepartureTransition = DepartureTransitionKind.MidTask);
 
 /// <summary>
 /// What WakeGuard has learned about breaks taken with one app in front: how long they last (all hours pooled; the
@@ -291,7 +317,9 @@ public enum LearnedAdjustmentKind
     AppSleepPatience,
     AppDisplayPatience,
     MediaPatience,
-    HibernateCaution
+    HibernateCaution,
+    AppActivity,
+    ActivityDisplayPatience
 }
 
 /// <summary>
@@ -314,6 +342,12 @@ public sealed class LearnedAdjustment
 
     /// <summary>For <see cref="LearnedAdjustmentKind.AppCare"/>: the app's evidence before, or null if there was none.</summary>
     public AppCareRecord? BeforeAppCare { get; set; }
+
+    /// <summary>For <see cref="LearnedAdjustmentKind.AppActivity"/>: the behavioral recognition snapshot before, or null if there was none.</summary>
+    public LearnedAppKindRecord? BeforeAppKind { get; set; }
+
+    /// <summary>For <see cref="LearnedAdjustmentKind.AppActivity"/>: the exact activity kind recognized (e.g. Gaming, WatchingVideo, Remote, Creating).</summary>
+    public ActivityFlags AppActivityKind { get; set; } = ActivityFlags.Normal;
 }
 
 /// <summary>A learned wait before sleep for an absence, from how long absences like it usually last.</summary>
@@ -346,8 +380,40 @@ public enum PhysicalDisplayContext
     InternalPanelOnly = 1
 }
 
+public sealed class DailyOutcomeBucket
+{
+    public string DayKey { get; set; } = string.Empty;
+    public int Sleeps { get; set; }
+    public int PrematureSleeps { get; set; }
+    public double AwakeWhileAwayMinutes { get; set; }
+}
+
+public sealed record OutcomeWindowSummary(
+    int Days,
+    int Sleeps,
+    int PrematureSleeps,
+    double AwakeWhileAwayMinutes);
+
+public sealed record LearningConfidenceInfo(
+    bool IsStillLearning,
+    int LocalBreakCount,
+    int TargetBreakCount,
+    string Label,
+    string Detail);
+
 public sealed class HeuristicBaselineState
 {
+    public const int CurrentSchemaVersion = 2;
+
+    /// <summary>Learned-profile JSON schema version (v1 = legacy Phase 1–3 SQLite state, v2 = Phase 5 per-SID + hardware hash + archetype).</summary>
+    public int SchemaVersion { get; set; } = 1;
+
+    /// <summary>Lightweight hash of CPU, GPU, standby mode (S0ix/S3), and battery presence for hardware-swap maturity softening.</summary>
+    public string? HardwareCapabilityHash { get; set; }
+
+    /// <summary>Effective machine archetype used to seed starting priors.</summary>
+    public MachineArchetype Archetype { get; set; } = MachineArchetype.Auto;
+
     public Dictionary<string, SignalBaselineRecord> Signals { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>Quiet/work signal baselines observed while on battery power (external monitor / docked).</summary>
@@ -403,14 +469,23 @@ public sealed class HeuristicBaselineState
     /// <summary>Starts of background work per app, to recognise daily / weekly / monthly jobs.</summary>
     public Dictionary<string, RecurringJobRecord> RecurringJobs { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
-    /// <summary>Apps recognised from behaviour as games, video players or remote streaming hosts.</summary>
+    /// <summary>Apps recognised from behaviour as games, video players, remote streaming hosts, or creative apps.</summary>
     public Dictionary<string, LearnedAppKindRecord> LearnedAppKinds { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>Per app in front when you left: break lengths and earned patience.</summary>
     public Dictionary<string, AppHabitRecord> AppHabits { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>Factorized 1D break-length habits keyed by single <see cref="ActivityFlags"/> name (zero combinatorial pairs).</summary>
+    public Dictionary<string, ActivityAwayRecord> ActivityAwayHabits { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>2-state break-length habits keyed by <see cref="DepartureTransitionKind"/> name (<c>CleanExit</c> vs <c>MidTask</c>).</summary>
+    public Dictionary<string, ActivityAwayRecord> DepartureTransitionAwayHabits { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
     /// <summary>Recent lessons from your reactions, oldest first (capped), each undoable.</summary>
     public List<LearnedAdjustment> LearnedAdjustments { get; set; } = [];
+
+    /// <summary>Compact rolling 7-day outcome buckets for passive UI observability (PrematureSleeps vs AwakeWhileAwayMinutes).</summary>
+    public List<DailyOutcomeBucket> RecentDailyOutcomes { get; set; } = [];
     public const double RecentDayOfWeekMemoryDays = 14.0;
 
     /// <summary>Last observed OS base UTC offset in minutes, used for silent timezone-shift routine guarding.</summary>
@@ -434,8 +509,16 @@ public sealed class HeuristicBaselineState
     /// <summary>Consecutive off-routine days observed; once >= 2 consecutive days match, guard lifts so new schedules stabilize cleanly.</summary>
     public int ConsecutiveOffRoutineDays { get; set; }
 
-    public void EnsureRoutinesNormalized()
+    [System.Text.Json.Serialization.JsonIgnore]
+    internal bool IsNormalized { get; set; }
+
+    public void EnsureRoutinesNormalized(bool force = false)
     {
+        if (!force && IsNormalized)
+        {
+            return;
+        }
+
         Routine ??= new HourlyUsageProfile();
         Routine.EnsureNormalized();
         WeekdayRoutine ??= new HourlyUsageProfile();
@@ -443,13 +526,43 @@ public sealed class HeuristicBaselineState
         WeekendRoutine ??= new HourlyUsageProfile();
         WeekendRoutine.EnsureNormalized();
         AppHabits = EnsureIgnoreCaseDictionary(AppHabits);
+        foreach (var rec in AppHabits.Values)
+        {
+            if (rec.AwayCounts is null || rec.AwayCounts.Length != AwayBuckets.Count)
+            {
+                rec.AwayCounts = new double[AwayBuckets.Count];
+            }
+        }
         Signals = EnsureIgnoreCaseDictionary(Signals);
         BatterySignals = EnsureIgnoreCaseDictionary(BatterySignals);
         ContextSignals = EnsureIgnoreCaseDictionary(ContextSignals);
         AppCare = EnsureIgnoreCaseDictionary(AppCare);
         LearnedAppKinds = EnsureIgnoreCaseDictionary(LearnedAppKinds);
+        ActivityAwayHabits = EnsureIgnoreCaseDictionary(ActivityAwayHabits);
+        foreach (var rec in ActivityAwayHabits.Values)
+        {
+            if (rec.AwayCounts is null || rec.AwayCounts.Length != AwayBuckets.Count)
+            {
+                rec.AwayCounts = new double[AwayBuckets.Count];
+            }
+        }
+        DepartureTransitionAwayHabits = EnsureIgnoreCaseDictionary(DepartureTransitionAwayHabits);
+        foreach (var rec in DepartureTransitionAwayHabits.Values)
+        {
+            if (rec.AwayCounts is null || rec.AwayCounts.Length != AwayBuckets.Count)
+            {
+                rec.AwayCounts = new double[AwayBuckets.Count];
+            }
+        }
         RecurringJobs = EnsureIgnoreCaseDictionary(RecurringJobs);
+        foreach (var rec in RecurringJobs.Values)
+        {
+            rec.StartsUtc ??= [];
+        }
         LearnedAdjustments ??= [];
+        LearnedAdjustments.RemoveAll(a => a is null);
+        RecentDailyOutcomes ??= [];
+        RecentDailyOutcomes.RemoveAll(b => b is null || string.IsNullOrWhiteSpace(b.DayKey));
         RecentDayOfWeekRoutines ??= [];
         while (RecentDayOfWeekRoutines.Count < 7)
         {
@@ -500,6 +613,7 @@ public sealed class HeuristicBaselineState
             DayOfWeekRoutines[i].EnsureNormalized();
             DayOfWeekRoutines[i].MemoryDays = 42.0;
         }
+        IsNormalized = true;
     }
 
     private static Dictionary<string, T> EnsureIgnoreCaseDictionary<T>(Dictionary<string, T>? dict)
@@ -508,14 +622,29 @@ public sealed class HeuristicBaselineState
         {
             return new Dictionary<string, T>(StringComparer.OrdinalIgnoreCase);
         }
-        if (Equals(dict.Comparer, StringComparer.OrdinalIgnoreCase))
+
+        var hasNullValue = false;
+        foreach (var kv in dict)
+        {
+            if (kv.Value is null)
+            {
+                hasNullValue = true;
+                break;
+            }
+        }
+
+        if (!hasNullValue && Equals(dict.Comparer, StringComparer.OrdinalIgnoreCase))
         {
             return dict;
         }
+
         var res = new Dictionary<string, T>(dict.Count, StringComparer.OrdinalIgnoreCase);
         foreach (var kv in dict)
         {
-            res[kv.Key] = kv.Value;
+            if (kv.Value is not null)
+            {
+                res[kv.Key] = kv.Value;
+            }
         }
         return res;
     }
@@ -692,6 +821,18 @@ public sealed class HeuristicBaselineTracker
         _state = CreateDefaultState(nowUtc);
     }
 
+    public void ReplaceState(HeuristicBaselineState newState, DateTimeOffset nowUtc)
+    {
+        ArgumentNullException.ThrowIfNull(newState);
+        _state = newState;
+        _state.Signals.Remove("RamChurn");
+        _state.BatterySignals.Remove("RamChurn");
+        _state.ContextSignals.Remove("RamChurn");
+        _state.EnsureRoutinesNormalized(force: true);
+        EnsureAllSignalsPresent(nowUtc);
+        _pendingAdaptationNotes.Clear();
+    }
+
     public SignalBaselineRecord GetRecord(
         string signalKey,
         BaselinePowerContext power = BaselinePowerContext.Ac,
@@ -737,11 +878,12 @@ public sealed class HeuristicBaselineTracker
             return;
         }
 
-        var rec = EnsureSignal(signalKey, nowUtc, power, display);
-        if (elapsedMinutes <= 0)
+        if (!double.IsFinite(rawValue) || rawValue < 0 || !double.IsFinite(elapsedMinutes) || elapsedMinutes <= 0)
         {
             return;
         }
+
+        var rec = EnsureSignal(signalKey, nowUtc, power, display);
 
         var dt = Math.Clamp(elapsedMinutes, 0.001, 5.0);
         var nominal = bounds.NominalWeight;
@@ -872,7 +1014,7 @@ public sealed class HeuristicBaselineTracker
         BaselinePowerContext power = BaselinePowerContext.Ac,
         PhysicalDisplayContext display = PhysicalDisplayContext.ExternalMonitorConnected)
     {
-        if (elapsedMinutes <= 0 || !BoundsByKey.TryGetValue(signalKey, out var bounds))
+        if (!double.IsFinite(rawValue) || rawValue < 0 || !double.IsFinite(elapsedMinutes) || elapsedMinutes <= 0 || !BoundsByKey.TryGetValue(signalKey, out var bounds))
         {
             return;
         }
@@ -924,7 +1066,7 @@ public sealed class HeuristicBaselineTracker
         BaselinePowerContext power = BaselinePowerContext.Ac,
         PhysicalDisplayContext display = PhysicalDisplayContext.ExternalMonitorConnected)
     {
-        if (elapsedMinutes <= 0 || !BoundsByKey.TryGetValue(signalKey, out var bounds))
+        if (!double.IsFinite(rawValue) || rawValue < 0 || !double.IsFinite(elapsedMinutes) || elapsedMinutes <= 0 || !BoundsByKey.TryGetValue(signalKey, out var bounds))
         {
             return;
         }
@@ -1691,7 +1833,9 @@ public sealed class HeuristicBaselineTracker
         bool isMediaPlaying,
         bool presenceHold,
         DateTimeOffset? ignoreInputBeforeUtc = null,
-        string? foregroundApp = null)
+        string? foregroundApp = null,
+        ActivityFlags activities = ActivityFlags.Normal,
+        DepartureTransitionKind departureTransition = DepartureTransitionKind.MidTask)
     {
         var lastInputUtc = nowUtc - inputIdle;
         var pending = _state.PendingAway;
@@ -1727,7 +1871,9 @@ public sealed class HeuristicBaselineTracker
                     duration,
                     pending.Context,
                     IsSelfProcess(pending.ForegroundApp) ? null : pending.ForegroundApp,
-                    IsRightCensored: isCensored);
+                    IsRightCensored: isCensored,
+                    Activities: pending.StartedActivities,
+                    DepartureTransition: pending.DepartureTransition);
                 RecordAway(recorded, nowUtc);
                 return recorded;
             }
@@ -1737,12 +1883,17 @@ public sealed class HeuristicBaselineTracker
                 pending.WasLocked |= isLocked;
                 pending.HadMedia |= isMediaPlaying;
                 pending.HadPresenceHold |= presenceHold;
+                if (departureTransition == DepartureTransitionKind.CleanExit
+                    && nowUtc - pending.StartUtc <= AwayStartIdle + TimeSpan.FromSeconds(60))
+                {
+                    pending.DepartureTransition = DepartureTransitionKind.CleanExit;
+                }
             }
             pending.LastSeenUtc = nowUtc;
             return null;
         }
 
-        if (inputIdle >= AwayStartIdle)
+        if (inputIdle >= AwayStartIdle && !presenceHold)
         {
             _state.PendingAway = new PendingAwayEpisode
             {
@@ -1752,7 +1903,9 @@ public sealed class HeuristicBaselineTracker
                 StartedInGame = isGameOpen,
                 HadMedia = isMediaPlaying,
                 HadPresenceHold = presenceHold,
-                ForegroundApp = AppKey(foregroundApp) is { Length: > 0 } fg && !IsSelfProcess(fg) ? fg : null
+                ForegroundApp = AppKey(foregroundApp) is { Length: > 0 } fg && !IsSelfProcess(fg) ? fg : null,
+                StartedActivities = activities,
+                DepartureTransition = departureTransition
             };
         }
 
@@ -1799,6 +1952,20 @@ public sealed class HeuristicBaselineTracker
             var rec = AppHabit(app, nowUtc);
             rec.AwayCounts[bucket] += 1.0;
         }
+
+        // Factorized single-activity attribution: split 1.0 observation fractionally (1.0 / k) across active flags
+        var activeFlags = ActivityFlagsHelper.EnumerateActiveFlags(away.Activities).ToList();
+        var weightPerFlag = 1.0 / activeFlags.Count;
+        foreach (var flag in activeFlags)
+        {
+            var actRec = ActivityAwayHabit(flag, nowUtc);
+            actRec.AwayCounts[bucket] += weightPerFlag;
+        }
+
+        // 2-state departure transition bucket (CleanExit vs MidTask)
+        var depRec = DepartureTransitionAwayHabit(away.DepartureTransition, nowUtc);
+        depRec.AwayCounts[bucket] += 1.0;
+
         _state.LastSavedUtc = nowUtc;
     }
 
@@ -2198,15 +2365,86 @@ public sealed class HeuristicBaselineTracker
     public const double LearnedVideoMinutes = 10.0;
     public const double LearnedStreamMinutes = 4.0;
     public const int LearnedStreamOccasions = 2;
+    public const double LearnedCreativeMinutes = 15.0;
+    private const double LearnedAppKindMemoryDays = 45.0;
+    private const int MaxUnrecognizedAppKindEntries = 64;
 
     private static readonly string[] StreamingNameHints =
-        ["stream", "remote", "desk", "vnc", "rdp", "cast", "mirror", "share", "screen", "moonlight", "sunshine", "parsec", "host"];
+        ["stream", "remote", "desk", "vnc", "rdp", "cast", "mirror", "share", "screen", "moonlight", "sunshine", "apollo", "parsec", "host"];
 
     /// <summary>Whether a process name looks like it could be a remote streaming / remote control host.</summary>
     public static bool LooksLikeStreamingHost(string? app)
     {
         var key = AppKey(app);
         return key.Length > 0 && StreamingNameHints.Any(h => key.Contains(h, StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>Normalizes GSMTC <c>SourceAppId</c> AUMIDs (stripping <c>_PackageHash!AppId</c>) into a clean app key.</summary>
+    public static string NormalizeGsmtcAppKey(string? sourceAppId)
+    {
+        if (string.IsNullOrWhiteSpace(sourceAppId))
+        {
+            return string.Empty;
+        }
+        var trimmed = sourceAppId.Trim();
+        var bangIdx = trimmed.IndexOf('!');
+        if (bangIdx > 0)
+        {
+            trimmed = trimmed[..bangIdx];
+        }
+        var underscoreIdx = trimmed.LastIndexOf('_');
+        if (underscoreIdx > 0)
+        {
+            var suffix = trimmed.AsSpan(underscoreIdx + 1);
+            if (suffix.Length is >= 8 and <= 16)
+            {
+                var allAlphaNum = true;
+                for (var i = 0; i < suffix.Length; i++)
+                {
+                    if (!char.IsLetterOrDigit(suffix[i]))
+                    {
+                        allAlphaNum = false;
+                        break;
+                    }
+                }
+                if (allAlphaNum)
+                {
+                    trimmed = trimmed[..underscoreIdx];
+                }
+            }
+        }
+        return AppKey(trimmed);
+    }
+
+    private static LearnedAppKindRecord CopyAppKind(LearnedAppKindRecord r) => new()
+    {
+        GameMinutes = r.GameMinutes,
+        GameDays = r.GameDays,
+        LastGameDay = r.LastGameDay,
+        VideoMinutes = r.VideoMinutes,
+        StreamMinutes = r.StreamMinutes,
+        StreamOccasions = r.StreamOccasions,
+        LastStreamUtc = r.LastStreamUtc,
+        CreativeMinutes = r.CreativeMinutes,
+        SuppressedKinds = r.SuppressedKinds,
+        LastSeenUtc = r.LastSeenUtc
+    };
+
+    private static void DecayAppKindRecord(LearnedAppKindRecord rec, DateTimeOffset nowUtc)
+    {
+        if (rec.LastSeenUtc != default && nowUtc - rec.LastSeenUtc >= TimeSpan.FromHours(1))
+        {
+            var days = (nowUtc - rec.LastSeenUtc).TotalDays;
+            var f = Math.Exp(-days / LearnedAppKindMemoryDays);
+            rec.GameMinutes *= f;
+            rec.VideoMinutes *= f;
+            rec.StreamMinutes *= f;
+            rec.CreativeMinutes *= f;
+        }
+        if (nowUtc > rec.LastSeenUtc)
+        {
+            rec.LastSeenUtc = nowUtc;
+        }
     }
 
     private LearnedAppKindRecord AppKind(string key, DateTimeOffset nowUtc)
@@ -2216,21 +2454,180 @@ public sealed class HeuristicBaselineTracker
         {
             _state.LearnedAppKinds[key] = rec = new LearnedAppKindRecord();
         }
-        rec.LastSeenUtc = nowUtc;
+        DecayAppKindRecord(rec, nowUtc);
         _state.LastSavedUtc = nowUtc;
         return rec;
     }
 
+    public const int AppEntryRetentionDays = 90;
+
     /// <summary>
-    /// One tick of behaviour: an app playing like a game (fullscreen, GPU-heavy, you at the controls), an app in front
-    /// while video decodes, or a process streaming out (mostly upload) with a remote-ish name.
+    /// Prunes app-specific learned entries (<c>AppHabits</c>, <c>AppCare</c>, <c>LearnedAppKinds</c>, <c>RecurringJobs</c>)
+    /// unused for <paramref name="maxUnusedDays"/> or more days without touching core baselines or undo history.
+    /// </summary>
+    public int PruneUnusedAppEntries(DateTimeOffset nowUtc, int maxUnusedDays = AppEntryRetentionDays)
+    {
+        _state.EnsureRoutinesNormalized();
+        var cutoff = nowUtc - TimeSpan.FromDays(Math.Max(1, maxUnusedDays));
+        var removed = 0;
+
+        foreach (var (key, rec) in _state.AppHabits.ToList())
+        {
+            var last = MaxUtc(rec.LastUpdatedUtc, MaxUtc(rec.PatienceUpdatedUtc, rec.DisplayPatienceUpdatedUtc));
+            if (last != default && last <= cutoff && _state.AppHabits.Remove(key))
+            {
+                removed++;
+            }
+        }
+
+        foreach (var (key, rec) in _state.AppCare.ToList())
+        {
+            if (rec.LastUpdatedUtc != default && rec.LastUpdatedUtc <= cutoff && _state.AppCare.Remove(key))
+            {
+                removed++;
+            }
+        }
+
+        foreach (var (key, rec) in _state.LearnedAppKinds.ToList())
+        {
+            var last = MaxUtc(rec.LastSeenUtc, rec.LastStreamUtc);
+            if (last != default && last <= cutoff && _state.LearnedAppKinds.Remove(key))
+            {
+                removed++;
+            }
+        }
+
+        foreach (var (key, rec) in _state.RecurringJobs.ToList())
+        {
+            rec.StartsUtc.RemoveAll(t => t <= cutoff);
+            if (rec.StartsUtc.Count == 0 && _state.RecurringJobs.Remove(key))
+            {
+                removed++;
+            }
+        }
+
+        if (removed > 0)
+        {
+            _state.LastSavedUtc = nowUtc;
+        }
+        return removed;
+    }
+
+    private static DateTimeOffset MaxUtc(DateTimeOffset a, DateTimeOffset b) => a >= b ? a : b;
+
+    /// <summary>
+    /// Compares <paramref name="currentHardwareHash"/> against the persisted hash; on hardware or standby-mode
+    /// change, partially softens signal baseline maturity so quiet/work floors re-adapt quickly without wiping
+    /// user <c>AppCare</c> verdicts, app habits, or <c>LearnedAdjustments</c> undo history.
+    /// </summary>
+    public bool ApplyHardwareCapabilityHash(string? currentHardwareHash, DateTimeOffset nowUtc)
+    {
+        if (string.IsNullOrWhiteSpace(currentHardwareHash))
+        {
+            return false;
+        }
+
+        _state.EnsureRoutinesNormalized();
+        if (string.IsNullOrWhiteSpace(_state.HardwareCapabilityHash))
+        {
+            _state.HardwareCapabilityHash = currentHardwareHash;
+            return false;
+        }
+
+        if (string.Equals(_state.HardwareCapabilityHash, currentHardwareHash, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        SoftenSignalMap(_state.Signals, nowUtc);
+        SoftenSignalMap(_state.BatterySignals, nowUtc);
+        SoftenSignalMap(_state.ContextSignals, nowUtc);
+        _state.HardwareCapabilityHash = currentHardwareHash;
+        _state.LastSavedUtc = nowUtc;
+        _pendingAdaptationNotes.Add("Hardware or standby capability change detected — softened signal baseline maturity for fast re-tuning while keeping your App Care and undo history.");
+        return true;
+    }
+
+    private void SoftenSignalMap(Dictionary<string, SignalBaselineRecord> map, DateTimeOffset nowUtc)
+    {
+        foreach (var rec in map.Values)
+        {
+            rec.QuietSampleMinutes = Math.Min(rec.QuietSampleMinutes * 0.25, 8.0);
+            rec.WorkSampleMinutes = Math.Min(rec.WorkSampleMinutes * 0.25, 5.0);
+            rec.IsPruned = false;
+            rec.PrunedNoiseReference = 0;
+            rec.ConsecutiveNoisyQuietMinutes = 0;
+            rec.ConsecutiveCalmQuietMinutes = 0;
+            rec.ReliabilityWeight = Math.Max(rec.ReliabilityWeight, GetNominalWeight(rec.SignalKey) * 0.75);
+            rec.LastUpdatedUtc = nowUtc;
+        }
+    }
+
+    /// <summary>Prunes stale low-minute unrecognized entries so transient utilities never accumulate unboundedly.</summary>
+    public int PruneStaleAppKinds(DateTimeOffset nowUtc)
+    {
+        _state.EnsureRoutinesNormalized();
+        if (_state.LearnedAppKinds.Count == 0)
+        {
+            return 0;
+        }
+
+        var removed = 0;
+        var staleCutoff = nowUtc.AddDays(-14);
+        var unrecognized = new List<(string Key, DateTimeOffset LastSeen)>();
+
+        foreach (var (key, rec) in _state.LearnedAppKinds.ToList())
+        {
+            if (IsSelfProcess(key) || IsOsHostNonPromotionProcess(key))
+            {
+                _state.LearnedAppKinds.Remove(key);
+                removed++;
+                continue;
+            }
+            var isRecognized = IsLearnedGame(key) || IsLearnedVideoApp(key) || IsLearnedStreamingHost(key) || IsLearnedCreativeApp(key);
+            if (isRecognized || rec.SuppressedKinds != ActivityFlags.Normal)
+            {
+                continue;
+            }
+            var totalMin = rec.GameMinutes + rec.VideoMinutes + rec.StreamMinutes + rec.CreativeMinutes;
+            if (rec.LastSeenUtc != default && rec.LastSeenUtc < staleCutoff && totalMin < 2.0)
+            {
+                _state.LearnedAppKinds.Remove(key);
+                removed++;
+            }
+            else
+            {
+                unrecognized.Add((key, rec.LastSeenUtc));
+            }
+        }
+
+        if (unrecognized.Count > MaxUnrecognizedAppKindEntries)
+        {
+            unrecognized.Sort((a, b) => a.LastSeen.CompareTo(b.LastSeen));
+            var excess = unrecognized.Count - MaxUnrecognizedAppKindEntries;
+            for (var i = 0; i < excess; i++)
+            {
+                if (_state.LearnedAppKinds.Remove(unrecognized[i].Key))
+                {
+                    removed++;
+                }
+            }
+        }
+
+        return removed;
+    }
+
+    /// <summary>
+    /// One tick of behaviour: an app playing like a game, playing/decoding video, streaming out remotely,
+    /// or performing sustained creative/dev work. Newly recognized apps are logged in <c>Learned From You</c>.
     /// </summary>
     public void ObserveAppBehaviour(
         DateTimeOffset nowUtc,
         double elapsedMinutes,
         string? gameLikeApp,
         string? videoApp,
-        string? streamingApp)
+        string? streamingApp,
+        string? creativeApp = null)
     {
         var dt = Math.Clamp(elapsedMinutes, 0.0, 1.0);
         if (dt <= 0)
@@ -2238,43 +2635,137 @@ public sealed class HeuristicBaselineTracker
             return;
         }
 
-        if (AppKey(gameLikeApp) is { Length: > 0 } g)
+        static bool IsEligible(string key) =>
+            key.Length > 0 && !IsSelfProcess(key) && !IsOsHostNonPromotionProcess(key);
+
+        void RecordRecognitionTransition(string key, string activityLabel, ActivityFlags kind, LearnedAppKindRecord? beforeSnapshot)
         {
-            var rec = AppKind(g, nowUtc);
-            rec.GameMinutes += dt;
-            var day = (int)(nowUtc.ToLocalTime().AddHours(-DayStartsAtHour).Date - DateTime.UnixEpoch.Date).TotalDays;
-            if (rec.LastGameDay != day)
+            NoteLearned(new LearnedAdjustment
             {
-                rec.LastGameDay = day;
-                rec.GameDays++;
+                AtUtc = nowUtc,
+                Kind = LearnedAdjustmentKind.AppActivity,
+                Subject = key,
+                Description = $"Recognised {key} as a {activityLabel} from how you use it",
+                BeforeAppKind = beforeSnapshot,
+                AppActivityKind = kind
+            });
+        }
+
+        if (AppKey(gameLikeApp) is var g && IsEligible(g))
+        {
+            _state.EnsureRoutinesNormalized();
+            var hadBefore = _state.LearnedAppKinds.TryGetValue(g, out var prevRec);
+            if (!hadBefore || (prevRec!.SuppressedKinds & ActivityFlags.Gaming) == 0)
+            {
+                var beforeSnapshot = hadBefore ? CopyAppKind(prevRec!) : null;
+                var wasGame = IsLearnedGame(g);
+                var rec = AppKind(g, nowUtc);
+                rec.GameMinutes += dt;
+                var day = (int)(nowUtc.ToLocalTime().AddHours(-DayStartsAtHour).Date - DateTime.UnixEpoch.Date).TotalDays;
+                if (rec.LastGameDay != day)
+                {
+                    rec.LastGameDay = day;
+                    rec.GameDays++;
+                }
+                if (!wasGame && IsLearnedGame(g))
+                {
+                    RecordRecognitionTransition(g, "game", ActivityFlags.Gaming, beforeSnapshot);
+                }
             }
         }
-        if (AppKey(videoApp) is { Length: > 0 } v)
+        if (AppKey(videoApp) is var v && IsEligible(v))
         {
-            AppKind(v, nowUtc).VideoMinutes += dt;
-        }
-        if (AppKey(streamingApp) is { Length: > 0 } s)
-        {
-            var rec = AppKind(s, nowUtc);
-            if (rec.LastStreamUtc == default || nowUtc - rec.LastStreamUtc > TimeSpan.FromMinutes(30))
+            _state.EnsureRoutinesNormalized();
+            var hadBefore = _state.LearnedAppKinds.TryGetValue(v, out var prevRec);
+            if (!hadBefore || (prevRec!.SuppressedKinds & ActivityFlags.WatchingVideo) == 0)
             {
-                rec.StreamOccasions++;
+                var beforeSnapshot = hadBefore ? CopyAppKind(prevRec!) : null;
+                var wasVideo = IsLearnedVideoApp(v);
+                AppKind(v, nowUtc).VideoMinutes += dt;
+                if (!wasVideo && IsLearnedVideoApp(v))
+                {
+                    RecordRecognitionTransition(v, "video player", ActivityFlags.WatchingVideo, beforeSnapshot);
+                }
             }
-            rec.LastStreamUtc = nowUtc;
-            rec.StreamMinutes += dt;
+        }
+        if (AppKey(streamingApp) is var s && IsEligible(s))
+        {
+            _state.EnsureRoutinesNormalized();
+            var hadBefore = _state.LearnedAppKinds.TryGetValue(s, out var prevRec);
+            if (!hadBefore || (prevRec!.SuppressedKinds & ActivityFlags.Remote) == 0)
+            {
+                var beforeSnapshot = hadBefore ? CopyAppKind(prevRec!) : null;
+                var wasStream = IsLearnedStreamingHost(s);
+                var rec = AppKind(s, nowUtc);
+                if (rec.LastStreamUtc == default || nowUtc - rec.LastStreamUtc > TimeSpan.FromMinutes(30))
+                {
+                    rec.StreamOccasions++;
+                }
+                rec.LastStreamUtc = nowUtc;
+                rec.StreamMinutes += dt;
+                if (!wasStream && IsLearnedStreamingHost(s))
+                {
+                    RecordRecognitionTransition(s, "streaming host", ActivityFlags.Remote, beforeSnapshot);
+                }
+            }
+        }
+        if (AppKey(creativeApp) is var c && IsEligible(c))
+        {
+            _state.EnsureRoutinesNormalized();
+            var hadBefore = _state.LearnedAppKinds.TryGetValue(c, out var prevRec);
+            if (!hadBefore || (prevRec!.SuppressedKinds & ActivityFlags.Creating) == 0)
+            {
+                var beforeSnapshot = hadBefore ? CopyAppKind(prevRec!) : null;
+                var wasCreative = IsLearnedCreativeApp(c);
+                AppKind(c, nowUtc).CreativeMinutes += dt;
+                if (!wasCreative && IsLearnedCreativeApp(c))
+                {
+                    RecordRecognitionTransition(c, "creative/dev tool", ActivityFlags.Creating, beforeSnapshot);
+                }
+            }
+        }
+
+        if (_state.LearnedAppKinds.Count > MaxUnrecognizedAppKindEntries)
+        {
+            PruneStaleAppKinds(nowUtc);
         }
     }
 
     public bool IsLearnedGame(string? app) =>
         AppKey(app) is { Length: > 0 } k && _state.LearnedAppKinds.TryGetValue(k, out var r)
+        && (r.SuppressedKinds & ActivityFlags.Gaming) == 0
         && r.GameMinutes >= LearnedGameMinutes && r.GameDays >= LearnedGameDays;
 
     public bool IsLearnedVideoApp(string? app) =>
-        AppKey(app) is { Length: > 0 } k && _state.LearnedAppKinds.TryGetValue(k, out var r) && r.VideoMinutes >= LearnedVideoMinutes;
+        AppKey(app) is { Length: > 0 } k && _state.LearnedAppKinds.TryGetValue(k, out var r)
+        && (r.SuppressedKinds & ActivityFlags.WatchingVideo) == 0
+        && r.VideoMinutes >= LearnedVideoMinutes;
 
     public bool IsLearnedStreamingHost(string? app) =>
         AppKey(app) is { Length: > 0 } k && _state.LearnedAppKinds.TryGetValue(k, out var r)
+        && (r.SuppressedKinds & ActivityFlags.Remote) == 0
         && r.StreamMinutes >= LearnedStreamMinutes && r.StreamOccasions >= LearnedStreamOccasions;
+
+    public bool IsLearnedCreativeApp(string? app) =>
+        AppKey(app) is { Length: > 0 } k && _state.LearnedAppKinds.TryGetValue(k, out var r)
+        && (r.SuppressedKinds & ActivityFlags.Creating) == 0
+        && r.CreativeMinutes >= LearnedCreativeMinutes;
+
+    /// <summary>Returns the parent <see cref="ActivityFlags"/> learned for an app from behavioral recognition (or <see cref="ActivityFlags.Normal"/>).</summary>
+    public ActivityFlags GetLearnedActivityForApp(string? app)
+    {
+        var key = AppKey(app);
+        if (key.Length == 0 || IsSelfProcess(key))
+        {
+            return ActivityFlags.Normal;
+        }
+        var flags = ActivityFlags.Normal;
+        if (IsLearnedGame(key)) flags |= ActivityFlags.Gaming;
+        if (IsLearnedVideoApp(key)) flags |= ActivityFlags.WatchingVideo;
+        if (IsLearnedStreamingHost(key)) flags |= ActivityFlags.Remote;
+        if (IsLearnedCreativeApp(key) || ActivityClassifier.IsKnownCreativeProcess(key)) flags |= ActivityFlags.Creating;
+        return flags;
+    }
 
     private const double AppAwayTrustEpisodes = 6.0;
     private const double AppHabitMemoryDays = 30.0;
@@ -2332,9 +2823,9 @@ public sealed class HeuristicBaselineTracker
 
     /// <summary>
     /// Passive feedback about a display-off with <paramref name="app"/> in front: input within seconds means it was too
-    /// soon (more patience); otherwise a little patience is given back. Returns the new patience.
+    /// soon (more patience scaled by <paramref name="weight"/>); otherwise a little patience is given back. Returns the new patience.
     /// </summary>
-    public double RecordAppDisplayOutcome(string? app, bool premature, DateTimeOffset nowUtc)
+    public double RecordAppDisplayOutcome(string? app, bool premature, DateTimeOffset nowUtc, double weight = 1.0)
     {
         var key = AppKey(app);
         if (key.Length == 0 || IsSelfProcess(key))
@@ -2342,10 +2833,19 @@ public sealed class HeuristicBaselineTracker
             return 0.0;
         }
         var current = GetAppDisplayPatienceMinutes(key, nowUtc);
+        var scale = Math.Clamp(weight, 0.0, 1.0);
+        if (premature && scale <= 0.0)
+        {
+            return current;
+        }
+        if (!premature && current <= 0.0)
+        {
+            return 0.0;
+        }
         var rec = AppHabit(key, nowUtc);
         var (beforeValue, beforeUtc) = (rec.DisplayPatienceMinutes, rec.DisplayPatienceUpdatedUtc);
         rec.DisplayPatienceMinutes = premature
-            ? Math.Min(MaxAppDisplayPatienceMinutes, current + AppDisplayPatienceStepMinutes)
+            ? Math.Min(MaxAppDisplayPatienceMinutes, current + AppDisplayPatienceStepMinutes * scale)
             : Math.Max(0.0, current - AppDisplayPatienceStepMinutes * 0.2);
         rec.DisplayPatienceUpdatedUtc = nowUtc;
         if (premature && rec.DisplayPatienceMinutes > current)
@@ -2428,6 +2928,537 @@ public sealed class HeuristicBaselineTracker
         rec.PatienceUpdatedUtc = nowUtc;
         _state.LastSavedUtc = nowUtc;
         return rec.PatienceMinutes;
+    }
+
+    // ------------------------------------------------------------------------------------------------------------
+    // Factorized Empirical Bayes activity & 2-state departure transition model (zero combinatorial pair buckets)
+    // ------------------------------------------------------------------------------------------------------------
+
+    private const double ActivityAwayMemoryDays = 30.0;
+
+    private static string FlagKey(ActivityFlags singleFlag) => singleFlag switch
+    {
+        ActivityFlags.Normal => nameof(ActivityFlags.Normal),
+        ActivityFlags.Gaming => nameof(ActivityFlags.Gaming),
+        ActivityFlags.WatchingVideo => nameof(ActivityFlags.WatchingVideo),
+        ActivityFlags.ListeningAudio => nameof(ActivityFlags.ListeningAudio),
+        ActivityFlags.Creating => nameof(ActivityFlags.Creating),
+        ActivityFlags.Call => nameof(ActivityFlags.Call),
+        ActivityFlags.Remote => nameof(ActivityFlags.Remote),
+        ActivityFlags.Locked => nameof(ActivityFlags.Locked),
+        _ => singleFlag.ToString()
+    };
+
+    private static string TransitionKey(DepartureTransitionKind transition) => transition switch
+    {
+        DepartureTransitionKind.CleanExit => nameof(DepartureTransitionKind.CleanExit),
+        DepartureTransitionKind.MidTask => nameof(DepartureTransitionKind.MidTask),
+        _ => transition.ToString()
+    };
+
+    private static double ComputeDecayFactor(DateTimeOffset lastUpdatedUtc, DateTimeOffset nowUtc, double memoryDays) =>
+        lastUpdatedUtc != default && nowUtc > lastUpdatedUtc
+            ? Math.Exp(-(nowUtc - lastUpdatedUtc).TotalDays / memoryDays)
+            : 1.0;
+
+    /// <summary>
+    /// Pure read-only decayed distribution computation: never mutates <paramref name="counts"/> or <c>LastUpdatedUtc</c>.
+    /// </summary>
+    private static double ReadDecayedDistribution(
+        double[]? counts,
+        DateTimeOffset lastUpdatedUtc,
+        DateTimeOffset nowUtc,
+        double memoryDays,
+        double[] destNormalized)
+    {
+        var nb = AwayBuckets.Count;
+        if (counts is null || counts.Length != nb)
+        {
+            Array.Clear(destNormalized, 0, nb);
+            return 0.0;
+        }
+
+        var rawSum = 0.0;
+        for (var i = 0; i < nb; i++)
+        {
+            rawSum += counts[i];
+        }
+        if (rawSum <= 0.0)
+        {
+            Array.Clear(destNormalized, 0, nb);
+            return 0.0;
+        }
+
+        var inv = 1.0 / rawSum;
+        for (var i = 0; i < nb; i++)
+        {
+            destNormalized[i] = counts[i] * inv;
+        }
+        return rawSum * ComputeDecayFactor(lastUpdatedUtc, nowUtc, memoryDays);
+    }
+
+    private static void ApplyActivityAwayDecay(ActivityAwayRecord rec, DateTimeOffset nowUtc)
+    {
+        if (rec.AwayCounts is null || rec.AwayCounts.Length != AwayBuckets.Count)
+        {
+            rec.AwayCounts = new double[AwayBuckets.Count];
+        }
+        if (rec.LastUpdatedUtc != default && nowUtc > rec.LastUpdatedUtc)
+        {
+            var f = Math.Exp(-(nowUtc - rec.LastUpdatedUtc).TotalDays / ActivityAwayMemoryDays);
+            for (var i = 0; i < rec.AwayCounts.Length; i++)
+            {
+                rec.AwayCounts[i] *= f;
+            }
+        }
+        if (nowUtc > rec.LastUpdatedUtc)
+        {
+            rec.LastUpdatedUtc = nowUtc;
+        }
+    }
+
+    private ActivityAwayRecord ActivityAwayHabit(ActivityFlags singleFlag, DateTimeOffset nowUtc)
+    {
+        _state.EnsureRoutinesNormalized();
+        var key = FlagKey(singleFlag);
+        if (!_state.ActivityAwayHabits.TryGetValue(key, out var rec))
+        {
+            _state.ActivityAwayHabits[key] = rec = new ActivityAwayRecord { LastUpdatedUtc = nowUtc };
+        }
+        ApplyActivityAwayDecay(rec, nowUtc);
+        return rec;
+    }
+
+    /// <summary>Extra minutes before display-off for a single <see cref="ActivityFlags"/> label (earned from quick-wakes, fades over ~30d).</summary>
+    public double GetActivityDisplayPatienceMinutes(ActivityFlags singleFlag, DateTimeOffset nowUtc)
+    {
+        if (singleFlag == ActivityFlags.Locked)
+        {
+            return 0.0;
+        }
+        _state.EnsureRoutinesNormalized();
+        var key = FlagKey(singleFlag);
+        if (!_state.ActivityAwayHabits.TryGetValue(key, out var rec) || rec.DisplayPatienceMinutes <= 0)
+        {
+            return 0.0;
+        }
+        return rec.DisplayPatienceMinutes * ComputeDecayFactor(rec.DisplayPatienceUpdatedUtc, nowUtc, ActivityAwayMemoryDays);
+    }
+
+    /// <summary>Highest active non-Locked display-patience bonus across all flags currently active.</summary>
+    public double GetMaxActivityDisplayPatienceMinutes(ActivityFlags activeFlags, DateTimeOffset nowUtc)
+    {
+        var max = 0.0;
+        foreach (var flag in ActivityFlagsHelper.EnumerateActiveFlags(activeFlags))
+        {
+            if (flag == ActivityFlags.Locked)
+            {
+                continue;
+            }
+            var patience = GetActivityDisplayPatienceMinutes(flag, nowUtc);
+            if (patience > max)
+            {
+                max = patience;
+            }
+        }
+        return max;
+    }
+
+    /// <summary>
+    /// Routes passive quick-wake feedback strictly into display patience for the active <paramref name="activeFlags"/>
+    /// (excluding <see cref="ActivityFlags.Locked"/>), splitting credit across concurrent flags and emitting undoable
+    /// <see cref="LearnedAdjustmentKind.ActivityDisplayPatience"/> entries. Never affects sleep patience.
+    /// </summary>
+    public double RecordActivityDisplayOutcome(
+        ActivityFlags activeFlags,
+        bool premature,
+        DateTimeOffset nowUtc,
+        double weight = 1.0)
+    {
+        var eligible = new List<ActivityFlags>();
+        foreach (var flag in ActivityFlagsHelper.EnumerateActiveFlags(activeFlags))
+        {
+            if (flag != ActivityFlags.Locked)
+            {
+                eligible.Add(flag);
+            }
+        }
+        if (eligible.Count == 0)
+        {
+            return 0.0;
+        }
+
+        var scale = Math.Clamp(weight, 0.0, 1.0);
+        if (premature && scale <= 0.0)
+        {
+            return eligible.Max(f => GetActivityDisplayPatienceMinutes(f, nowUtc));
+        }
+
+        var maxNew = 0.0;
+        var share = 1.0 / eligible.Count;
+        foreach (var flag in eligible)
+        {
+            var key = FlagKey(flag);
+            var current = GetActivityDisplayPatienceMinutes(flag, nowUtc);
+            if (!premature && current <= 0.0)
+            {
+                continue;
+            }
+            var rec = ActivityAwayHabit(flag, nowUtc);
+            var (beforeValue, beforeUtc) = (rec.DisplayPatienceMinutes, rec.DisplayPatienceUpdatedUtc);
+            rec.DisplayPatienceMinutes = premature
+                ? Math.Min(MaxAppDisplayPatienceMinutes, current + AppDisplayPatienceStepMinutes * scale * share)
+                : Math.Max(0.0, current - AppDisplayPatienceStepMinutes * 0.2 * share);
+            rec.DisplayPatienceUpdatedUtc = nowUtc;
+            maxNew = Math.Max(maxNew, rec.DisplayPatienceMinutes);
+            if (premature && rec.DisplayPatienceMinutes > current)
+            {
+                NoteLearned(new LearnedAdjustment
+                {
+                    AtUtc = nowUtc,
+                    Kind = LearnedAdjustmentKind.ActivityDisplayPatience,
+                    Subject = key,
+                    Description = $"You woke the screen right after it turned off during {key}: displays now wait {rec.DisplayPatienceMinutes:0.#}m longer during {key}",
+                    BeforeValue = beforeValue,
+                    BeforeUpdatedUtc = beforeUtc
+                });
+            }
+        }
+        _state.LastSavedUtc = nowUtc;
+        return maxNew;
+    }
+
+    private ActivityAwayRecord DepartureTransitionAwayHabit(DepartureTransitionKind transition, DateTimeOffset nowUtc)
+    {
+        _state.EnsureRoutinesNormalized();
+        var key = TransitionKey(transition);
+        if (!_state.DepartureTransitionAwayHabits.TryGetValue(key, out var rec))
+        {
+            _state.DepartureTransitionAwayHabits[key] = rec = new ActivityAwayRecord { LastUpdatedUtc = nowUtc };
+        }
+        ApplyActivityAwayDecay(rec, nowUtc);
+        return rec;
+    }
+
+    private static double ComputeSurvivalTarget(
+        double[] dist,
+        double lookAheadMinutes,
+        double returnProbability,
+        double minMinutes,
+        double maxMinutes)
+    {
+        var lo = Math.Max(0.5, minMinutes);
+        var hi = Math.Max(lo, maxMinutes);
+        var target = hi;
+        for (var t = lo; t <= hi; t += 0.5)
+        {
+            var st = Survival(dist, t);
+            if (st <= 1e-9 || (st - Survival(dist, t + lookAheadMinutes)) / st < returnProbability)
+            {
+                target = t;
+                break;
+            }
+        }
+        return Math.Clamp(target, lo, hi);
+    }
+
+    private static AwayContext MapFlagToAwayContext(ActivityFlags singleFlag) => singleFlag switch
+    {
+        ActivityFlags.Locked => AwayContext.Locked,
+        ActivityFlags.Gaming => AwayContext.GameOpen,
+        ActivityFlags.WatchingVideo or ActivityFlags.ListeningAudio => AwayContext.Media,
+        _ => AwayContext.Normal
+    };
+
+    /// <summary>
+    /// Computes the 2-state departure transition multiplier (<c>CleanExit</c> vs <c>MidTask</c>)
+    /// using pure read-only Empirical Bayes shrinkage over observed break durations when available.
+    /// Longer <c>CleanExit</c> absences relative to <c>MidTask</c> pull the multiplier toward <c>0.50</c> to sleep sooner.
+    /// </summary>
+    public double GetDepartureTransitionModifier(DepartureTransitionKind transition, DateTimeOffset nowUtc)
+    {
+        if (transition == DepartureTransitionKind.MidTask)
+        {
+            return ActivityPriors.MidTaskPriorWaitMultiplier;
+        }
+
+        _state.EnsureRoutinesNormalized();
+        var nb = AwayBuckets.Count;
+        var distBuf = new double[nb];
+        var cleanN = 0.0;
+        var cleanMean = 0.0;
+        if (_state.DepartureTransitionAwayHabits.TryGetValue(TransitionKey(DepartureTransitionKind.CleanExit), out var cleanRec)
+            && cleanRec is not null)
+        {
+            cleanN = ReadDecayedDistribution(cleanRec.AwayCounts, cleanRec.LastUpdatedUtc, nowUtc, ActivityAwayMemoryDays, distBuf);
+            if (cleanN > 0)
+            {
+                cleanMean = Quantile(distBuf, 0.5);
+            }
+        }
+
+        if (cleanN <= 0)
+        {
+            return ActivityPriors.CleanExitPriorWaitMultiplier;
+        }
+
+        var midRef = 20.0;
+        if (_state.DepartureTransitionAwayHabits.TryGetValue(TransitionKey(DepartureTransitionKind.MidTask), out var midRec)
+            && midRec is not null)
+        {
+            var midN = ReadDecayedDistribution(midRec.AwayCounts, midRec.LastUpdatedUtc, nowUtc, ActivityAwayMemoryDays, distBuf);
+            if (midN > 0)
+            {
+                midRef = Math.Max(4.0, Quantile(distBuf, 0.5));
+            }
+        }
+
+        // Longer CleanExit absences -> smaller midRef/cleanMean ratio -> lower multiplier (sleep sooner);
+        // short CleanExit absences -> ratio clamps at 1.00 (no premature speedup).
+        var observedRatio = Math.Clamp(midRef / Math.Max(1.0, cleanMean), 0.50, 1.00);
+        var w = cleanN / (cleanN + ActivityPriors.DepartureTransitionPriorN0);
+        return Math.Clamp(w * observedRatio + (1.0 - w) * ActivityPriors.CleanExitPriorWaitMultiplier, 0.50, 1.00);
+    }
+
+    /// <summary>
+    /// Pure read-only Empirical Bayes estimate for a single <see cref="ActivityFlags"/> label combining:
+    /// 1) pre-seeded Activity prior with virtual strength <c>n0</c> (`6..8`) blended via true local <c>n_act / (n_act + n0)</c>;
+    /// 2) Time-layer modulation gated strictly by true local <c>n_time</c> (never weekend-pooled counts);
+    /// 3) App residual shrinkage over the parent Activity (<c>n_app / (n_app + AppResidualPriorN0)</c>) so unseen apps generalize on day one.
+    /// </summary>
+    public SingleActivityEstimate EstimateSingleActivityPolicy(
+        ActivityFlags singleFlag,
+        DateTimeOffset absenceStartUtc,
+        double lookAheadMinutes,
+        double returnProbability,
+        double sleepMinMinutes,
+        double sleepMaxMinutes,
+        double displayMinMinutes,
+        double displayMaxMinutes,
+        string? app = null,
+        DepartureTransitionKind departureTransition = DepartureTransitionKind.MidTask)
+    {
+        var depMult = GetDepartureTransitionModifier(departureTransition, absenceStartUtc);
+        return EstimateSingleActivityPolicyCore(
+            singleFlag,
+            absenceStartUtc,
+            lookAheadMinutes,
+            returnProbability,
+            sleepMinMinutes,
+            sleepMaxMinutes,
+            displayMinMinutes,
+            displayMaxMinutes,
+            app,
+            departureTransition,
+            depMult);
+    }
+
+    private SingleActivityEstimate EstimateSingleActivityPolicyCore(
+        ActivityFlags singleFlag,
+        DateTimeOffset absenceStartUtc,
+        double lookAheadMinutes,
+        double returnProbability,
+        double sleepMinMinutes,
+        double sleepMaxMinutes,
+        double displayMinMinutes,
+        double displayMaxMinutes,
+        string? app,
+        DepartureTransitionKind departureTransition,
+        double depMult)
+    {
+        _state.EnsureRoutinesNormalized();
+        var prior = ActivityPriors.Get(singleFlag, _state.Archetype);
+        var n0 = prior.PriorStrengthN0;
+        var nb = AwayBuckets.Count;
+
+        var scratchDist = new double[nb];
+        var actN = 0.0;
+        if (_state.ActivityAwayHabits.TryGetValue(FlagKey(singleFlag), out var actRec) && actRec is not null)
+        {
+            actN = ReadDecayedDistribution(actRec.AwayCounts, actRec.LastUpdatedUtc, absenceStartUtc, ActivityAwayMemoryDays, scratchDist);
+        }
+
+        var wAct = actN > 0 ? actN / (actN + n0) : 0.0;
+        var blendedDist = new double[nb];
+        var sleepEstimate = prior.DefaultSleepWaitMinutes;
+        var displayEstimate = prior.DefaultDisplayPatienceMinutes;
+
+        if (actN > 0)
+        {
+            for (var b = 0; b < nb; b++)
+            {
+                blendedDist[b] = wAct * scratchDist[b] + (1.0 - wAct) * prior.PriorAwayDistribution[b];
+            }
+            var obsSleep = ComputeSurvivalTarget(scratchDist, lookAheadMinutes, returnProbability, sleepMinMinutes, sleepMaxMinutes);
+            var obsDisplay = ComputeSurvivalTarget(scratchDist, HeuristicAutoSleepEvaluator.DisplayLookAheadMinutes, HeuristicAutoSleepEvaluator.DisplayReturnProbability, displayMinMinutes, displayMaxMinutes);
+            sleepEstimate = wAct * obsSleep + (1.0 - wAct) * prior.DefaultSleepWaitMinutes;
+            displayEstimate = wAct * obsDisplay + (1.0 - wAct) * prior.DefaultDisplayPatienceMinutes;
+        }
+        else
+        {
+            Array.Copy(prior.PriorAwayDistribution, blendedDist, nb);
+        }
+
+        // Factorized Time layer: strictly uses true local n (never pooled weekend counts)
+        var localTimeN = 0.0;
+        if (!IsRoutineDriftGuardActive(absenceStartUtc))
+        {
+            var local = absenceStartUtc.ToLocalTime();
+            var timeSnap = AwayDistribution(RoutineDay(local), local.Hour, MapFlagToAwayContext(singleFlag), app: null);
+            localTimeN = Math.Max(timeSnap.LocalEpisodes, timeSnap.DayOfWeekLocalEpisodes);
+            if (localTimeN > 0 && timeSnap.Distribution.Length == nb && timeSnap.Distribution.Sum() > 0)
+            {
+                var timeScale = singleFlag == ActivityFlags.Normal ? 1.0 : 0.5;
+                var wTime = timeScale * (localTimeN / (localTimeN + n0));
+                for (var b = 0; b < nb; b++)
+                {
+                    blendedDist[b] = wTime * timeSnap.Distribution[b] + (1.0 - wTime) * blendedDist[b];
+                }
+                var timeSleep = ComputeSurvivalTarget(timeSnap.Distribution, lookAheadMinutes, returnProbability, sleepMinMinutes, sleepMaxMinutes);
+                var timeDisplay = ComputeSurvivalTarget(timeSnap.Distribution, HeuristicAutoSleepEvaluator.DisplayLookAheadMinutes, HeuristicAutoSleepEvaluator.DisplayReturnProbability, displayMinMinutes, displayMaxMinutes);
+                sleepEstimate = wTime * timeSleep + (1.0 - wTime) * sleepEstimate;
+                displayEstimate = wTime * timeDisplay + (1.0 - wTime) * displayEstimate;
+            }
+        }
+
+        // App residual shrinkage over parent Activity: unseen apps (n_app == 0) inherit 100% of parent Activity on day one
+        var appN = 0.0;
+        var wApp = 0.0;
+        var appKey = AppKey(app);
+        if (appKey.Length > 0 && !IsSelfProcess(appKey) && _state.AppHabits.TryGetValue(appKey, out var appRec) && appRec is not null)
+        {
+            appN = ReadDecayedDistribution(appRec.AwayCounts, appRec.LastUpdatedUtc, absenceStartUtc, AppHabitMemoryDays, scratchDist);
+            if (appN > 0)
+            {
+                wApp = appN / (appN + ActivityPriors.AppResidualPriorN0);
+                for (var b = 0; b < nb; b++)
+                {
+                    blendedDist[b] = wApp * scratchDist[b] + (1.0 - wApp) * blendedDist[b];
+                }
+                var appSleep = ComputeSurvivalTarget(scratchDist, lookAheadMinutes, returnProbability, sleepMinMinutes, sleepMaxMinutes);
+                var appDisplay = ComputeSurvivalTarget(scratchDist, HeuristicAutoSleepEvaluator.DisplayLookAheadMinutes, HeuristicAutoSleepEvaluator.DisplayReturnProbability, displayMinMinutes, displayMaxMinutes);
+                sleepEstimate = wApp * appSleep + (1.0 - wApp) * sleepEstimate;
+                displayEstimate = wApp * appDisplay + (1.0 - wApp) * displayEstimate;
+            }
+        }
+
+        if (departureTransition == DepartureTransitionKind.CleanExit)
+        {
+            sleepEstimate = Math.Max(1.0, sleepEstimate * depMult);
+            displayEstimate = Math.Max(1.0, displayEstimate * depMult);
+        }
+
+        var activityDisplayPatience = GetActivityDisplayPatienceMinutes(singleFlag, absenceStartUtc);
+        if (activityDisplayPatience > 0.0)
+        {
+            displayEstimate = Math.Min(displayMaxMinutes, displayEstimate + activityDisplayPatience);
+        }
+
+        return new SingleActivityEstimate(
+            Flag: singleFlag,
+            LocalActivityObservations: actN,
+            PriorStrengthN0: n0,
+            ActivityObservationWeight: wAct,
+            LocalTimeObservations: localTimeN,
+            LocalAppObservations: appN,
+            AppObservationWeight: wApp,
+            SleepWaitMinutes: sleepEstimate,
+            DisplayPatienceMinutes: displayEstimate,
+            BlendedAwayDistribution: blendedDist,
+            SignalTrustMultipliers: prior.SignalTrustMultipliers);
+    }
+
+    private static void ApplyAppHabitDecay(AppHabitRecord rec, DateTimeOffset nowUtc)
+    {
+        if (rec.AwayCounts is null || rec.AwayCounts.Length != AwayBuckets.Count)
+        {
+            rec.AwayCounts = new double[AwayBuckets.Count];
+        }
+        if (rec.LastUpdatedUtc != default && nowUtc > rec.LastUpdatedUtc)
+        {
+            var f = Math.Exp(-(nowUtc - rec.LastUpdatedUtc).TotalDays / AppHabitMemoryDays);
+            for (var i = 0; i < rec.AwayCounts.Length; i++)
+            {
+                rec.AwayCounts[i] *= f;
+            }
+        }
+        if (nowUtc > rec.LastUpdatedUtc)
+        {
+            rec.LastUpdatedUtc = nowUtc;
+        }
+    }
+
+    /// <summary>
+    /// Multitasking policy composition across concurrent active flags:
+    /// evaluates each single flag independently and takes the <c>max</c> sleep wait, <c>max</c> display patience,
+    /// and <c>max</c> per-signal trust so concurrent activities never lose display/sleep protection or signal trust.
+    /// </summary>
+    public MultitaskActivityPolicy EvaluateMultitaskPolicy(
+        ActivityFlags activeFlags,
+        DateTimeOffset absenceStartUtc,
+        double lookAheadMinutes,
+        double returnProbability,
+        double sleepMinMinutes,
+        double sleepMaxMinutes,
+        double displayMinMinutes,
+        double displayMaxMinutes,
+        string? app = null,
+        DepartureTransitionKind departureTransition = DepartureTransitionKind.MidTask)
+    {
+        var depMult = GetDepartureTransitionModifier(departureTransition, absenceStartUtc);
+        var components = new List<SingleActivityEstimate>(ActivityFlagsHelper.CountActiveFlags(activeFlags));
+        foreach (var flag in ActivityFlagsHelper.EnumerateActiveFlags(activeFlags))
+        {
+            components.Add(EstimateSingleActivityPolicyCore(
+                flag,
+                absenceStartUtc,
+                lookAheadMinutes,
+                returnProbability,
+                sleepMinMinutes,
+                sleepMaxMinutes,
+                displayMinMinutes,
+                displayMaxMinutes,
+                app,
+                departureTransition,
+                depMult));
+        }
+
+        var maxSleep = double.MinValue;
+        var maxDisplay = double.MinValue;
+        for (var i = 0; i < components.Count; i++)
+        {
+            if (components[i].SleepWaitMinutes > maxSleep) maxSleep = components[i].SleepWaitMinutes;
+            if (components[i].DisplayPatienceMinutes > maxDisplay) maxDisplay = components[i].DisplayPatienceMinutes;
+        }
+
+        IReadOnlyDictionary<string, double> composedTrust;
+        if (components.Count == 1)
+        {
+            composedTrust = components[0].SignalTrustMultipliers;
+        }
+        else
+        {
+            var merged = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+            for (var i = 0; i < components.Count; i++)
+            {
+                foreach (var (key, trust) in components[i].SignalTrustMultipliers)
+                {
+                    merged[key] = merged.TryGetValue(key, out var existing)
+                        ? Math.Max(existing, trust)
+                        : trust;
+                }
+            }
+            composedTrust = merged;
+        }
+
+        return new MultitaskActivityPolicy(
+            ActiveFlags: activeFlags,
+            DepartureTransition: departureTransition,
+            DepartureWaitMultiplier: depMult,
+            SleepWaitMinutes: maxSleep,
+            DisplayPatienceMinutes: maxDisplay,
+            SignalTrustMultipliers: composedTrust,
+            ComponentEstimates: components);
     }
 
     private static double Survival(double[] dist, double minutes)
@@ -3005,6 +4036,13 @@ public sealed class HeuristicBaselineTracker
                     displayHabit.DisplayPatienceUpdatedUtc = target.BeforeUpdatedUtc;
                 }
                 break;
+            case LearnedAdjustmentKind.ActivityDisplayPatience:
+                if (_state.ActivityAwayHabits.TryGetValue(target.Subject, out var actDisplayHabit))
+                {
+                    actDisplayHabit.DisplayPatienceMinutes = target.BeforeValue;
+                    actDisplayHabit.DisplayPatienceUpdatedUtc = target.BeforeUpdatedUtc;
+                }
+                break;
             case LearnedAdjustmentKind.MediaPatience:
                 _state.MediaPatienceMinutes = target.BeforeValue;
                 _state.MediaPatienceUpdatedUtc = target.BeforeUpdatedUtc;
@@ -3013,6 +4051,36 @@ public sealed class HeuristicBaselineTracker
                 _state.HibernateCaution = target.BeforeValue;
                 _state.HibernateCautionUpdatedUtc = target.BeforeUpdatedUtc;
                 break;
+            case LearnedAdjustmentKind.AppActivity:
+            {
+                var suppressed = target.AppActivityKind != ActivityFlags.Normal
+                    ? target.AppActivityKind
+                    : GetLearnedActivityForApp(target.Subject);
+                var rec = target.BeforeAppKind is { } prevKind
+                    ? CopyAppKind(prevKind)
+                    : new LearnedAppKindRecord { LastSeenUtc = nowUtc };
+                if ((suppressed & ActivityFlags.Gaming) != 0)
+                {
+                    rec.GameMinutes = 0;
+                    rec.GameDays = 0;
+                }
+                if ((suppressed & ActivityFlags.WatchingVideo) != 0)
+                {
+                    rec.VideoMinutes = 0;
+                }
+                if ((suppressed & ActivityFlags.Remote) != 0)
+                {
+                    rec.StreamMinutes = 0;
+                    rec.StreamOccasions = 0;
+                }
+                if ((suppressed & ActivityFlags.Creating) != 0)
+                {
+                    rec.CreativeMinutes = 0;
+                }
+                rec.SuppressedKinds |= suppressed;
+                _state.LearnedAppKinds[target.Subject] = rec;
+                break;
+            }
         }
         _state.LastSavedUtc = nowUtc;
         return undone;
@@ -3173,9 +4241,11 @@ public sealed class HeuristicBaselineTracker
         var games = kinds.Where(IsLearnedGame).ToList();
         var videos = kinds.Where(IsLearnedVideoApp).ToList();
         var hosts = kinds.Where(IsLearnedStreamingHost).ToList();
+        var creative = kinds.Where(IsLearnedCreativeApp).ToList();
         var jobs = DescribeRecurringJobs().ToList();
         sb.AppendLine($"  Recurring jobs while you're away: {(jobs.Count == 0 ? "none spotted yet" : string.Join(" · ", jobs))}");
-        sb.AppendLine($"  Recognised from how you use them: games {(games.Count == 0 ? "—" : string.Join(", ", games))} · video players {(videos.Count == 0 ? "—" : string.Join(", ", videos))} · streaming hosts {(hosts.Count == 0 ? "—" : string.Join(", ", hosts))}");
+        var creativePart = creative.Count > 0 ? $" · creative apps {string.Join(", ", creative)}" : string.Empty;
+        sb.AppendLine($"  Recognised from how you use them: games {(games.Count == 0 ? "—" : string.Join(", ", games))} · video players {(videos.Count == 0 ? "—" : string.Join(", ", videos))} · streaming hosts {(hosts.Count == 0 ? "—" : string.Join(", ", hosts))}{creativePart}");
         sb.AppendLine("  Apps working while you're away (evidence fades over ~30 days):");
         if (apps.Count == 0)
         {
@@ -3325,6 +4395,7 @@ public sealed class HeuristicBaselineTracker
     {
         var state = new HeuristicBaselineState
         {
+            SchemaVersion = HeuristicBaselineState.CurrentSchemaVersion,
             CreatedUtc = nowUtc,
             LastSavedUtc = nowUtc
         };
@@ -3342,5 +4413,113 @@ public sealed class HeuristicBaselineTracker
             };
         }
         return state;
+    }
+
+    public void RecordSleepTriggered(DateTimeOffset nowUtc)
+    {
+        var bucket = GetOrCreateOutcomeBucket(nowUtc);
+        bucket.Sleeps++;
+    }
+
+    public void RecordPrematureSleep(DateTimeOffset nowUtc)
+    {
+        var bucket = GetOrCreateOutcomeBucket(nowUtc);
+        bucket.PrematureSleeps++;
+    }
+
+    public void RecordAwakeWhileAway(DateTimeOffset nowUtc, double minutes)
+    {
+        if (!double.IsFinite(minutes) || minutes <= 0.0)
+        {
+            return;
+        }
+        var bucket = GetOrCreateOutcomeBucket(nowUtc);
+        bucket.AwakeWhileAwayMinutes += minutes;
+    }
+
+    /// <summary>Pure read-only 7-day outcome rollup (PrematureSleeps vs AwakeWhileAwayMinutes).</summary>
+    public OutcomeWindowSummary GetSevenDayOutcomeSummary(DateTimeOffset nowUtc)
+    {
+        _state.EnsureRoutinesNormalized();
+        var cutoffDate = nowUtc.UtcDateTime.Date.AddDays(-6);
+        var sleeps = 0;
+        var premature = 0;
+        var awakeAway = 0.0;
+        foreach (var b in _state.RecentDailyOutcomes)
+        {
+            if (DateTime.TryParseExact(b.DayKey, "yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out var d)
+                && d >= cutoffDate)
+            {
+                sleeps += Math.Max(0, b.Sleeps);
+                premature += Math.Max(0, b.PrematureSleeps);
+                if (double.IsFinite(b.AwakeWhileAwayMinutes) && b.AwakeWhileAwayMinutes > 0)
+                {
+                    awakeAway += b.AwakeWhileAwayMinutes;
+                }
+            }
+        }
+        return new OutcomeWindowSummary(7, sleeps, premature, awakeAway);
+    }
+
+    /// <summary>
+    /// Pure read-only learning confidence indicator over true decayed local activity breaks
+    /// (never weekend-pooled counts).
+    /// </summary>
+    public LearningConfidenceInfo GetLearningConfidence(ActivityFlags activeActivities, DateTimeOffset nowUtc)
+    {
+        _state.EnsureRoutinesNormalized();
+        var dominantFlag = ActivityFlags.Normal;
+        var bestPrior = 0.0;
+        foreach (var flag in ActivityFlagsHelper.EnumerateActiveFlags(activeActivities))
+        {
+            if (flag == ActivityFlags.Normal)
+            {
+                continue;
+            }
+            var priorStrength = ActivityPriors.Get(flag, _state.Archetype).PriorStrengthN0;
+            if (dominantFlag == ActivityFlags.Normal || priorStrength > bestPrior)
+            {
+                dominantFlag = flag;
+                bestPrior = priorStrength;
+            }
+        }
+
+        var priorN0 = ActivityPriors.Get(dominantFlag, _state.Archetype).PriorStrengthN0;
+        var target = Math.Max(1, (int)Math.Round(priorN0));
+        var localN = 0.0;
+        if (_state.ActivityAwayHabits.TryGetValue(FlagKey(dominantFlag), out var actRec) && actRec is not null)
+        {
+            var buf = new double[AwayBuckets.Count];
+            localN = ReadDecayedDistribution(actRec.AwayCounts, actRec.LastUpdatedUtc, nowUtc, ActivityAwayMemoryDays, buf);
+        }
+        var localBreaks = Math.Max(0, (int)Math.Round(localN));
+        var stillLearning = localBreaks < target;
+        var label = stillLearning
+            ? $"Still learning ({localBreaks}/{target} local breaks)"
+            : $"Personalized ({localBreaks} local breaks)";
+        var detail = $"{dominantFlag} breaks (prior n0={target})";
+        return new LearningConfidenceInfo(stillLearning, localBreaks, target, label, detail);
+    }
+
+    private DailyOutcomeBucket GetOrCreateOutcomeBucket(DateTimeOffset nowUtc)
+    {
+        _state.EnsureRoutinesNormalized();
+        var dayDate = nowUtc.UtcDateTime.Date;
+        var cutoff = dayDate.AddDays(-6);
+        _state.RecentDailyOutcomes.RemoveAll(b =>
+            !DateTime.TryParseExact(b.DayKey, "yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out var d)
+            || d < cutoff);
+
+        var key = dayDate.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
+        foreach (var existing in _state.RecentDailyOutcomes)
+        {
+            if (string.Equals(existing.DayKey, key, StringComparison.Ordinal))
+            {
+                return existing;
+            }
+        }
+        var created = new DailyOutcomeBucket { DayKey = key };
+        _state.RecentDailyOutcomes.Add(created);
+        return created;
     }
 }

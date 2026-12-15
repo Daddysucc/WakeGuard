@@ -24,12 +24,14 @@ public sealed partial class WindowsSystemPowerController : ISystemPowerControlle
     private static readonly IntPtr HwndBroadcast = new(0xFFFF);
 
     private readonly IProcessRunner _runner;
+    private readonly SystemPowerCapabilities _startupCapabilities;
     private Win32HiddenWindow? _topLevelSink;
     private bool _disposed;
 
     public WindowsSystemPowerController(IProcessRunner runner)
     {
         _runner = runner;
+        _startupCapabilities = ProbePowerCapabilities();
     }
 
     public string CurrentExecutionStateSummary { get; private set; } = "ES_CONTINUOUS (None)";
@@ -125,11 +127,45 @@ public sealed partial class WindowsSystemPowerController : ISystemPowerControlle
                 : "SetThreadExecutionState(ES_CONTINUOUS)");
     }
 
-    public bool IsHibernateAvailable() =>
-        TryReadPowerCapabilities(out var caps) && caps.SystemS4 != 0 && caps.HiberFilePresent != 0;
+    public SystemPowerCapabilities GetPowerCapabilities() => _startupCapabilities;
 
-    public bool IsModernStandbyS0ix() =>
-        TryReadPowerCapabilities(out var caps) && caps.AoAc != 0;
+    public bool IsHibernateAvailable() =>
+        _startupCapabilities.IsHibernateAvailable
+        || (TryReadPowerCapabilities(out var caps) && caps.SystemS4 != 0 && caps.HiberFilePresent != 0);
+
+    public bool IsModernStandbyS0ix() => _startupCapabilities.IsModernStandbyS0ix;
+
+    private static SystemPowerCapabilities ProbePowerCapabilities()
+    {
+        if (!TryReadPowerCapabilities(out var caps))
+        {
+            return new SystemPowerCapabilities(
+                StandbyMode: StandbyMode.ClassicS3,
+                IsModernStandbyS0ix: false,
+                SupportsS3: true,
+                IsHibernateAvailable: true,
+                HasLid: false,
+                HasBattery: false);
+        }
+
+        var isS0ix = caps.AoAc != 0;
+        var supportsS3 = caps.SystemS3 != 0;
+        var hibernateAvail = caps.SystemS4 != 0 && caps.HiberFilePresent != 0;
+        var hasLid = caps.LidPresent != 0;
+        var hasBattery = caps.SystemBatteriesPresent != 0 && caps.BatteriesAreShortTerm == 0;
+        var mode = isS0ix
+            ? StandbyMode.ModernStandbyS0ix
+            : (supportsS3 ? StandbyMode.ClassicS3 : StandbyMode.Unknown);
+
+        return new SystemPowerCapabilities(
+            StandbyMode: mode,
+            IsModernStandbyS0ix: isS0ix,
+            SupportsS3: supportsS3,
+            IsHibernateAvailable: hibernateAvail,
+            HasLid: hasLid,
+            HasBattery: hasBattery,
+            AoAcConnectivitySupported: caps.AoAcConnectivitySupported != 0);
+    }
 
     private static (uint PrevState, int Win32Error) InvokeExecutionStateOnConsistentThread(uint flags)
     {

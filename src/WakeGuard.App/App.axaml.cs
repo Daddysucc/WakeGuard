@@ -64,7 +64,8 @@ public partial class App : Application
             var db = new WakeGuardDatabase();
             db.Initialize();
             var store = new WakeGuardStore(db);
-            var configStore = new SleepControlConfigStore(store);
+            var userProfileStore = new UserLearnedProfileStore();
+            var configStore = new SleepControlConfigStore(store, userProfileStore);
 
             ApplyThemePreference(configStore.LoadThemePreference());
 
@@ -111,10 +112,12 @@ public partial class App : Application
                 audioProvider,
                 gameDetectionProvider,
                 remoteSessionProvider,
-                displayStateProvider: () => _powerListener.CurrentDisplayState);
+                displayStateProvider: () => _powerListener.CurrentDisplayState,
+                lidClosedProvider: () => _powerListener.IsLidClosed);
             var powerController = new WindowsSystemPowerController(runner);
             powerController.InitializeOnUiThread();
             var mitigationController = new WindowsSystemMitigationController(runner);
+            var hardwareProfileProvider = new WindowsHardwareProfileProvider(powerController);
 
             MainWindowViewModel? vmRef = null;
             BlockersViewModel? blockersVmRef = null;
@@ -164,7 +167,8 @@ public partial class App : Application
                 }),
                 mitigationController: mitigationController,
                 lastWakeProvider: () => _monitoring.GetLatestWakeInfo(),
-                freshExternalRequestsRefresher: ct => _monitoring.RefreshActiveExternalRequestsNowAsync(ct));
+                freshExternalRequestsRefresher: ct => _monitoring.RefreshActiveExternalRequestsNowAsync(ct),
+                hardwareProfileProvider: hardwareProfileProvider);
 
             _overrideService.EntityLeftAllowed += (_, args) =>
                 Dispatcher.UIThread.Post(() =>

@@ -58,6 +58,16 @@
                                 MaxLines="1"
                                 TextTrimming="CharacterEllipsis"
                                 ToolTip.Tip="{Binding ModeBannerSubtitle}" />
+                            <TextBlock
+                                x:Name="DecisionReasonTextBlock"
+                                Text="{Binding DecisionReasonText}"
+                                IsVisible="{Binding HasDecisionReason}"
+                                FontFamily="{DynamicResource MonoFont}"
+                                FontSize="11.5"
+                                Foreground="{DynamicResource AccentTextBrush}"
+                                MaxLines="1"
+                                TextTrimming="CharacterEllipsis"
+                                ToolTip.Tip="{Binding DecisionReasonText}" />
                         </StackPanel>
 
                         <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Top">
@@ -124,8 +134,13 @@
                                 Spacing="4"
                                 VerticalAlignment="Center"
                                 Background="Transparent"
-                                ToolTip.Tip="Weighted sum of CPU, GPU, Disk I/O, and Network above quiet floors. Holds awake above the Hold threshold and resets below Release.">
-                                <TextBlock Text="COMPOSITE WORK SCORE" FontSize="10.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" />
+                                ToolTip.Tip="Background Work Score: weighted sum of CPU, GPU, Disk I/O, and Network above quiet floors. Holds sleep after you step away above Hold and resets below Release.">
+                                <TextBlock
+                                    x:Name="BackgroundWorkScoreTitleBlock"
+                                    Text="BACKGROUND WORK SCORE"
+                                    FontSize="10.5"
+                                    FontWeight="SemiBold"
+                                    Foreground="{DynamicResource TextMutedBrush}" />
                                 <TextBlock
                                     Classes="tnum"
                                     Text="{Binding CompositeScoreValueText}"
@@ -136,6 +151,11 @@
                                     Classes="tnum"
                                     Text="{Binding CompositeThresholdsText}"
                                     FontSize="11.5"
+                                    Foreground="{DynamicResource TextMutedBrush}"
+                                    TextWrapping="Wrap" />
+                                <TextBlock
+                                    Text="Holds sleep after you step away"
+                                    FontSize="11"
                                     Foreground="{DynamicResource TextMutedBrush}"
                                     TextWrapping="Wrap" />
                             </StackPanel>
@@ -162,6 +182,57 @@
                                     Foreground="{DynamicResource TextMutedBrush}"
                                     TextWrapping="Wrap"
                                     IsVisible="{Binding HasSessionPatience}" />
+                            </StackPanel>
+                        </Grid>
+                    </Border>
+
+                    <!-- 7-Day Outcomes & Learning Confidence Strip -->
+                    <Border Classes="inset" Padding="14,10">
+                        <Grid ColumnDefinitions="*,Auto,*">
+                            <StackPanel
+                                Grid.Column="0"
+                                Spacing="3"
+                                VerticalAlignment="Center"
+                                Background="Transparent"
+                                ToolTip.Tip="Rolling 7-day Heuristic outcomes: premature sleeps (returning within 10m of sleep) vs. unheld idle minutes while away (>= 10m).">
+                                <TextBlock Text="7-DAY OUTCOMES" FontSize="10.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" />
+                                <TextBlock
+                                    x:Name="SevenDayOutcomesTextBlock"
+                                    Classes="tnum"
+                                    Text="{Binding SevenDayOutcomesText}"
+                                    FontSize="13"
+                                    FontWeight="SemiBold"
+                                    Foreground="{DynamicResource TextPrimaryBrush}"
+                                    TextWrapping="Wrap" />
+                                <TextBlock
+                                    Text="{Binding SevenDayOutcomesDetailText}"
+                                    FontSize="11"
+                                    Foreground="{DynamicResource TextMutedBrush}"
+                                    TextWrapping="Wrap" />
+                            </StackPanel>
+
+                            <Border Grid.Column="1" Classes="v-divider" Margin="14,2" />
+
+                            <StackPanel
+                                Grid.Column="2"
+                                Spacing="3"
+                                VerticalAlignment="Center"
+                                Background="Transparent"
+                                ToolTip.Tip="Empirical Bayes shrinkage confidence over true local break observations for the current activity compared with its prior strength n0.">
+                                <TextBlock Text="LEARNING CONFIDENCE" FontSize="10.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" />
+                                <TextBlock
+                                    x:Name="LearningConfidenceTextBlock"
+                                    Classes="tnum"
+                                    Text="{Binding LearningConfidenceText}"
+                                    FontSize="13"
+                                    FontWeight="SemiBold"
+                                    Foreground="{DynamicResource TextPrimaryBrush}"
+                                    TextWrapping="Wrap" />
+                                <TextBlock
+                                    Text="{Binding LearningConfidenceDetailText}"
+                                    FontSize="11"
+                                    Foreground="{DynamicResource TextMutedBrush}"
+                                    TextWrapping="Wrap" />
                             </StackPanel>
                         </Grid>
                     </Border>
@@ -648,7 +719,7 @@
                                     <TextBlock Grid.Column="1" Classes="table-col-header" HorizontalAlignment="Right" Text="Current" ToolTip.Tip="Current live raw reading for this signal." />
                                     <TextBlock Grid.Column="2" Classes="table-col-header" Text="Floor / Edge" ToolTip.Tip="Learned quiet median (Floor) / quiet 85th percentile (Edge)." />
                                     <TextBlock Grid.Column="3" Classes="table-col-header" HorizontalAlignment="Right" Text="Weight" ToolTip.Tip="Current dynamic reliability weight assigned to this signal." />
-                                    <TextBlock Grid.Column="4" Classes="table-col-header" HorizontalAlignment="Right" Text="Score" ToolTip.Tip="Contribution to the Composite Work Score right now (* indicates relative surge)." />
+                                    <TextBlock Grid.Column="4" Classes="table-col-header" HorizontalAlignment="Right" Text="Score" ToolTip.Tip="Contribution to the Background Work Score right now (* indicates relative surge; holds sleep after you step away)." />
                                     <TextBlock Grid.Column="5" Classes="table-col-header" Text="Status" ToolTip.Tip="Signal health &amp; quiet-learning progress (learns after 5m idle; saved across reboots)." />
                                     <TextBlock Grid.Column="6" Classes="table-col-header" Text="Notes" ToolTip.Tip="45s rolling average, active work typical value, and quiet learning progress." />
                                 </Grid>

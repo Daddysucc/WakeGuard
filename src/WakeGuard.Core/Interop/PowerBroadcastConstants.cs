@@ -10,6 +10,7 @@ public static class PowerBroadcastConstants
 
     public static readonly Guid GuidConsoleDisplayState = new("6fe69556-704a-47a0-8f24-c28d936fda47");
     public static readonly Guid GuidActivePowerScheme = new("31f9f286-5084-42fe-b720-2b0264993763");
+    public static readonly Guid GuidLidSwitchStateChange = new("ba3e0f4d-b817-4094-a2d1-d56379e6a0f3");
 
     public static readonly Guid GuidVideoSubgroup = new("7516b95f-f776-4464-8c53-06167f40cc99");
     public static readonly Guid GuidVideoIdle = new("3c0bc021-c8a8-4e07-a973-6b14cbcb2b7e");

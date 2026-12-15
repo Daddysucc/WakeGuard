@@ -2,6 +2,7 @@ using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using WakeGuard.App.Services;
 using WakeGuard.App.Views;
+using WakeGuard.Core.Models;
 using WakeGuard.Core.Services;
 using WakeGuard.Core.Storage;
 
@@ -106,6 +107,9 @@ public sealed class Phase1AUiStabilityTests(AvaloniaHeadlessFixture fx)
             var changeLog = new ChangeLogView();
             var changeLogList = Assert.IsType<ListBox>(changeLog.FindControl<ListBox>("ChangeLogListBox"));
             Assert.Equal(ScrollBarVisibility.Auto, ScrollViewer.GetVerticalScrollBarVisibility(changeLogList));
+
+            var settingsView = new SettingsView();
+            Assert.NotNull(settingsView);
         });
     }
 
@@ -153,6 +157,99 @@ public sealed class Phase1AUiStabilityTests(AvaloniaHeadlessFixture fx)
             {
                 File.Delete(dbPath);
             }
+        }
+    }
+
+    [Fact]
+    public void Phase6_HeuristicView_AndViewModel_ExposePassiveObservability_WithoutBreakingBounds()
+    {
+        var dbPath = Path.Combine(Path.GetTempPath(), $"wg-phase6-ui-{Guid.NewGuid():N}.db");
+        var profilePath = Path.Combine(Path.GetTempPath(), $"wg-phase6-profile-{Guid.NewGuid():N}.json");
+        try
+        {
+            var db = new WakeGuardDatabase(dbPath, disablePooling: true);
+            db.Initialize();
+            var store = new WakeGuardStore(db);
+            var configStore = new SleepControlConfigStore(store, new UserLearnedProfileStore(profilePath));
+
+            var telemetry = new SystemTelemetrySnapshot(
+                SampledUtc: DateTimeOffset.UtcNow,
+                CpuUsagePercent: 12.0,
+                TotalNetworkKBps: 10.0,
+                AdapterNetworkKBps: new Dictionary<string, double>(),
+                HasBattery: false,
+                IsOnBattery: false,
+                BatteryPercent: 100,
+                RunningProcessNames: new HashSet<string>(),
+                RawLastInputIdle: TimeSpan.FromMinutes(2),
+                KeyboardIdle: TimeSpan.FromMinutes(2),
+                MouseIdle: TimeSpan.FromMinutes(2),
+                ControllerIdle: TimeSpan.MaxValue,
+                HasConnectedController: false,
+                CursorX: 0,
+                CursorY: 0,
+                LastCursorDeltaPx: 0,
+                LastMouseMoveIgnoredAsJitter: false,
+                ActiveAudioPlaybackApps: [],
+                MaxAudioPeakLevel: 0,
+                IsFullscreenAppActive: false,
+                FullscreenAppName: null,
+                UserNotificationStateText: "PresentationMode",
+                HasActiveExternalBlockingRequests: false,
+                ActiveExternalRequestCallers: [],
+                ActivePowerPlanGuid: null,
+                ActivePowerPlanName: "Balanced",
+                GpuUsagePercent: 2.0,
+                IsGpuTelemetryAvailable: true,
+                DiskIoMBps: 0.5,
+                IsDiskTelemetryAvailable: true,
+                ExternalRequests: []);
+
+            var tracker = new HeuristicBaselineTracker(null, DateTimeOffset.UtcNow);
+            tracker.RecordSleepTriggered(DateTimeOffset.UtcNow);
+            tracker.RecordPrematureSleep(DateTimeOffset.UtcNow);
+            tracker.RecordAwakeWhileAway(DateTimeOffset.UtcNow, 9.0);
+            var evaluator = new HeuristicAutoSleepEvaluator(tracker);
+            var eval = evaluator.Evaluate(new Core.Models.HeuristicConfig(), telemetry, DateTimeOffset.UtcNow);
+            var outcomes = tracker.GetSevenDayOutcomeSummary(DateTimeOffset.UtcNow);
+            var confidence = tracker.GetLearningConfidence(Core.Models.ActivityFlags.Gaming, DateTimeOffset.UtcNow);
+
+            var details = SleepControlTechnicalDetailsFormatter.BuildHeuristicDetails(
+                new Core.Models.SleepControlSettings { Mode = Core.Models.SleepControlMode.Heuristic },
+                telemetry,
+                eval,
+                tracker,
+                "ES_CONTINUOUS",
+                "None",
+                hibernateAvailable: true,
+                isModernStandbyS0ix: false,
+                sevenDayOutcomes: outcomes,
+                learningConfidence: confidence);
+
+            Assert.Contains("Decision Reason:    Veto: Presentation mode", details, StringComparison.Ordinal);
+            Assert.Contains("7-Day Outcomes:     1 premature sleeps (1 total) | 9m awake while away", details, StringComparison.Ordinal);
+            Assert.Contains("Learning Status:    Still learning (0/8 local breaks)", details, StringComparison.Ordinal);
+            Assert.Contains("Background Score:", details, StringComparison.Ordinal);
+
+            fx.RunOnUi(() =>
+            {
+                var heuristicView = new HeuristicView();
+                var bgTitle = Assert.IsType<TextBlock>(heuristicView.FindControl<TextBlock>("BackgroundWorkScoreTitleBlock"));
+                Assert.Equal("BACKGROUND WORK SCORE", bgTitle.Text);
+                Assert.NotNull(heuristicView.FindControl<TextBlock>("DecisionReasonTextBlock"));
+                Assert.NotNull(heuristicView.FindControl<TextBlock>("SevenDayOutcomesTextBlock"));
+                Assert.NotNull(heuristicView.FindControl<TextBlock>("LearningConfidenceTextBlock"));
+
+                var signalList = Assert.IsType<ListBox>(heuristicView.FindControl<ListBox>("SignalRowsListBox"));
+                Assert.True(signalList.MaxHeight > 0 && signalList.MaxHeight <= 400);
+                var learnedScroll = Assert.IsType<ScrollViewer>(heuristicView.FindControl<ScrollViewer>("LearnedFromYouScrollViewer"));
+                Assert.True(learnedScroll.MaxHeight > 0 && learnedScroll.MaxHeight <= 300);
+            });
+        }
+        finally
+        {
+            if (File.Exists(dbPath)) File.Delete(dbPath);
+            if (File.Exists(profilePath)) File.Delete(profilePath);
         }
     }
 }

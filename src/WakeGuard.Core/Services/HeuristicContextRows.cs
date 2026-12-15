@@ -195,7 +195,7 @@ public sealed partial class HeuristicAutoSleepEvaluator
         else if (t.ActiveMicCaptureApps?.Any(Same) == true) found.Add("using the microphone (likely a call)");
         if (t.GameDetection is { IsGameDetected: true } g && Same(g.ProcessName)) found.Add("a game that's running");
         if (t.ActiveAudioPlaybackApps.Any(Same)) found.Add("playing sound");
-        if (t.GpuVideoDecodePercent >= 12.0 && (Same(t.ForegroundAppName) || Same(t.FullscreenAppName))) found.Add("playing video");
+        if (t.GpuVideoDecodePercent >= 8.0 && (Same(t.ForegroundAppName) || Same(t.FullscreenAppName))) found.Add("playing video");
         if (t.RemoteSession?.StreamingHost is { } host && Same(host.Replace(", learned", string.Empty, StringComparison.Ordinal))) found.Add("streaming this PC to another device");
 
         if (t.TopNetworkKBps >= 100.0 && Same(t.TopNetworkProcessName))
@@ -228,6 +228,7 @@ public sealed partial class HeuristicAutoSleepEvaluator
             if (tracker.IsLearnedStreamingHost(key)) found.Add("an app learned to stream this PC");
             else if (tracker.IsLearnedGame(key)) found.Add("an app learned to be a game");
             else if (tracker.IsLearnedVideoApp(key)) found.Add("an app learned to play video");
+            else if (tracker.IsLearnedCreativeApp(key)) found.Add("an app learned to be a creative/dev tool");
             if (tracker.State.RecurringJobs.ContainsKey(key)) found.Add("an app that runs jobs while you're away");
             switch (tracker.GetAppCare(key))
             {

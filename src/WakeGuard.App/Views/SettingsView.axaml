@@ -49,6 +49,27 @@
                     </Grid>
                 </Border>
 
+                <!-- Machine Profile (Silent Archetype) -->
+                <Border Classes="card" Padding="16,14">
+                    <Grid ColumnDefinitions="*,Auto" ColumnSpacing="16">
+                        <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                            <TextBlock Classes="card-title" Text="Machine Profile (Archetype)" />
+                            <TextBlock
+                                Classes="card-subtitle"
+                                Text="{Binding DetectedArchetypeDescription}"
+                                TextWrapping="Wrap" />
+                        </StackPanel>
+                        <ComboBox
+                            Grid.Column="1"
+                            Width="230"
+                            ItemsSource="{Binding ArchetypeChoices}"
+                            SelectedValue="{Binding SelectedArchetypeOverride}"
+                            SelectedValueBinding="{ReflectionBinding Value}"
+                            VerticalAlignment="Center"
+                            ToolTip.Tip="Auto-detected silently from hardware capabilities; override here if you prefer a different starting preset." />
+                    </Grid>
+                </Border>
+
                 <!-- Updates -->
                 <Border Classes="card" Padding="16,14">
                     <StackPanel Spacing="10">
@@ -333,6 +354,8 @@
                         <WrapPanel Orientation="Horizontal">
                             <Button Content="Export State JSON..." Theme="{StaticResource SecondaryButton}" Command="{Binding ExportStateJsonCommand}" ToolTip.Tip="Save all tracked entities, managed settings, and notes to a portable JSON backup." Margin="0,0,8,6" />
                             <Button Content="Import State JSON..." Theme="{StaticResource SecondaryButton}" Command="{Binding ImportStateJsonCommand}" ToolTip.Tip="Restore entities, managed settings, and notes from a WakeGuard JSON backup." Margin="0,0,8,6" />
+                            <Button Content="Export Learned Profile..." Theme="{StaticResource SecondaryButton}" Command="{Binding ExportLearnedProfileJsonCommand}" ToolTip.Tip="Export learned Heuristic baselines, habits, and App Care as JSON (excluding raw transient logs)." Margin="0,0,8,6" />
+                            <Button Content="Import Learned Profile..." Theme="{StaticResource SecondaryButton}" Command="{Binding ImportLearnedProfileJsonCommand}" ToolTip.Tip="Import a portable learned Heuristic profile JSON (auto-migrates older versions and softens baselines on hardware changes)." Margin="0,0,8,6" />
                             <Button Content="Import seed.json..." Theme="{StaticResource SecondaryButton}" Command="{Binding ImportSeedFileCommand}" ToolTip.Tip="Preview and import a seed.json configuration profile into WakeGuard." Margin="0,0,8,6" />
                             <Button Content="Re-run Setup Wizard..." Theme="{StaticResource SecondaryButton}" Command="{Binding RunOnboardingWizardCommand}" ToolTip.Tip="Re-open the initial onboarding wizard to reconcile settings and apply recommended defaults." Margin="0,0,0,6" />
                         </WrapPanel>

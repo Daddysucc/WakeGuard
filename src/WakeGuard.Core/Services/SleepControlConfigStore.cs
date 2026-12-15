@@ -21,11 +21,18 @@ public sealed class SleepControlConfigStore
     };
 
     private readonly WakeGuardStore _store;
+    private readonly UserLearnedProfileStore? _userProfileStore;
 
-    public SleepControlConfigStore(WakeGuardStore store)
+    public SleepControlConfigStore(WakeGuardStore store, UserLearnedProfileStore? userProfileStore = null)
     {
         _store = store;
+        _userProfileStore = userProfileStore;
     }
+
+    public UserLearnedProfileStore? UserProfileStore => _userProfileStore;
+
+    public bool HasSavedSettings() =>
+        !string.IsNullOrWhiteSpace(_store.GetAppSetting(SettingsKey));
 
     public SleepControlSettings Load()
     {
@@ -108,6 +115,15 @@ public sealed class SleepControlConfigStore
 
     public HeuristicBaselineState? LoadHeuristicBaseline()
     {
+        if (_userProfileStore is not null)
+        {
+            var perUser = _userProfileStore.Load();
+            if (perUser is not null)
+            {
+                return perUser;
+            }
+        }
+
         var raw = _store.GetAppSetting(HeuristicBaselineKey);
         if (string.IsNullOrWhiteSpace(raw))
         {
@@ -122,8 +138,13 @@ public sealed class SleepControlConfigStore
                 return null;
             }
 
-            parsed.EnsureRoutinesNormalized();
-            return parsed;
+            var migrated = LearnedProfileMigrator.MigrateToCurrent(parsed, DateTimeOffset.UtcNow);
+            if (_userProfileStore is not null)
+            {
+                // Lossless one-time upgrade from legacy SQLite blob to per-SID storage
+                _userProfileStore.Save(migrated, migrated.LastSavedUtc != default ? migrated.LastSavedUtc : DateTimeOffset.UtcNow);
+            }
+            return migrated;
         }
         catch
         {
@@ -133,9 +154,29 @@ public sealed class SleepControlConfigStore
 
     public void SaveHeuristicBaseline(HeuristicBaselineState baseline, DateTimeOffset nowUtc)
     {
+        baseline.SchemaVersion = HeuristicBaselineState.CurrentSchemaVersion;
         baseline.LastSavedUtc = nowUtc;
+        if (_userProfileStore is not null)
+        {
+            _userProfileStore.Save(baseline, nowUtc);
+            return;
+        }
+
         var json = JsonSerializer.Serialize(baseline, JsonOptions);
         _store.SetAppSetting(HeuristicBaselineKey, json, nowUtc);
+    }
+
+    public string ExportLearnedProfileJson(HeuristicBaselineState baseline, DateTimeOffset exportedUtc) =>
+        UserLearnedProfileStore.ExportToJson(baseline, exportedUtc);
+
+    public LearnedProfileImportResult ImportLearnedProfileJson(
+        string json,
+        DateTimeOffset importedUtc,
+        string? currentHardwareHash = null)
+    {
+        var result = UserLearnedProfileStore.ImportFromJson(json, importedUtc, currentHardwareHash);
+        SaveHeuristicBaseline(result.Baseline, importedUtc);
+        return result;
     }
 
     public HeuristicMitigationStoreState LoadHeuristicMitigations()

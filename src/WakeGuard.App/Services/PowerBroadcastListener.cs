@@ -18,12 +18,22 @@ public sealed partial class PowerBroadcastListener : IDisposable
     private Win32HiddenWindow? _window;
     private IntPtr _displayNotifyHandle;
     private IntPtr _schemeNotifyHandle;
+    private IntPtr _lidNotifyHandle;
+    private IntPtr _suspendResumeNotifyHandle;
     private bool _disposed;
+    private int _lidClosedState = -1; // -1 = unknown (null), 0 = open (false), 1 = closed (true)
 
     public DisplayState CurrentDisplayState { get; private set; } = DisplayState.On;
+    public bool? IsLidClosed => Volatile.Read(ref _lidClosedState) switch
+    {
+        0 => false,
+        1 => true,
+        _ => null
+    };
     public DateTimeOffset? LastResumeUtc { get; private set; }
 
     public event EventHandler<DisplayState>? DisplayStateChanged;
+    public event EventHandler<bool>? LidStateChanged;
     public event EventHandler<Guid>? ActivePowerSchemeChanged;
     public event EventHandler<DateTimeOffset>? SystemResumed;
     public event EventHandler? SystemSuspending;
@@ -46,6 +56,11 @@ public sealed partial class PowerBroadcastListener : IDisposable
 
             var schemeGuid = PowerBroadcastConstants.GuidActivePowerScheme;
             _schemeNotifyHandle = RegisterPowerSettingNotification(_window.Handle, in schemeGuid, DeviceNotifyWindowHandle);
+
+            var lidGuid = PowerBroadcastConstants.GuidLidSwitchStateChange;
+            _lidNotifyHandle = RegisterPowerSettingNotification(_window.Handle, in lidGuid, DeviceNotifyWindowHandle);
+
+            _suspendResumeNotifyHandle = RegisterSuspendResumeNotification(_window.Handle, DeviceNotifyWindowHandle);
         }
     }
 
@@ -122,6 +137,16 @@ public sealed partial class PowerBroadcastListener : IDisposable
             var schemeGuid = Marshal.PtrToStructure<Guid>(dataPtr);
             ActivePowerSchemeChanged?.Invoke(this, schemeGuid);
         }
+        else if (header.PowerSetting == PowerBroadcastConstants.GuidLidSwitchStateChange && header.DataLength >= 4)
+        {
+            var lidOpen = Marshal.ReadInt32(dataPtr) != 0;
+            var closed = !lidOpen;
+            var next = closed ? 1 : 0;
+            if (Interlocked.Exchange(ref _lidClosedState, next) != next)
+            {
+                LidStateChanged?.Invoke(this, closed);
+            }
+        }
     }
 
     public void Dispose()
@@ -145,6 +170,18 @@ public sealed partial class PowerBroadcastListener : IDisposable
             _schemeNotifyHandle = IntPtr.Zero;
         }
 
+        if (_lidNotifyHandle != IntPtr.Zero)
+        {
+            UnregisterPowerSettingNotification(_lidNotifyHandle);
+            _lidNotifyHandle = IntPtr.Zero;
+        }
+
+        if (_suspendResumeNotifyHandle != IntPtr.Zero)
+        {
+            UnregisterSuspendResumeNotification(_suspendResumeNotifyHandle);
+            _suspendResumeNotifyHandle = IntPtr.Zero;
+        }
+
         _window?.Dispose();
         _window = null;
     }
@@ -165,4 +202,13 @@ public sealed partial class PowerBroadcastListener : IDisposable
     [LibraryImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool UnregisterPowerSettingNotification(IntPtr handle);
+
+    [LibraryImport("user32.dll", SetLastError = true)]
+    private static partial IntPtr RegisterSuspendResumeNotification(
+        IntPtr hRecipient,
+        uint flags);
+
+    [LibraryImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool UnregisterSuspendResumeNotification(IntPtr handle);
 }

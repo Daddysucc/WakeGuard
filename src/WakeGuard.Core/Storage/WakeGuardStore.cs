@@ -464,7 +464,7 @@ public sealed class WakeGuardStore
                 Reason = reader.IsDBNull(13) ? null : reader.GetString(13),
                 AudioSessionsSummary = reader.IsDBNull(14) ? null : reader.GetString(14),
                 CanonicalName = reader.GetString(15),
-                CallerType = Enum.Parse<CallerType>(reader.GetString(16))
+                CallerType = ParseEnumOrDefault(reader.GetString(16), CallerType.Process)
             });
             list.Add(violation);
         }
@@ -524,7 +524,7 @@ public sealed class WakeGuardStore
                     Reason = cReader.IsDBNull(4) ? null : cReader.GetString(4),
                     AudioSessionsSummary = cReader.IsDBNull(5) ? null : cReader.GetString(5),
                     CanonicalName = cReader.GetString(6),
-                    CallerType = Enum.Parse<CallerType>(cReader.GetString(7))
+                    CallerType = ParseEnumOrDefault(cReader.GetString(7), CallerType.Process)
                 });
             }
         }
@@ -590,7 +590,7 @@ public sealed class WakeGuardStore
                     Reason = cReader.IsDBNull(4) ? null : cReader.GetString(4),
                     AudioSessionsSummary = cReader.IsDBNull(5) ? null : cReader.GetString(5),
                     CanonicalName = cReader.GetString(6),
-                    CallerType = Enum.Parse<CallerType>(cReader.GetString(7))
+                    CallerType = ParseEnumOrDefault(cReader.GetString(7), CallerType.Process)
                 });
             }
         }
@@ -660,7 +660,7 @@ public sealed class WakeGuardStore
                 DisplayTimeoutSec = (uint)reader.GetInt64(4),
                 SleepTimeoutSec = (uint)reader.GetInt64(5),
                 EffectiveIdleSec = reader.GetInt32(6),
-                DisplayState = Enum.Parse<DisplayState>(reader.GetString(7)),
+                DisplayState = ParseEnumOrDefault(reader.GetString(7), DisplayState.On),
                 ActiveRequestCount = reader.GetInt32(8),
                 BlockingRequestCount = reader.GetInt32(9),
                 ActiveEntitiesJson = reader.GetString(10),
@@ -702,7 +702,7 @@ public sealed class WakeGuardStore
                 DisplayTimeoutSec = (uint)reader.GetInt64(4),
                 SleepTimeoutSec = (uint)reader.GetInt64(5),
                 EffectiveIdleSec = reader.GetInt32(6),
-                DisplayState = Enum.Parse<DisplayState>(reader.GetString(7)),
+                DisplayState = ParseEnumOrDefault(reader.GetString(7), DisplayState.On),
                 ActiveRequestCount = reader.GetInt32(8),
                 BlockingRequestCount = reader.GetInt32(9),
                 ActiveEntitiesJson = reader.GetString(10),
@@ -1126,11 +1126,11 @@ public sealed class WakeGuardStore
     private static RequestEntity ReadEntity(SqliteDataReader r) => new()
     {
         Id = r.GetInt64(0),
-        CallerType = Enum.Parse<CallerType>(r.GetString(1)),
+        CallerType = ParseEnumOrDefault(r.GetString(1), CallerType.Process),
         CanonicalName = r.GetString(2),
         CanonicalKey = r.GetString(3),
         ResolvedPath = r.IsDBNull(4) ? null : r.GetString(4),
-        Status = Enum.Parse<EntityStatus>(r.GetString(5)),
+        Status = ParseEnumOrDefault(r.GetString(5), EntityStatus.External),
         IsManaged = r.GetInt32(6) != 0,
         IsDrifted = r.GetInt32(7) != 0,
         DesiredOverrideTypes = PowerRequestTypeHelper.ParseFlags(r.GetString(8)),
@@ -1161,7 +1161,7 @@ public sealed class WakeGuardStore
     private static SleepViolation ReadViolation(SqliteDataReader r) => new()
     {
         Id = r.GetInt64(0),
-        ViolationType = Enum.Parse<ViolationType>(r.GetString(1)),
+        ViolationType = ParseEnumOrDefault(r.GetString(1), ViolationType.SleepBlocked),
         StartedUtc = FromIsoUtc(r.GetString(2)),
         EndedUtc = FromNullableIsoUtc(r, 3),
         DurationOverTimeoutSec = r.GetInt32(4),
@@ -1169,7 +1169,7 @@ public sealed class WakeGuardStore
         ActivePlanGuid = Guid.Parse(r.GetString(6)),
         ActivePlanName = r.GetString(7),
         ConfiguredTimeoutSec = (uint)r.GetInt64(8),
-        EndReason = r.IsDBNull(9) ? null : Enum.Parse<ViolationEndReason>(r.GetString(9))
+        EndReason = r.IsDBNull(9) ? null : (Enum.TryParse<ViolationEndReason>(r.GetString(9), ignoreCase: true, out var endReason) ? endReason : null)
     };
 
     private static void BindManagedSettingParams(SqliteCommand cmd, ManagedSetting s)
@@ -1192,7 +1192,7 @@ public sealed class WakeGuardStore
     {
         Id = r.GetInt64(0),
         SettingKey = r.GetString(1),
-        Category = Enum.Parse<ManagedSettingCategory>(r.GetString(2)),
+        Category = ParseEnumOrDefault(r.GetString(2), ManagedSettingCategory.PowerPlanSetting),
         ScopeId = r.GetString(3),
         DisplayName = r.GetString(4),
         OriginalValue = r.GetString(5),
@@ -1209,7 +1209,7 @@ public sealed class WakeGuardStore
     {
         Id = r.GetInt64(0),
         TimestampUtc = FromIsoUtc(r.GetString(1)),
-        ActionType = Enum.Parse<ChangeActionType>(r.GetString(2)),
+        ActionType = ParseEnumOrDefault(r.GetString(2), ChangeActionType.SettingChanged),
         EntityId = r.IsDBNull(3) ? null : r.GetInt64(3),
         SettingKey = r.IsDBNull(4) ? null : r.GetString(4),
         TargetDescription = r.GetString(5),
@@ -1219,6 +1219,11 @@ public sealed class WakeGuardStore
         ExitCode = r.IsDBNull(9) ? null : r.GetInt32(9),
         Succeeded = r.GetInt32(10) != 0,
         ErrorMessage = r.IsDBNull(11) ? null : r.GetString(11),
-        Initiator = Enum.Parse<ChangeInitiator>(r.GetString(12))
+        Initiator = ParseEnumOrDefault(r.GetString(12), ChangeInitiator.System)
     };
+
+    private static TEnum ParseEnumOrDefault<TEnum>(string? value, TEnum fallback) where TEnum : struct, Enum =>
+        !string.IsNullOrWhiteSpace(value) && Enum.TryParse<TEnum>(value, ignoreCase: true, out var parsed)
+            ? parsed
+            : fallback;
 }

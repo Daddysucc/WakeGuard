@@ -30,7 +30,9 @@ public sealed record SleepControlLiveState(
     string LastCommandText,
     string KeepAwakeTechnicalDetails,
     string AutoSleepTechnicalDetails,
-    string HeuristicTechnicalDetails);
+    string HeuristicTechnicalDetails,
+    OutcomeWindowSummary? SevenDayOutcomes = null,
+    LearningConfidenceInfo? LearningConfidence = null);
 
 /// <summary>
 /// Core UI-independent state machine coordinating Keep Awake holds, Auto-Sleep Guard
@@ -72,6 +74,9 @@ public sealed class SleepControlCoordinator : IDisposable
     private string _lastCommandText = "None (Monitor Only)";
     private bool _isHeuristicHoldingAwake;
     private DateTimeOffset _lastBaselinePersistUtc = DateTimeOffset.MinValue;
+    private DateTimeOffset _lastAppPruneUtc = DateTimeOffset.MinValue;
+    private readonly HardwareProfileSnapshot? _hardwareProfile;
+    private readonly string? _currentHardwareHash;
 
     // The learned baseline (over 100 KB) is saved on every sleep, resume, exit and change you make; this periodic save
     // only covers a crash or power cut, which then loses at most this much learning (it builds up over days)
@@ -94,7 +99,8 @@ public sealed class SleepControlCoordinator : IDisposable
         ISystemMitigationController? mitigationController = null,
         Func<LastWakeInfo?>? lastWakeProvider = null,
         Func<CancellationToken, Task<IReadOnlyList<ExternalRequestInfo>>>? freshExternalRequestsRefresher = null,
-        DecisionLog? decisionLog = null)
+        DecisionLog? decisionLog = null,
+        IHardwareProfileProvider? hardwareProfileProvider = null)
     {
         _configStore = configStore;
         _decisionLog = decisionLog;
@@ -112,6 +118,7 @@ public sealed class SleepControlCoordinator : IDisposable
         _onChangeLogMutated = onChangeLogMutated;
 
         var now = initialNowUtc ?? DateTimeOffset.UtcNow;
+        var hasSavedSettings = _configStore.HasSavedSettings();
         _settings = _configStore.Load();
         var loadedBaseline = _configStore.LoadHeuristicBaseline();
         var priorSavedUtc = loadedBaseline?.LastSavedUtc ?? default;
@@ -119,6 +126,85 @@ public sealed class SleepControlCoordinator : IDisposable
         var mitigationState = _configStore.LoadHeuristicMitigations();
         _heuristicEvaluator = new HeuristicAutoSleepEvaluator(_baselineTracker, mitigationState);
         _lastBaselinePersistUtc = now;
+
+        // Phase 5.4 & 5.5: Silent hardware-profile probing, zero-config first-launch archetype seeding,
+        // hardware-capability hash maturity softening, and 90-day unused app-entry pruning.
+        try
+        {
+            _hardwareProfile = hardwareProfileProvider?.Probe();
+        }
+        catch
+        {
+            _hardwareProfile = null;
+        }
+        if (_hardwareProfile is not null)
+        {
+            _currentHardwareHash = HardwareCapabilityHasher.ComputeHash(_hardwareProfile);
+            var detectedArchetype = MachineArchetypeDetector.Detect(_hardwareProfile);
+            var settingsChanged = false;
+            var baselineChanged = false;
+
+            if (loadedBaseline is null && !hasSavedSettings)
+            {
+                lock (_settingsGate)
+                {
+                    Settings.DetectedArchetype = detectedArchetype;
+                    Settings.ArchetypeOverride = MachineArchetype.Auto;
+                    MachineArchetypeSeeder.ApplyDefaults(Settings, _baselineTracker.State, detectedArchetype);
+                }
+                _baselineTracker.State.HardwareCapabilityHash = _currentHardwareHash;
+                settingsChanged = true;
+                baselineChanged = true;
+            }
+            else
+            {
+                if (Settings.DetectedArchetype != detectedArchetype)
+                {
+                    lock (_settingsGate)
+                    {
+                        Settings.DetectedArchetype = detectedArchetype;
+                    }
+                    settingsChanged = true;
+                }
+                if (Settings.ArchetypeOverride == MachineArchetype.Auto
+                    && _baselineTracker.State.Archetype == MachineArchetype.Auto)
+                {
+                    _baselineTracker.State.Archetype = detectedArchetype;
+                    baselineChanged = true;
+                }
+            }
+
+            if (_baselineTracker.ApplyHardwareCapabilityHash(_currentHardwareHash, now))
+            {
+                baselineChanged = true;
+                AppendLog(
+                    ChangeActionType.HeuristicAdapted,
+                    target: "Hardware capability hash changed",
+                    prev: "Prior hardware baseline",
+                    next: "Softened baseline maturity for re-tuning",
+                    cmd: null,
+                    exitCode: null,
+                    succeeded: true,
+                    err: "CPU, GPU, standby mode, or battery capability changed; softened signal baseline maturity while preserving App Care and undo history.",
+                    initiator: ChangeInitiator.System,
+                    nowUtc: now);
+            }
+
+            if (settingsChanged)
+            {
+                SaveSettings(now);
+            }
+            if (baselineChanged)
+            {
+                _configStore.SaveHeuristicBaseline(_baselineTracker.State, now);
+            }
+        }
+
+        _lastAppPruneUtc = now;
+        if (_baselineTracker.PruneUnusedAppEntries(now) > 0)
+        {
+            _configStore.SaveHeuristicBaseline(_baselineTracker.State, now);
+        }
 
         if (loadedBaseline is not null
             && Settings.Heuristic.EnableAdaptiveRoutineLearning
@@ -202,6 +288,14 @@ public sealed class SleepControlCoordinator : IDisposable
     }
     public bool IsHibernateAvailable => _powerController.IsHibernateAvailable();
     public bool IsModernStandbyS0ix => _powerController.IsModernStandbyS0ix();
+    public MachineArchetype DetectedArchetype => Settings.DetectedArchetype;
+    public MachineArchetype EffectiveArchetype =>
+        Settings.ArchetypeOverride != MachineArchetype.Auto
+            ? Settings.ArchetypeOverride
+            : (Settings.DetectedArchetype != MachineArchetype.Auto
+                ? Settings.DetectedArchetype
+                : MachineArchetype.DesktopGamingWorkstation);
+    public string? CurrentHardwareHash => _currentHardwareHash;
     public bool IsPromptOpen => _isPromptOpen;
     public bool PollMediaPreview { get; set; }
     public bool PollHeuristicPreview { get; set; }
@@ -224,6 +318,7 @@ public sealed class SleepControlCoordinator : IDisposable
 
         var now = nowOverrideUtc ?? DateTimeOffset.UtcNow;
         _lastSuspendUtc = now;
+        _heuristicEvaluator.NotifySystemSuspending();
         try
         {
             _configStore.SaveHeuristicBaseline(_baselineTracker.State, now);
@@ -288,6 +383,7 @@ public sealed class SleepControlCoordinator : IDisposable
     private void HandleSystemWakeReset(DateTimeOffset now, LastWakeInfo? wakeInfo)
     {
         _telemetry.NotifySystemResumed();
+        _heuristicEvaluator.NotifySystemSuspending();
         _lastResumeHandledUtc = now;
 
         if (Settings.Heuristic.EnableAdaptiveRoutineLearning)
@@ -446,6 +542,11 @@ public sealed class SleepControlCoordinator : IDisposable
     {
         var now = nowOverrideUtc ?? DateTimeOffset.UtcNow;
         _baselineTracker.Reset(now);
+        _baselineTracker.State.Archetype = EffectiveArchetype;
+        if (!string.IsNullOrWhiteSpace(_currentHardwareHash))
+        {
+            _baselineTracker.State.HardwareCapabilityHash = _currentHardwareHash;
+        }
         _configStore.SaveHeuristicBaseline(_baselineTracker.State, now);
         _lastBaselinePersistUtc = now;
         AppendLog(
@@ -459,6 +560,78 @@ public sealed class SleepControlCoordinator : IDisposable
             err: "Cleared learned signal baselines and restored default weights.",
             initiator: ChangeInitiator.User,
             nowUtc: now);
+    }
+
+    /// <summary>Quietly overrides the machine archetype preset without wiping user App Care, habits, or undo history.</summary>
+    public void SetArchetypeOverride(MachineArchetype overrideValue, DateTimeOffset? nowOverrideUtc = null)
+    {
+        var now = nowOverrideUtc ?? DateTimeOffset.UtcNow;
+        var prev = Settings.ArchetypeOverride;
+        var resolved = overrideValue != MachineArchetype.Auto
+            ? overrideValue
+            : (Settings.DetectedArchetype != MachineArchetype.Auto
+                ? Settings.DetectedArchetype
+                : MachineArchetype.DesktopGamingWorkstation);
+
+        UpdateSettings(s =>
+        {
+            s.ArchetypeOverride = overrideValue;
+            MachineArchetypeSeeder.ApplyDefaults(s, _baselineTracker.State, resolved);
+        }, nowOverrideUtc: now);
+
+        _configStore.SaveHeuristicBaseline(_baselineTracker.State, now);
+        _lastBaselinePersistUtc = now;
+
+        if (prev != overrideValue)
+        {
+            AppendLog(
+                ChangeActionType.SettingChanged,
+                target: "Machine archetype preset",
+                prev: MachineArchetypeDetector.FormatLabel(prev),
+                next: MachineArchetypeDetector.FormatLabel(overrideValue),
+                cmd: null,
+                exitCode: null,
+                succeeded: true,
+                err: $"Applied {MachineArchetypeDetector.FormatLabel(resolved)} defaults while preserving learned habits.",
+                initiator: ChangeInitiator.User,
+                nowUtc: now);
+        }
+    }
+
+    public string ExportLearnedProfileJson(DateTimeOffset? nowOverrideUtc = null) =>
+        _configStore.ExportLearnedProfileJson(_baselineTracker.State, nowOverrideUtc ?? DateTimeOffset.UtcNow);
+
+    public async Task<LearnedProfileImportResult> ImportLearnedProfileJsonAsync(
+        string json,
+        DateTimeOffset? nowOverrideUtc = null)
+    {
+        var now = nowOverrideUtc ?? DateTimeOffset.UtcNow;
+        LearnedProfileImportResult result;
+        await _tickLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            result = _configStore.ImportLearnedProfileJson(json, now, _currentHardwareHash);
+            _baselineTracker.ReplaceState(result.Baseline, now);
+            _lastBaselinePersistUtc = now;
+            _lastAppPruneUtc = now;
+        }
+        finally
+        {
+            _tickLock.Release();
+        }
+
+        AppendLog(
+            ChangeActionType.HeuristicAdapted,
+            target: "Imported learned heuristic profile",
+            prev: $"Schema v{result.SourceSchemaVersion}",
+            next: $"Schema v{result.MigratedToVersion}",
+            cmd: null,
+            exitCode: null,
+            succeeded: true,
+            err: $"Imported learned profile (pruned {result.PrunedEntries} stale app entry/entries{(result.MaturitySoftenedForHardwareChange ? "; softened baseline maturity for current hardware" : string.Empty)}).",
+            initiator: ChangeInitiator.User,
+            nowUtc: now);
+        return result;
     }
 
     public async Task<bool> UndoHeuristicMitigationAsync(string mitigationId, DateTimeOffset? nowOverrideUtc = null)
@@ -861,7 +1034,7 @@ public sealed class SleepControlCoordinator : IDisposable
             }
             else if (Settings.Mode == SleepControlMode.Heuristic)
             {
-                heuristicEval = _heuristicEvaluator.Evaluate(Settings.Heuristic, telemetry, nowUtc);
+                heuristicEval = _heuristicEvaluator.Evaluate(Settings.Heuristic, telemetry, nowUtc, _powerController.IsModernStandbyS0ix());
                 await HandleHeuristicEvaluationAsync(heuristicEval, nowUtc, telemetry.GameDetection?.ProcessName).ConfigureAwait(false);
                 try
                 {
@@ -900,6 +1073,11 @@ public sealed class SleepControlCoordinator : IDisposable
                 autoSleepEval,
                 _lastCommandText);
 
+            var sevenDayOutcomes = _baselineTracker.GetSevenDayOutcomeSummary(nowUtc);
+            var learningConfidence = _baselineTracker.GetLearningConfidence(
+                heuristicEval?.ActiveActivities ?? ActivityFlags.Normal,
+                nowUtc);
+
             var hDetails = SleepControlTechnicalDetailsFormatter.BuildHeuristicDetails(
                 Settings,
                 telemetry,
@@ -908,7 +1086,9 @@ public sealed class SleepControlCoordinator : IDisposable
                 _powerController.CurrentExecutionStateSummary,
                 _lastCommandText,
                 _powerController.IsHibernateAvailable(),
-                _powerController.IsModernStandbyS0ix());
+                _powerController.IsModernStandbyS0ix(),
+                sevenDayOutcomes,
+                learningConfidence);
 
             var live = new SleepControlLiveState(
                 Mode: Settings.Mode,
@@ -923,7 +1103,9 @@ public sealed class SleepControlCoordinator : IDisposable
                 LastCommandText: _lastCommandText,
                 KeepAwakeTechnicalDetails: kaDetails,
                 AutoSleepTechnicalDetails: asDetails,
-                HeuristicTechnicalDetails: hDetails);
+                HeuristicTechnicalDetails: hDetails,
+                SevenDayOutcomes: sevenDayOutcomes,
+                LearningConfidence: learningConfidence);
 
             LatestState = live;
             StateChanged?.Invoke(this, live);
@@ -1411,6 +1593,11 @@ public sealed class SleepControlCoordinator : IDisposable
         }
         else if (nowUtc - _lastBaselinePersistUtc >= BaselineSaveEvery)
         {
+            if (nowUtc - _lastAppPruneUtc >= TimeSpan.FromHours(24))
+            {
+                _baselineTracker.PruneUnusedAppEntries(nowUtc);
+                _lastAppPruneUtc = nowUtc;
+            }
             _configStore.SaveHeuristicBaseline(_baselineTracker.State, nowUtc);
             _lastBaselinePersistUtc = nowUtc;
         }
@@ -1429,6 +1616,7 @@ public sealed class SleepControlCoordinator : IDisposable
         {
             HeuristicPhase.ActiveUse => eval.HoldOrQuietReason.StartsWith("active game", StringComparison.Ordinal)
                                         || eval.HoldOrQuietReason.StartsWith("presentation mode active", StringComparison.Ordinal)
+                                        || eval.HoldOrQuietReason.StartsWith("human presence sensor", StringComparison.Ordinal)
                                         || eval.HoldOrQuietReason.StartsWith("fullscreen app or video", StringComparison.Ordinal)
                                         || eval.HoldOrQuietReason.StartsWith("video playback", StringComparison.Ordinal)
                                         || eval.HoldOrQuietReason.StartsWith("active Remote Desktop (RDP)", StringComparison.Ordinal)
@@ -1456,10 +1644,8 @@ public sealed class SleepControlCoordinator : IDisposable
         }
 
         // On Modern Standby (S0ix) devices, SC_MONITORPOWER=2 triggers Connected Standby immediately,
-        // so skip TurnOffDisplaysBeforeSleep during QuietObservation/DisplayDimmed and let the final countdown enter sleep cleanly.
-        var skipPreSleepDisplayOffForS0ix = _powerController.IsModernStandbyS0ix()
-            && eval.Phase is HeuristicPhase.QuietObservation or HeuristicPhase.DisplayDimmed;
-        if (eval.ShouldTurnOffDisplays && !skipPreSleepDisplayOffForS0ix)
+        // so skip pre-sleep / background TurnOffDisplays calls and cooperate with Windows' S0ix display-off transition.
+        if (eval.ShouldTurnOffDisplays && !_powerController.IsModernStandbyS0ix())
         {
             var dispRes = _powerController.TurnOffDisplays();
             _lastCommandText = dispRes.CommandText;
@@ -1484,6 +1670,7 @@ public sealed class SleepControlCoordinator : IDisposable
 
             // Final pre-countdown fresh powercfg /requests check (catches wakelocks acquired between 30s polls)
             if (action != PowerCompletionAction.TurnOffDisplays
+                && !eval.IsEmergencyHibernateActive
                 && !eval.IsLowBatterySafetyOverrideActive
                 && _freshExternalRequestsRefresher is not null)
             {
@@ -1530,7 +1717,7 @@ public sealed class SleepControlCoordinator : IDisposable
                 }
             }
 
-            if (warnSec > 0 && _countdownPrompter is not null)
+            if (!eval.IsEmergencyHibernateActive && warnSec > 0 && _countdownPrompter is not null)
             {
                 var outcome = await PromptUserAsync(new PowerActionCountdownRequest(
                     Headline: $"Heuristic Auto-Sleep — {FormatActionVerb(action)}",
@@ -1580,10 +1767,11 @@ public sealed class SleepControlCoordinator : IDisposable
                 }
             }
 
-            if (action == PowerCompletionAction.TurnOffDisplays)
+            if (!eval.IsEmergencyHibernateActive && action == PowerCompletionAction.TurnOffDisplays)
             {
                 var dRes = _powerController.TurnOffDisplays();
                 _lastCommandText = dRes.CommandText;
+                _heuristicEvaluator.MarkDisplayTurnedOff(nowUtc);
                 _heuristicEvaluator.RecordDisplayOnlyActionCompleted(eval.QuietTarget, nowUtc);
                 AppendLog(
                     ChangeActionType.PowerActionExecuted,
@@ -1599,23 +1787,34 @@ public sealed class SleepControlCoordinator : IDisposable
                 return;
             }
 
-            // If Hibernate is configured but disabled in Windows (no hiberfil.sys), fall back safely to Sleep
-            var effectiveAction = action;
-            string? fallbackNote = null;
+            // Resolve S0ix vs. S3 standby/hibernate policy and emergency hot-bag override
+            var capabilities = _powerController.GetPowerCapabilities();
+            var policy = StandbyPolicy.Resolve(
+                capabilities,
+                action,
+                preferAdaptiveHibernate: Settings.Heuristic.AdaptiveHibernate && _heuristicEvaluator.PreferHibernateNow,
+                isLowBatteryOverride: eval.IsLowBatterySafetyOverrideActive,
+                isEmergencyHibernate: eval.IsEmergencyHibernateActive,
+                adaptiveHibernateReason: _heuristicEvaluator.HibernateReason,
+                emergencyReason: eval.EmergencyHibernateReason);
+
+            var effectiveAction = policy.EffectiveSleepAction;
+            string? fallbackNote = effectiveAction == PowerCompletionAction.Sleep && action == PowerCompletionAction.Hibernate
+                ? policy.PolicyReason
+                : null;
             string adaptiveSuffix = string.Empty;
-            if (effectiveAction == PowerCompletionAction.Sleep
-                && Settings.Heuristic.AdaptiveHibernate
-                && _heuristicEvaluator.PreferHibernateNow
-                && _powerController.IsHibernateAvailable())
+            if (eval.IsEmergencyHibernateActive)
+            {
+                adaptiveSuffix = $" (emergency: {policy.PolicyReason})";
+            }
+            else if (effectiveAction == PowerCompletionAction.Hibernate && action == PowerCompletionAction.Sleep && !string.IsNullOrWhiteSpace(policy.PolicyReason))
             {
                 // Learned: a long absence on a laptop — hibernate so the battery isn't drained while you're gone
-                effectiveAction = PowerCompletionAction.Hibernate;
-                adaptiveSuffix = $" (adaptive: {_heuristicEvaluator.HibernateReason})";
+                adaptiveSuffix = $" ({policy.PolicyReason})";
             }
-            if (effectiveAction == PowerCompletionAction.Hibernate && !_powerController.IsHibernateAvailable())
+            else if (policy.CooperateWithNativeStandbyToHibernate && !string.IsNullOrWhiteSpace(policy.PolicyReason))
             {
-                effectiveAction = PowerCompletionAction.Sleep;
-                fallbackNote = "Hibernate is disabled on this PC (no hiberfil.sys); fell back safely to Sleep.";
+                adaptiveSuffix = $" ({policy.PolicyReason})";
             }
 
             // Keep Heuristic armed across sleep only if RestoreHeuristic startup or re-reset after wake; disarm hold cleanly first
@@ -1634,11 +1833,19 @@ public sealed class SleepControlCoordinator : IDisposable
             LogDecisionEvent(DecisionLogEntry.Sleep, nowUtc, effectiveAction.ToString());
             _configStore.SaveHeuristicBaseline(_baselineTracker.State, nowUtc);
 
-            var res = _powerController.ExecutePowerAction(effectiveAction);
+            var useS0ixCooperativeSleep = policy.Mode == StandbyMode.ModernStandbyS0ix
+                && effectiveAction == PowerCompletionAction.Sleep
+                && !eval.IsEmergencyHibernateActive;
+            var res = useS0ixCooperativeSleep
+                ? _powerController.TurnOffDisplays()
+                : _powerController.ExecutePowerAction(effectiveAction);
             _lastCommandText = res.CommandText;
+            var logTarget = useS0ixCooperativeSleep
+                ? $"Heuristic Auto-Sleep action: S0ix cooperative standby{adaptiveSuffix}"
+                : $"Heuristic Auto-Sleep action: {effectiveAction}{adaptiveSuffix}";
             AppendLog(
                 ChangeActionType.PowerActionExecuted,
-                target: $"Heuristic Auto-Sleep action: {effectiveAction}{adaptiveSuffix}",
+                target: logTarget,
                 prev: "Heuristic",
                 next: effectiveAction.ToString(),
                 cmd: res.CommandText,

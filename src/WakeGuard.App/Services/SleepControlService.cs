@@ -39,7 +39,8 @@ public sealed class SleepControlService : IDisposable
         Action? onChangeLogMutated = null,
         ISystemMitigationController? mitigationController = null,
         Func<LastWakeInfo?>? lastWakeProvider = null,
-        Func<CancellationToken, Task<IReadOnlyList<ExternalRequestInfo>>>? freshExternalRequestsRefresher = null)
+        Func<CancellationToken, Task<IReadOnlyList<ExternalRequestInfo>>>? freshExternalRequestsRefresher = null,
+        IHardwareProfileProvider? hardwareProfileProvider = null)
     {
         _telemetry = telemetry;
         _coordinator = new SleepControlCoordinator(
@@ -55,7 +56,8 @@ public sealed class SleepControlService : IDisposable
             mitigationController: mitigationController,
             lastWakeProvider: lastWakeProvider,
             freshExternalRequestsRefresher: freshExternalRequestsRefresher,
-            decisionLog: new DecisionLog(DecisionLog.DefaultDirectory()));
+            decisionLog: new DecisionLog(DecisionLog.DefaultDirectory()),
+            hardwareProfileProvider: hardwareProfileProvider);
 
         _coordinator.StateChanged += (_, s) => StateChanged?.Invoke(this, s);
     }
@@ -67,6 +69,8 @@ public sealed class SleepControlService : IDisposable
     public bool IsWakelockWorthAlerting(string canonicalKey) => _coordinator.IsWakelockWorthAlerting(canonicalKey);
     public bool IsHibernateAvailable => _coordinator.IsHibernateAvailable;
     public bool IsModernStandbyS0ix => _coordinator.IsModernStandbyS0ix;
+    public MachineArchetype DetectedArchetype => _coordinator.DetectedArchetype;
+    public MachineArchetype EffectiveArchetype => _coordinator.EffectiveArchetype;
 
     /// <inheritdoc cref="SleepControlCoordinator.SaveLearningNow"/>
     public void SaveLearningNow() => _coordinator.SaveLearningNow();
@@ -304,6 +308,21 @@ public sealed class SleepControlService : IDisposable
     {
         _coordinator.ResetHeuristicBaseline();
         ScheduleImmediateTick();
+    }
+
+    public void SetArchetypeOverride(MachineArchetype overrideValue)
+    {
+        _coordinator.SetArchetypeOverride(overrideValue);
+        ScheduleImmediateTick();
+    }
+
+    public string ExportLearnedProfileJson() => _coordinator.ExportLearnedProfileJson();
+
+    public async Task<LearnedProfileImportResult> ImportLearnedProfileJsonAsync(string json)
+    {
+        var result = await _coordinator.ImportLearnedProfileJsonAsync(json).ConfigureAwait(false);
+        ScheduleImmediateTick();
+        return result;
     }
 
     public bool RemoveAlwaysAllowedKey(string? canonicalKey, string? canonicalName)

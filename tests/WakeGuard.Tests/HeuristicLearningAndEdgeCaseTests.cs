@@ -132,9 +132,9 @@ public sealed class HeuristicLearningAndEdgeCaseTests
         var before = eval.Evaluate(cfg, Snap(), T0.AddMinutes(1));
         var displayTargetBefore = before.DisplayOffRemaining!.Value + before.QuietElapsed;
 
-        // Heuristic turns the displays off; the user moves the mouse 20 seconds later
+        // Heuristic turns the displays off; the user moves the mouse 2 seconds later (<= 3s strong quick-wake)
         eval.MarkDisplayTurnedOff(T0.AddMinutes(5));
-        var r = eval.Evaluate(cfg, Snap(inputIdle: TimeSpan.FromSeconds(1)), T0.AddMinutes(5).AddSeconds(21));
+        var r = eval.Evaluate(cfg, Snap(inputIdle: TimeSpan.FromSeconds(1)), T0.AddMinutes(5).AddSeconds(3));
 
         Assert.Equal(2.0, eval.DisplayExtraPatienceMinutes, 3);
         Assert.Contains(r.AdaptationEvents, e => e.Contains("displays", StringComparison.OrdinalIgnoreCase)

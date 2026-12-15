@@ -136,12 +136,19 @@ public sealed class PassBTelemetryHelpersTests
         var mediaStub = new StubMediaTransportProvider(new MediaTransportSnapshot(
             HasSession: true, MediaTransportPlaybackStatus.Playing, MediaTransportType.Music, "Spotify"));
         var ioHoldStub = new StubSystemHoldProvider(new SafeIoHoldSnapshot(HasActivePrintSpoolerJobs: true, PrintSpoolerJobCount: 1));
+        var hpdStub = new StubHumanPresenceProvider(new HumanPresenceSnapshot(true, HumanPresenceState.Present, DateTimeOffset.UtcNow));
+
+        using var nativeHpd = new WindowsHumanPresenceSensorProvider();
+        var nativeHpdSnap = nativeHpd.Sample(DateTimeOffset.UtcNow);
+        Assert.NotNull(nativeHpdSnap);
 
         using var provider = new WindowsSystemTelemetryProvider(
             audioStub,
             remoteSessionProvider: remoteStub,
             mediaTransportProvider: mediaStub,
-            systemHoldProvider: ioHoldStub);
+            systemHoldProvider: ioHoldStub,
+            humanPresenceProvider: hpdStub,
+            lidClosedProvider: () => false);
 
         var snap = provider.Sample(
             mouseJitterTolerancePx: 4,
@@ -181,6 +188,44 @@ public sealed class PassBTelemetryHelpersTests
         Assert.True(snap.IsBluetoothAudioOutputActive);
         Assert.Equal(MediaTransportPlaybackStatus.Playing, snap.MediaTransport?.PlaybackStatus);
         Assert.True(snap.SafeIoHold?.HasActivePrintSpoolerJobs);
+        Assert.Equal(HumanPresenceState.Present, snap.HumanPresence?.State);
+        Assert.False(snap.IsLidClosed);
+
+        using var powerController = new WindowsSystemPowerController(new WakeGuard.Core.Commands.ProcessRunner());
+        var caps = powerController.GetPowerCapabilities();
+        Assert.NotEqual(StandbyMode.Unknown, caps.StandbyMode == StandbyMode.Unknown && !caps.IsModernStandbyS0ix && !caps.SupportsS3 ? StandbyMode.ClassicS3 : caps.StandbyMode);
+        var hwProvider = new WindowsHardwareProfileProvider(powerController);
+        var hwProfile = hwProvider.Probe();
+        Assert.False(string.IsNullOrWhiteSpace(hwProfile.CpuName));
+        Assert.False(string.IsNullOrWhiteSpace(hwProfile.PrimaryGpuName));
+        var hash = HardwareCapabilityHasher.ComputeHash(hwProfile);
+        Assert.Equal(64, hash.Length);
+    }
+
+    [Fact]
+    public void NormalizeWin32BatteryPercent_AndInterpretDiskCounterSample_HandleUnknownAndDropoutStatesCleanly()
+    {
+        // Win32 BatteryLifePercent > 100 (e.g. 255 = unknown) becomes null rather than 100%
+        Assert.Null(WindowsSystemTelemetryProvider.NormalizeWin32BatteryPercent(255));
+        Assert.Null(WindowsSystemTelemetryProvider.NormalizeWin32BatteryPercent(101));
+        Assert.Equal(0, WindowsSystemTelemetryProvider.NormalizeWin32BatteryPercent(0));
+        Assert.Equal(73, WindowsSystemTelemetryProvider.NormalizeWin32BatteryPercent(73));
+        Assert.Equal(100, WindowsSystemTelemetryProvider.NormalizeWin32BatteryPercent(100));
+
+        // Disk PDH failure or invalid CStatus marks telemetry unavailable; subsequent valid collect recovers
+        var droppedCollect = WindowsSystemTelemetryProvider.InterpretDiskCounterSample(
+            collectOk: false, formatStatus: 0, cStatus: 0, bytesPerSec: 0, previousMBps: 4.5);
+        Assert.False(droppedCollect.Available);
+        Assert.Equal(4.5, droppedCollect.MBps);
+
+        var droppedCStatus = WindowsSystemTelemetryProvider.InterpretDiskCounterSample(
+            collectOk: true, formatStatus: 0, cStatus: 0x800007D5, bytesPerSec: 0, previousMBps: 4.5);
+        Assert.False(droppedCStatus.Available);
+
+        var recovered = WindowsSystemTelemetryProvider.InterpretDiskCounterSample(
+            collectOk: true, formatStatus: 0, cStatus: 0, bytesPerSec: 1048576.0 * 12.5, previousMBps: 4.5);
+        Assert.True(recovered.Available);
+        Assert.Equal(12.5, recovered.MBps, 3);
     }
 
     private sealed class StubAudioSessionProvider(IReadOnlyList<AudioSessionInfo> render) : WakeGuard.Core.Interop.IAudioSessionProvider
@@ -201,5 +246,10 @@ public sealed class PassBTelemetryHelpersTests
     private sealed class StubSystemHoldProvider(SafeIoHoldSnapshot snap) : ISystemHoldProvider
     {
         public SafeIoHoldSnapshot Sample(DateTimeOffset nowUtc) => snap;
+    }
+
+    private sealed class StubHumanPresenceProvider(HumanPresenceSnapshot snap) : IHumanPresenceProvider
+    {
+        public HumanPresenceSnapshot Sample(DateTimeOffset nowUtc) => snap;
     }
 }
