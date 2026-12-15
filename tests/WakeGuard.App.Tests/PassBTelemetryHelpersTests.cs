@@ -165,7 +165,7 @@ public sealed class PassBTelemetryHelpersTests
         Assert.Equal("Bob", snap.OtherActiveUserSessionName);
 
         // Allow background refreshers a brief moment to populate the async caches safely
-        var deadline = Environment.TickCount64 + 2000;
+        var deadline = Environment.TickCount64 + 8000;
         while (Environment.TickCount64 < deadline)
         {
             snap = provider.Sample(

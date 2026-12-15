@@ -1248,15 +1248,13 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
 
     private void SampleSystemResources(DateTimeOffset nowUtc)
     {
-        // PDH Disk I/O and double-buffered GPU Engine wildcard counters (safe fallback on unsupported systems)
         try
         {
-            SamplePdhDiskCounter();
-            SamplePdhGpuWildcardCounters(nowUtc);
+            _cachedSafeIoHold = _systemHoldProvider.Sample(nowUtc);
         }
         catch
         {
-            // Keep telemetry resilient if PDH counters are disabled or resetting
+            _cachedSafeIoHold = SafeIoHoldSnapshot.Empty;
         }
 
         try
@@ -1269,13 +1267,15 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
             WriteCachedHasExternalMonitor(null);
         }
 
+        // PDH Disk I/O and double-buffered GPU Engine wildcard counters (safe fallback on unsupported systems)
         try
         {
-            _cachedSafeIoHold = _systemHoldProvider.Sample(nowUtc);
+            SamplePdhDiskCounter();
+            SamplePdhGpuWildcardCounters(nowUtc);
         }
         catch
         {
-            _cachedSafeIoHold = SafeIoHoldSnapshot.Empty;
+            // Keep telemetry resilient if PDH counters are disabled or resetting
         }
 
         try
