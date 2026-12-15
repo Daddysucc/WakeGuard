@@ -15,6 +15,7 @@ internal static partial class NetworkConnectionOwners
     private static readonly object Gate = new();
     private static IReadOnlySet<int> _cached = new HashSet<int>();
     private static (bool Active, string? Label) _cachedInboundServer;
+    private static (bool Active, string? Label) _cachedDedicatedMediaServer;
     private static DateTimeOffset _cachedAtUtc = DateTimeOffset.MinValue;
 
     public static IReadOnlySet<int> Snapshot(DateTimeOffset nowUtc)
@@ -35,6 +36,15 @@ internal static partial class NetworkConnectionOwners
         }
     }
 
+    public static (bool Active, string? Label) GetDedicatedMediaServerSession(DateTimeOffset nowUtc)
+    {
+        lock (Gate)
+        {
+            EnsureFreshLocked(nowUtc);
+            return _cachedDedicatedMediaServer;
+        }
+    }
+
     private static void EnsureFreshLocked(DateTimeOffset nowUtc)
     {
         if (nowUtc - _cachedAtUtc < CacheFor && nowUtc >= _cachedAtUtc)
@@ -44,10 +54,11 @@ internal static partial class NetworkConnectionOwners
 
         var pids = new HashSet<int>();
         string? inboundLabel = null;
+        string? dedicatedMediaLabel = null;
         try
         {
-            AddTcp(pids, AfInet, ref inboundLabel);
-            AddTcp(pids, AfInet6, ref inboundLabel);
+            AddTcp(pids, AfInet, ref inboundLabel, ref dedicatedMediaLabel);
+            AddTcp(pids, AfInet6, ref inboundLabel, ref dedicatedMediaLabel);
             AddUdp(pids, AfInet);
             AddUdp(pids, AfInet6);
         }
@@ -59,12 +70,18 @@ internal static partial class NetworkConnectionOwners
         pids.Remove(4);
         _cached = pids;
         _cachedInboundServer = (inboundLabel is not null, inboundLabel);
+        _cachedDedicatedMediaServer = (dedicatedMediaLabel is not null, dedicatedMediaLabel);
         _cachedAtUtc = nowUtc;
     }
 
-    private static void AddTcp(HashSet<int> pids, int family, ref string? inboundLabel)
+    private static void AddTcp(
+        HashSet<int> pids,
+        int family,
+        ref string? inboundLabel,
+        ref string? dedicatedMediaLabel)
     {
-        string? foundLabel = null;
+        string? foundInboundLabel = null;
+        string? foundMediaLabel = null;
         WithTable(family, isTcp: true, (table, count) =>
         {
             for (var i = 0; i < count; i++)
@@ -78,7 +95,9 @@ internal static partial class NetworkConnectionOwners
                     if (state == TcpStateEstablished && !IsLoopbackOrAnyV4(remote))
                     {
                         pids.Add(Marshal.ReadInt32(row + 20));
-                        foundLabel ??= ClassifyInboundServerPort(ReadPortHostOrder(row + 8));
+                        var localPort = ReadPortHostOrder(row + 8);
+                        foundInboundLabel ??= ClassifyInboundServerPort(localPort);
+                        foundMediaLabel ??= ClassifyDedicatedMediaPort(localPort);
                     }
                 }
                 else
@@ -89,12 +108,15 @@ internal static partial class NetworkConnectionOwners
                     if (state == TcpStateEstablished && !IsLoopbackOrAnyV6(row + 24))
                     {
                         pids.Add(Marshal.ReadInt32(row + 52));
-                        foundLabel ??= ClassifyInboundServerPort(ReadPortHostOrder(row + 20));
+                        var localPort = ReadPortHostOrder(row + 20);
+                        foundInboundLabel ??= ClassifyInboundServerPort(localPort);
+                        foundMediaLabel ??= ClassifyDedicatedMediaPort(localPort);
                     }
                 }
             }
         });
-        inboundLabel ??= foundLabel;
+        inboundLabel ??= foundInboundLabel;
+        dedicatedMediaLabel ??= foundMediaLabel;
     }
 
     private static int ReadPortHostOrder(IntPtr ptr)
@@ -103,14 +125,19 @@ internal static partial class NetworkConnectionOwners
         return ((raw & 0xFF) << 8) | ((raw >> 8) & 0xFF);
     }
 
-    private static string? ClassifyInboundServerPort(int localPort) => localPort switch
+    internal static string? ClassifySmbPort(int localPort) =>
+        localPort == 445 ? "SMB (port 445)" : null;
+
+    internal static string? ClassifyDedicatedMediaPort(int localPort) => localPort switch
     {
-        445 => "SMB (port 445)",
         32400 => "Plex media server (port 32400)",
         8096 => "Jellyfin/Emby media server (port 8096)",
         8920 => "Jellyfin/Emby HTTPS (port 8920)",
         _ => null
     };
+
+    internal static string? ClassifyInboundServerPort(int localPort) =>
+        ClassifySmbPort(localPort) ?? ClassifyDedicatedMediaPort(localPort);
 
     private static void AddUdp(HashSet<int> pids, int family)
     {

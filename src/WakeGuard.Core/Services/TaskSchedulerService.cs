@@ -35,7 +35,82 @@ public interface ITaskSchedulerService
 {
     Task<ScheduledTaskStatus> QueryStatusAsync(CancellationToken cancellationToken = default);
     Task<ScheduledTaskOperationResult> CreateOrUpdateTaskAsync(string targetExePath, string userId, ChangeInitiator initiator, DateTimeOffset nowUtc, CancellationToken cancellationToken = default);
+    Task<ScheduledTaskOperationResult> RefreshTaskIfExistsAsync(string targetExePath, string userId, ChangeInitiator initiator, DateTimeOffset nowUtc, CancellationToken cancellationToken = default);
     Task<ScheduledTaskOperationResult> DeleteTaskAsync(ChangeInitiator initiator, DateTimeOffset nowUtc, CancellationToken cancellationToken = default);
+}
+
+public enum StartupTaskCliAction
+{
+    None = 0,
+    Install = 1,
+    InstallIfExists = 2,
+    Uninstall = 3
+}
+
+public static class StartupTaskCli
+{
+    public const string InstallArg = "--install-startup-task";
+    public const string UninstallArg = "--uninstall-startup-task";
+    public const string IfExistsArg = "--if-exists";
+
+    public static StartupTaskCliAction ParseArgs(string[]? args)
+    {
+        if (args is null || args.Length == 0)
+        {
+            return StartupTaskCliAction.None;
+        }
+
+        var hasInstall = false;
+        var hasIfExists = false;
+        var hasUninstall = false;
+
+        foreach (var arg in args)
+        {
+            if (string.Equals(arg, UninstallArg, StringComparison.OrdinalIgnoreCase))
+            {
+                hasUninstall = true;
+            }
+            else if (string.Equals(arg, InstallArg, StringComparison.OrdinalIgnoreCase))
+            {
+                hasInstall = true;
+            }
+            else if (string.Equals(arg, IfExistsArg, StringComparison.OrdinalIgnoreCase))
+            {
+                hasIfExists = true;
+            }
+        }
+
+        if (hasUninstall)
+        {
+            return StartupTaskCliAction.Uninstall;
+        }
+
+        if (hasInstall)
+        {
+            return hasIfExists ? StartupTaskCliAction.InstallIfExists : StartupTaskCliAction.Install;
+        }
+
+        return StartupTaskCliAction.None;
+    }
+
+    public static Task<ScheduledTaskOperationResult> ExecuteAsync(
+        StartupTaskCliAction action,
+        ITaskSchedulerService scheduler,
+        string targetExePath,
+        string userId,
+        DateTimeOffset nowUtc,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(scheduler);
+
+        return action switch
+        {
+            StartupTaskCliAction.Install => scheduler.CreateOrUpdateTaskAsync(targetExePath, userId, ChangeInitiator.System, nowUtc, cancellationToken),
+            StartupTaskCliAction.InstallIfExists => scheduler.RefreshTaskIfExistsAsync(targetExePath, userId, ChangeInitiator.System, nowUtc, cancellationToken),
+            StartupTaskCliAction.Uninstall => scheduler.DeleteTaskAsync(ChangeInitiator.System, nowUtc, cancellationToken),
+            _ => throw new ArgumentOutOfRangeException(nameof(action), action, "Unsupported startup task CLI action.")
+        };
+    }
 }
 
 /// <summary>
@@ -49,10 +124,10 @@ public sealed class TaskSchedulerService : ITaskSchedulerService
     public const string SettingKey = "task.startup.wakeguard";
     private const string TaskNamespace = "http://schemas.microsoft.com/windows/2004/02/mit/task";
 
-    private readonly WakeGuardStore _store;
+    private readonly WakeGuardStore? _store;
     private readonly IProcessRunner _runner;
 
-    public TaskSchedulerService(WakeGuardStore store, IProcessRunner runner)
+    public TaskSchedulerService(WakeGuardStore? store, IProcessRunner runner)
     {
         _store = store;
         _runner = runner;
@@ -102,7 +177,7 @@ public sealed class TaskSchedulerService : ITaskSchedulerService
                 var err = string.IsNullOrWhiteSpace(runRes.StandardError)
                     ? $"schtasks exited with code {runRes.ExitCode}."
                     : runRes.StandardError.Trim();
-                _store.AppendChangeLog(new ChangeLogEntry
+                _store?.AppendChangeLog(new ChangeLogEntry
                 {
                     TimestampUtc = nowUtc,
                     ActionType = ChangeActionType.ScheduledTaskCreated,
@@ -123,7 +198,7 @@ public sealed class TaskSchedulerService : ITaskSchedulerService
             if (!verifiedStatus.Exists || !verifiedStatus.MatchesExecutable(targetExePath) || !verifiedStatus.RunsWithHighestPrivileges)
             {
                 const string verifyErr = "Read-back verification failed: scheduled task could not be verified after creation.";
-                _store.AppendChangeLog(new ChangeLogEntry
+                _store?.AppendChangeLog(new ChangeLogEntry
                 {
                     TimestampUtc = nowUtc,
                     ActionType = ChangeActionType.ScheduledTaskCreated,
@@ -140,7 +215,7 @@ public sealed class TaskSchedulerService : ITaskSchedulerService
                 return new ScheduledTaskOperationResult(false, verifiedStatus, verifyErr);
             }
 
-            _store.UpsertManagedSetting(new ManagedSetting
+            _store?.UpsertManagedSetting(new ManagedSetting
             {
                 SettingKey = SettingKey,
                 Category = ManagedSettingCategory.ScheduledTask,
@@ -155,7 +230,7 @@ public sealed class TaskSchedulerService : ITaskSchedulerService
                 UpdatedUtc = nowUtc
             });
 
-            _store.AppendChangeLog(new ChangeLogEntry
+            _store?.AppendChangeLog(new ChangeLogEntry
             {
                 TimestampUtc = nowUtc,
                 ActionType = ChangeActionType.ScheduledTaskCreated,
@@ -209,7 +284,7 @@ public sealed class TaskSchedulerService : ITaskSchedulerService
             var err = string.IsNullOrWhiteSpace(runRes.StandardError)
                 ? $"schtasks exited with code {runRes.ExitCode}."
                 : runRes.StandardError.Trim();
-            _store.AppendChangeLog(new ChangeLogEntry
+            _store?.AppendChangeLog(new ChangeLogEntry
             {
                 TimestampUtc = nowUtc,
                 ActionType = ChangeActionType.ScheduledTaskRemoved,
@@ -230,7 +305,7 @@ public sealed class TaskSchedulerService : ITaskSchedulerService
         if (verifiedStatus.Exists)
         {
             const string verifyErr = "Read-back verification failed: scheduled task still exists after deletion.";
-            _store.AppendChangeLog(new ChangeLogEntry
+            _store?.AppendChangeLog(new ChangeLogEntry
             {
                 TimestampUtc = nowUtc,
                 ActionType = ChangeActionType.ScheduledTaskRemoved,
@@ -247,17 +322,17 @@ public sealed class TaskSchedulerService : ITaskSchedulerService
             return new ScheduledTaskOperationResult(false, verifiedStatus, verifyErr);
         }
 
-        var existing = _store.GetManagedSettingByKey(SettingKey);
+        var existing = _store?.GetManagedSettingByKey(SettingKey);
         if (existing is not null)
         {
             existing.LastObservedValue = "disabled";
             existing.DesiredValue = "disabled";
             existing.LastCheckedUtc = nowUtc;
             existing.UpdatedUtc = nowUtc;
-            _store.UpsertManagedSetting(existing);
+            _store?.UpsertManagedSetting(existing);
         }
 
-        _store.AppendChangeLog(new ChangeLogEntry
+        _store?.AppendChangeLog(new ChangeLogEntry
         {
             TimestampUtc = nowUtc,
             ActionType = ChangeActionType.ScheduledTaskRemoved,
@@ -272,6 +347,34 @@ public sealed class TaskSchedulerService : ITaskSchedulerService
         });
 
         return new ScheduledTaskOperationResult(true, verifiedStatus);
+    }
+
+    public async Task<ScheduledTaskOperationResult> RefreshTaskIfExistsAsync(
+        string targetExePath,
+        string userId,
+        ChangeInitiator initiator,
+        DateTimeOffset nowUtc,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(targetExePath);
+        ArgumentException.ThrowIfNullOrWhiteSpace(userId);
+
+        var existing = await QueryStatusAsync(cancellationToken).ConfigureAwait(false);
+        if (!existing.Exists)
+        {
+            return new ScheduledTaskOperationResult(true, existing);
+        }
+
+        if (existing.MatchesExecutable(targetExePath)
+            && existing.RunsWithHighestPrivileges
+            && existing.HasNoTimeLimit
+            && string.Equals(existing.RegisteredArguments, "--tray", StringComparison.OrdinalIgnoreCase))
+        {
+            return new ScheduledTaskOperationResult(true, existing);
+        }
+
+        return await CreateOrUpdateTaskAsync(targetExePath, userId, initiator, nowUtc, cancellationToken)
+            .ConfigureAwait(false);
     }
 
     public static string BuildTaskXml(string userId, string targetExePath) =>

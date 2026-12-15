@@ -167,7 +167,7 @@ public sealed class SleepControlCoordinator : IDisposable
                     settingsChanged = true;
                 }
                 if (Settings.ArchetypeOverride == MachineArchetype.Auto
-                    && _baselineTracker.State.Archetype == MachineArchetype.Auto)
+                    && _baselineTracker.State.Archetype != detectedArchetype)
                 {
                     _baselineTracker.State.Archetype = detectedArchetype;
                     baselineChanged = true;

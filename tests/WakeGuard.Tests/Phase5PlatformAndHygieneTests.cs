@@ -353,17 +353,19 @@ public sealed class Phase5PlatformAndHygieneTests
     [Fact]
     public void MachineArchetype_SilentlyDetectsAndSeedsDefaultsWithoutPopupsOrOverwritingExistingConfig()
     {
-        var desktopHw = new HardwareProfileSnapshot("AMD Ryzen 9 7950X", "NVIDIA GeForce RTX 4090", true, false, false, true, true, false, 2, true, false, false);
-        var desktopUpsHw = new HardwareProfileSnapshot("Intel Core i7-14700K", "NVIDIA GeForce RTX 4070", true, true, false, true, true, false, 1, true, false, false);
-        var hdmiDesktopHw = new HardwareProfileSnapshot("AMD Ryzen 5 5600G", "AMD Radeon Graphics", false, false, false, true, true, false, 1, true, false, false, HasTvOrAvrDisplay: false);
-        var monitorsAsleepDesktopHw = new HardwareProfileSnapshot("Intel Core i5-13600K", "NVIDIA GeForce RTX 4060", true, false, false, true, false, false, 0, false, false, false);
-        var laptopHw = new HardwareProfileSnapshot("Intel Core Ultra 7 155H", "Intel Arc Graphics", false, true, true, false, true, true, 1, false, true, false);
-        var serverHw = new HardwareProfileSnapshot("Intel Xeon E-2388G", "Microsoft Basic Display Adapter", false, false, false, true, false, false, 0, false, false, true);
+        var desktopHw = new HardwareProfileSnapshot("AMD Ryzen 9 7950X", "NVIDIA GeForce RTX 4090", true, false, false, true, true, false, 2, true, false, false, PlatformRole: AcpiPlatformRole.Desktop, ChassisTypes: [3], OsProductType: 1);
+        var desktopUpsHw = new HardwareProfileSnapshot("Intel Core i7-14700K", "NVIDIA GeForce RTX 4070", true, true, false, true, true, false, 1, true, false, false, PlatformRole: AcpiPlatformRole.Desktop, ChassisTypes: [7], OsProductType: 1);
+        var hdmiDesktopHw = new HardwareProfileSnapshot("AMD Ryzen 5 5600G", "AMD Radeon Graphics", false, false, false, true, true, false, 1, true, false, false, HasTvOrAvrDisplay: false, PlatformRole: AcpiPlatformRole.Desktop, ChassisTypes: [3], OsProductType: 1);
+        var monitorsAsleepDesktopHw = new HardwareProfileSnapshot("Intel Core i5-13600K", "NVIDIA GeForce RTX 4060", true, false, false, true, false, false, 0, false, false, false, PlatformRole: AcpiPlatformRole.Desktop, ChassisTypes: [3], OsProductType: 1);
+        var headlessIntegratedHw = new HardwareProfileSnapshot("Intel Core i5-13600", "Intel UHD Graphics 770", false, false, false, true, false, false, 0, false, false, false, PlatformRole: AcpiPlatformRole.Desktop, ChassisTypes: [3], OsProductType: 1);
+        var laptopHw = new HardwareProfileSnapshot("Intel Core Ultra 7 155H", "Intel Arc Graphics", false, true, true, false, true, true, 1, false, true, false, PlatformRole: AcpiPlatformRole.Mobile, ChassisTypes: [10], PcSystemType: 2, OsProductType: 1);
+        var serverHw = new HardwareProfileSnapshot("Intel Xeon E-2388G", "Microsoft Basic Display Adapter", false, false, false, true, false, false, 0, false, false, true, PlatformRole: AcpiPlatformRole.EnterpriseServer, ChassisTypes: [23], OsProductType: 3);
 
         Assert.Equal(MachineArchetype.DesktopGamingWorkstation, MachineArchetypeDetector.Detect(desktopHw));
         Assert.Equal(MachineArchetype.DesktopGamingWorkstation, MachineArchetypeDetector.Detect(desktopUpsHw));
         Assert.Equal(MachineArchetype.DesktopGamingWorkstation, MachineArchetypeDetector.Detect(hdmiDesktopHw));
         Assert.Equal(MachineArchetype.DesktopGamingWorkstation, MachineArchetypeDetector.Detect(monitorsAsleepDesktopHw));
+        Assert.Equal(MachineArchetype.HtpcHomeServer, MachineArchetypeDetector.Detect(headlessIntegratedHw));
         Assert.Equal(MachineArchetype.ModernStandbyLaptop, MachineArchetypeDetector.Detect(laptopHw));
         Assert.Equal(MachineArchetype.HtpcHomeServer, MachineArchetypeDetector.Detect(serverHw));
 
@@ -404,6 +406,184 @@ public sealed class Phase5PlatformAndHygieneTests
         Assert.True(
             ActivityPriors.Get(ActivityFlags.WatchingVideo, MachineArchetype.HtpcHomeServer).DefaultSleepWaitMinutes
             > ActivityPriors.Get(ActivityFlags.Normal, MachineArchetype.ModernStandbyLaptop).DefaultSleepWaitMinutes);
+    }
+
+    [Fact]
+    public void MachineArchetype_HardwareFirstClassification_HandlesFutureGpus_Ups_ServerRoles_And_StrictMediaRules()
+    {
+        // 1. Desktop tower + unknown future discrete GPU running apollo, sunshine, perplexity, and active SMB port 445 -> DesktopGamingWorkstation
+        var gamingDesktopRunningStreamsAndSmb = new HardwareProfileSnapshot(
+            CpuName: "AMD Ryzen 7 5800X3D",
+            PrimaryGpuName: "FutureCorp Quantum 9000",
+            HasDiscreteGpu: true,
+            HasBattery: false,
+            IsModernStandbyS0ix: false,
+            SupportsS3: true,
+            IsHibernateAvailable: true,
+            HasLid: false,
+            ActiveDisplayCount: 1,
+            HasExternalMonitor: true,
+            HasInternalPanel: false,
+            HasInboundServerActivityOrShares: MachineArchetypeDetector.HasDedicatedMediaServerActivity(
+                ["apollo", "sunshine", "perplexity", "audioduplex"],
+                [445]),
+            PlatformRole: AcpiPlatformRole.Desktop,
+            ChassisTypes: [3],
+            PcSystemType: 1,
+            OsProductType: 1);
+        Assert.False(gamingDesktopRunningStreamsAndSmb.HasInboundServerActivityOrShares);
+        Assert.Equal(MachineArchetype.DesktopGamingWorkstation, MachineArchetypeDetector.Detect(gamingDesktopRunningStreamsAndSmb));
+
+        // Even if HasInboundServerActivityOrShares were true, a discrete-GPU desktop with an active display stays DesktopGamingWorkstation
+        var discreteDesktopWithMedia = gamingDesktopRunningStreamsAndSmb with { HasInboundServerActivityOrShares = true };
+        Assert.Equal(MachineArchetype.DesktopGamingWorkstation, MachineArchetypeDetector.Detect(discreteDesktopWithMedia));
+
+        // 2. Desktop tower + discrete GPU with a USB UPS (HasBattery = true, PlatformRole = Desktop/Workstation, chassis 3/7) -> DesktopGamingWorkstation
+        foreach (var role in new[] { AcpiPlatformRole.Desktop, AcpiPlatformRole.Workstation })
+        {
+            foreach (var chassis in new[] { 3, 7 })
+            {
+                var upsDesktop = new HardwareProfileSnapshot(
+                    "AMD Ryzen 7 5800X3D", "FutureCorp Quantum 9000", true, HasBattery: true,
+                    false, true, true, false, 1, true, false, false,
+                    PlatformRole: role, ChassisTypes: [chassis], PcSystemType: 1, OsProductType: 1);
+                Assert.Equal(MachineArchetype.DesktopGamingWorkstation, MachineArchetypeDetector.Detect(upsDesktop));
+            }
+        }
+
+        // 3. ACPI PlatformRole.Slate / Mobile, mobile chassis, and unknown-role battery fallback -> ModernStandbyLaptop
+        Assert.Equal(MachineArchetype.ModernStandbyLaptop, MachineArchetypeDetector.Detect(
+            new HardwareProfileSnapshot("CPU", "iGPU", false, false, true, false, true, false, 1, false, true, false, PlatformRole: AcpiPlatformRole.Slate)));
+        Assert.Equal(MachineArchetype.ModernStandbyLaptop, MachineArchetypeDetector.Detect(
+            new HardwareProfileSnapshot("CPU", "iGPU", false, true, true, false, true, true, 1, false, true, false, PlatformRole: AcpiPlatformRole.Mobile)));
+        Assert.Equal(MachineArchetype.ModernStandbyLaptop, MachineArchetypeDetector.Detect(
+            new HardwareProfileSnapshot("CPU", "iGPU", false, true, false, true, true, false, 1, false, true, false, PlatformRole: AcpiPlatformRole.Unspecified)));
+
+        // 4. Server OS, Server/Appliance ACPI roles, Server chassis, or headless desktop -> HtpcHomeServer
+        Assert.Equal(MachineArchetype.HtpcHomeServer, MachineArchetypeDetector.Detect(
+            new HardwareProfileSnapshot("CPU", "GPU", true, false, false, true, false, false, 1, true, false, false, PlatformRole: AcpiPlatformRole.SohoServer)));
+        Assert.Equal(MachineArchetype.HtpcHomeServer, MachineArchetypeDetector.Detect(
+            new HardwareProfileSnapshot("CPU", "GPU", true, false, false, true, false, false, 1, true, false, false, PlatformRole: AcpiPlatformRole.AppliancePc)));
+        Assert.Equal(MachineArchetype.HtpcHomeServer, MachineArchetypeDetector.Detect(
+            new HardwareProfileSnapshot("CPU", "GPU", true, false, false, true, false, false, 1, true, false, false, PlatformRole: AcpiPlatformRole.PerformanceServer)));
+        Assert.Equal(MachineArchetype.HtpcHomeServer, MachineArchetypeDetector.Detect(
+            new HardwareProfileSnapshot("CPU", "GPU", true, false, false, true, false, false, 1, true, false, false, OsProductType: 3)));
+        foreach (var serverChassis in new[] { 17, 23, 25, 28, 29 })
+        {
+            Assert.Equal(MachineArchetype.HtpcHomeServer, MachineArchetypeDetector.Detect(
+                new HardwareProfileSnapshot("CPU", "GPU", true, false, false, true, false, false, 1, true, false, false, ChassisTypes: [serverChassis])));
+        }
+        // Desktop with discrete GPU launched with monitors asleep or over RDP (HasActiveDisplay == false) stays DesktopGamingWorkstation
+        Assert.Equal(MachineArchetype.DesktopGamingWorkstation, MachineArchetypeDetector.Detect(
+            new HardwareProfileSnapshot("AMD Ryzen 7 5800X3D", "NVIDIA GeForce RTX 4070 SUPER", HasDiscreteGpu: true, false, false, true, true, false, 0, false, false, false, PlatformRole: AcpiPlatformRole.Desktop, ChassisTypes: [3], HasActiveDisplayOverride: false)));
+
+        // Non-discrete-GPU headless desktop (HasDiscreteGpu == false && HasActiveDisplay == false) -> HtpcHomeServer
+        Assert.Equal(MachineArchetype.HtpcHomeServer, MachineArchetypeDetector.Detect(
+            new HardwareProfileSnapshot("CPU", "iGPU", HasDiscreteGpu: false, false, false, true, false, false, 0, false, false, false, PlatformRole: AcpiPlatformRole.Desktop, ChassisTypes: [3], HasActiveDisplayOverride: false)));
+
+        // 5. Non-discrete-GPU mini PC: exact media server or media port -> HtpcHomeServer; substring lookalike -> DesktopGamingWorkstation
+        var miniPcJellyfin = new HardwareProfileSnapshot(
+            "Intel N100", "Intel UHD Graphics", HasDiscreteGpu: false, HasBattery: false,
+            false, true, true, false, 1, true, false,
+            HasInboundServerActivityOrShares: MachineArchetypeDetector.HasDedicatedMediaServerActivity(["jellyfin.exe"]),
+            PlatformRole: AcpiPlatformRole.Desktop, ChassisTypes: [35], PcSystemType: 1, OsProductType: 1);
+        Assert.Equal(MachineArchetype.HtpcHomeServer, MachineArchetypeDetector.Detect(miniPcJellyfin));
+
+        var miniPcPlexPort = miniPcJellyfin with
+        {
+            HasInboundServerActivityOrShares = MachineArchetypeDetector.HasDedicatedMediaServerActivity(["explorer"], [32400])
+        };
+        Assert.Equal(MachineArchetype.HtpcHomeServer, MachineArchetypeDetector.Detect(miniPcPlexPort));
+
+        var miniPcLookalike = miniPcJellyfin with
+        {
+            HasInboundServerActivityOrShares = MachineArchetypeDetector.HasDedicatedMediaServerActivity(["audioduplex", "perplexity", "apollo", "sunshine"], [445])
+        };
+        Assert.False(miniPcLookalike.HasInboundServerActivityOrShares);
+        Assert.Equal(MachineArchetype.DesktopGamingWorkstation, MachineArchetypeDetector.Detect(miniPcLookalike));
+    }
+
+    [Fact]
+    public void GpuArchitectureClassifier_ClassifiesByHardwareFlagsAndUma_IndependentOfDescriptionStrings()
+    {
+        const ulong oneGiB = GpuArchitectureClassifier.DedicatedVramFallbackThresholdBytes;
+
+        // Misleading integrated-sounding name with D3D12 UMA == false -> discrete
+        var unknownFutureDiscrete = new GpuAdapterFacts(
+            VendorId: 0x9999, Flags: 0, DedicatedVideoMemoryBytes: 12UL * oneGiB,
+            WddmSoftwareDevice: false, WddmIndirectDisplayDevice: false,
+            WddmHybridDiscrete: false, WddmHybridIntegrated: false,
+            D3d12Uma: false, Description: "FutureCorp Integrated Graphics 1");
+        Assert.True(GpuArchitectureClassifier.IsDiscreteAdapter(unknownFutureDiscrete));
+
+        // Misleading discrete-sounding name with D3D12 UMA == true -> integrated
+        var integratedWithDiscreteName = new GpuAdapterFacts(
+            VendorId: 0x1002, Flags: 0, DedicatedVideoMemoryBytes: 2UL * oneGiB,
+            WddmSoftwareDevice: false, WddmIndirectDisplayDevice: false,
+            WddmHybridDiscrete: false, WddmHybridIntegrated: false,
+            D3d12Uma: true, Description: "NVIDIA GeForce RTX 9999 Virtual Integrated");
+        Assert.False(GpuArchitectureClassifier.IsDiscreteAdapter(integratedWithDiscreteName));
+
+        // WDDM HybridDiscrete vs HybridIntegrated
+        var hybridDiscrete = new GpuAdapterFacts(0x1234, 0, 512UL * 1024 * 1024, WddmHybridDiscrete: true, Description: "Muxed Discrete");
+        var hybridIntegrated = new GpuAdapterFacts(0x1234, 0, 4UL * oneGiB, WddmHybridIntegrated: true, D3d12Uma: false, Description: "Muxed iGPU");
+        Assert.True(GpuArchitectureClassifier.IsDiscreteAdapter(hybridDiscrete));
+        Assert.False(GpuArchitectureClassifier.IsDiscreteAdapter(hybridIntegrated));
+
+        // Software / WARP / IndirectDisplay adapters are always excluded
+        var warpAdapter = new GpuAdapterFacts(0x1414, 0, 8UL * oneGiB, D3d12Uma: false, Description: "Microsoft Basic Render Driver");
+        var flagSoftwareAdapter = new GpuAdapterFacts(0x10DE, GpuArchitectureClassifier.DxgiAdapterFlagSoftware, 8UL * oneGiB, D3d12Uma: false);
+        var wddmSoftware = new GpuAdapterFacts(0x10DE, 0, 8UL * oneGiB, WddmSoftwareDevice: true, D3d12Uma: false);
+        var wddmIndirect = new GpuAdapterFacts(0x10DE, 0, 8UL * oneGiB, WddmIndirectDisplayDevice: true, D3d12Uma: false);
+        Assert.False(GpuArchitectureClassifier.IsDiscreteAdapter(warpAdapter));
+        Assert.False(GpuArchitectureClassifier.IsDiscreteAdapter(flagSoftwareAdapter));
+        Assert.False(GpuArchitectureClassifier.IsDiscreteAdapter(wddmSoftware));
+        Assert.False(GpuArchitectureClassifier.IsDiscreteAdapter(wddmIndirect));
+
+        // DedicatedVideoMemory fallback when D3D12 is unavailable (D3d12Uma == null)
+        var fallbackDiscrete = new GpuAdapterFacts(0x7777, 0, oneGiB, D3d12Uma: null, Description: "Fallback dGPU");
+        var fallbackIntegrated = new GpuAdapterFacts(0x7777, 0, oneGiB - 1, D3d12Uma: null, Description: "Fallback iGPU");
+        Assert.True(GpuArchitectureClassifier.IsDiscreteAdapter(fallbackDiscrete));
+        Assert.False(GpuArchitectureClassifier.IsDiscreteAdapter(fallbackIntegrated));
+
+        // Combined selection prefers the discrete adapter description and ignores software adapters
+        var all = new[] { warpAdapter, integratedWithDiscreteName, unknownFutureDiscrete };
+        Assert.True(GpuArchitectureClassifier.HasDiscreteGpu(all));
+        Assert.Equal("FutureCorp Integrated Graphics 1", GpuArchitectureClassifier.SelectPrimaryGpuName(all));
+    }
+
+    [Fact]
+    public void MachineArchetype_UpgradeAutoHealsPreviousMisdetectedBaselineWhenOverrideIsAuto()
+    {
+        var desktopHw = new HardwareProfileSnapshot(
+            "AMD Ryzen 7 5800X3D", "NVIDIA GeForce RTX 4070 SUPER", true, false,
+            false, true, true, false, 1, true, false, false,
+            PlatformRole: AcpiPlatformRole.Desktop, ChassisTypes: [3], PcSystemType: 1, OsProductType: 1);
+
+        using var db = new TempDatabaseFixture();
+        var configStore = new SleepControlConfigStore(db.Store);
+        var settings = configStore.Load();
+        settings.DetectedArchetype = MachineArchetype.HtpcHomeServer;
+        settings.ArchetypeOverride = MachineArchetype.Auto;
+        configStore.Save(settings, T0);
+        configStore.SaveHeuristicBaseline(new HeuristicBaselineState
+        {
+            Archetype = MachineArchetype.HtpcHomeServer,
+            HardwareCapabilityHash = HardwareCapabilityHasher.ComputeHash(desktopHw)
+        }, T0);
+
+        var telemetry = new ScriptedTelemetryProvider(Snap());
+        var power = new StubS0ixPowerController();
+        var plan = new ActivePowerPlanInfo(PowerBroadcastConstants.SchemeBalanced, "Balanced", 600, 1800);
+
+        using var coord = new SleepControlCoordinator(
+            configStore, db.Store, telemetry, power, () => [], () => plan,
+            initialNowUtc: T0.AddMinutes(5),
+            hardwareProfileProvider: new StubHardwareProfileProvider(desktopHw));
+
+        Assert.Equal(MachineArchetype.DesktopGamingWorkstation, coord.DetectedArchetype);
+        Assert.Equal(MachineArchetype.DesktopGamingWorkstation, coord.EffectiveArchetype);
+        Assert.Equal(MachineArchetype.DesktopGamingWorkstation, configStore.LoadHeuristicBaseline()!.Archetype);
     }
 
     // ---------- 5. Per-SID Storage, Migration, Hardware Hash, 90d Pruning, Export/Import & Dropout Freezing ----------

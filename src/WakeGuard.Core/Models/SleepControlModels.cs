@@ -435,6 +435,30 @@ public sealed record SystemPowerCapabilities(
     bool HasBattery,
     bool AoAcConnectivitySupported = false);
 
+public enum AcpiPlatformRole
+{
+    Unspecified = 0,
+    Desktop = 1,
+    Mobile = 2,
+    Workstation = 3,
+    EnterpriseServer = 4,
+    SohoServer = 5,
+    AppliancePc = 6,
+    PerformanceServer = 7,
+    Slate = 8
+}
+
+public sealed record GpuAdapterFacts(
+    uint VendorId,
+    uint Flags,
+    ulong DedicatedVideoMemoryBytes,
+    bool? WddmSoftwareDevice = null,
+    bool? WddmIndirectDisplayDevice = null,
+    bool? WddmHybridDiscrete = null,
+    bool? WddmHybridIntegrated = null,
+    bool? D3d12Uma = null,
+    string? Description = null);
+
 public sealed record HardwareProfileSnapshot(
     string CpuName,
     string PrimaryGpuName,
@@ -448,7 +472,15 @@ public sealed record HardwareProfileSnapshot(
     bool HasExternalMonitor,
     bool HasInternalPanel,
     bool HasInboundServerActivityOrShares,
-    bool HasTvOrAvrDisplay = false);
+    bool HasTvOrAvrDisplay = false,
+    AcpiPlatformRole PlatformRole = AcpiPlatformRole.Unspecified,
+    IReadOnlyList<int>? ChassisTypes = null,
+    int? PcSystemType = null,
+    int? OsProductType = null,
+    bool? HasActiveDisplayOverride = null)
+{
+    public bool HasActiveDisplay => HasActiveDisplayOverride ?? (ActiveDisplayCount > 0 || HasExternalMonitor || HasInternalPanel);
+}
 
 public sealed class SleepControlSettings
 {

@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.1
+
+- **Hardware-first machine archetype detection:** WakeGuard now classifies your PC using ACPI platform role, SMBIOS chassis type, Windows product type, display topology, and name-free DXGI/WDDM/D3D12 discrete-GPU detection instead of GPU brand strings or loose process substrings. Desktops with a discrete GPU stay on *Desktop / Gaming Workstation* even with a USB UPS attached, when launching with monitors asleep or over RDP, or while running game-streaming hosts (Sunshine, Apollo) and SMB file shares; upgrading users on `Auto` automatically heal from prior misdetection, and desktop display-off patience starts at 8 minutes to match Conservative mode.
+- **Start with Windows enabled by default on fresh installs:** The installer now checks *Start WakeGuard with Windows* by default on fresh installs (`--install-startup-task`), preserves your existing choice and refreshes the executable path on in-place upgrades (`--install-startup-task --if-exists`), keeps silent in-app updates quiet in the tray (`--tray`), and cleanly removes the scheduled task on uninstall (`--uninstall-startup-task`) even if the database is unavailable.
+- **Safe I/O hold startup fix:** Ordered Safe I/O hold initialization ahead of slow PDH counter setup at startup.
+
 ## 1.1.0
 
 - **Hands-free by default & stable window layout:** Unsolicited offender toasts, auto-popping first-run onboarding, background UAC/error popups, and automatic pre-sleep countdown popups are now off by default (opt-in in Settings), and all windows and dialogs use fixed manual sizing with scrollable tables so the window never resizes or jumps unexpectedly.

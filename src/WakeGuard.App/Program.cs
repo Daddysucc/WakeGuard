@@ -4,6 +4,7 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using Avalonia;
 using WakeGuard.App.Services;
+using WakeGuard.Core.Services;
 
 namespace WakeGuard.App;
 
@@ -114,6 +115,13 @@ public static partial class Program
         if (TemporaryMitigationCleanup.IsRequested(args))
         {
             return TemporaryMitigationCleanup.Run();
+        }
+
+        // The installer/uninstaller registers or removes the logon task silently without starting the UI
+        var startupTaskAction = StartupTaskCliHandler.Parse(args);
+        if (startupTaskAction != StartupTaskCliAction.None)
+        {
+            return StartupTaskCliHandler.Run(startupTaskAction, ExecutableFilePath);
         }
 
         // Unelevated starts hand off to the elevated copy (via the launcher task, so without a UAC prompt) and exit

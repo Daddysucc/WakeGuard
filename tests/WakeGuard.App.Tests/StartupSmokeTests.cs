@@ -408,6 +408,57 @@ public sealed class StartupSmokeTests(AvaloniaHeadlessFixture fx)
         }
     }
 
+    [Fact]
+    public void NetworkConnectionOwners_SeparatesDedicatedMediaPortsFromSmbPort445()
+    {
+        Assert.Null(NetworkConnectionOwners.ClassifyDedicatedMediaPort(445));
+        Assert.NotNull(NetworkConnectionOwners.ClassifySmbPort(445));
+        Assert.NotNull(NetworkConnectionOwners.ClassifyInboundServerPort(445));
+
+        foreach (var mediaPort in new[] { 32400, 8096, 8920 })
+        {
+            Assert.NotNull(NetworkConnectionOwners.ClassifyDedicatedMediaPort(mediaPort));
+            Assert.Null(NetworkConnectionOwners.ClassifySmbPort(mediaPort));
+            Assert.NotNull(NetworkConnectionOwners.ClassifyInboundServerPort(mediaPort));
+        }
+
+        Assert.Null(NetworkConnectionOwners.ClassifyDedicatedMediaPort(443));
+        Assert.Null(NetworkConnectionOwners.ClassifyInboundServerPort(443));
+    }
+
+    [Fact]
+    public void StartupTaskCliHandler_Uninstall_SucceedsWhenDatabaseInitializationFails()
+    {
+        const string exePath = @"C:\Program Files\WakeGuard\WakeGuard.exe";
+        var existingXml = WakeGuard.Core.Services.TaskSchedulerService.BuildTaskXml(@"PC\User", exePath);
+        var runner = new StubProcessRunner(
+            new ProcessResult(0, existingXml, string.Empty),
+            new ProcessResult(0, "SUCCESS", string.Empty),
+            new ProcessResult(1, string.Empty, "not found"));
+
+        var exitCode = StartupTaskCliHandler.Run(
+            WakeGuard.Core.Services.StartupTaskCliAction.Uninstall,
+            exePath,
+            storeFactory: () => throw new InvalidOperationException("Simulated corrupt/locked SQLite database"),
+            processRunner: runner,
+            userIdResolver: () => @"PC\User");
+
+        Assert.Equal(0, exitCode);
+        Assert.Contains(runner.ExecutedCommands, c => c.Arguments.Any(a => string.Equals(a, "/delete", StringComparison.OrdinalIgnoreCase)));
+    }
+
+    private sealed class StubProcessRunner(params ProcessResult[] responses) : IProcessRunner
+    {
+        private readonly Queue<ProcessResult> _queue = new(responses);
+        public List<ProcessCommand> ExecutedCommands { get; } = [];
+
+        public Task<ProcessResult> RunAsync(ProcessCommand command, CancellationToken cancellationToken = default)
+        {
+            ExecutedCommands.Add(command);
+            return Task.FromResult(_queue.Count > 0 ? _queue.Dequeue() : new ProcessResult(0, string.Empty, string.Empty));
+        }
+    }
+
     private static void CollectKeys(IResourceDictionary dict, HashSet<object> keys)
     {
         foreach (var key in dict.Keys)

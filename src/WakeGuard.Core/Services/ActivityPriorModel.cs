@@ -172,7 +172,7 @@ public static class ActivityPriors
         return archetype switch
         {
             MachineArchetype.DesktopGamingWorkstation when singleFlag == ActivityFlags.Normal =>
-                basePrior with { DefaultDisplayPatienceMinutes = 4.0, DefaultSleepWaitMinutes = 15.0 },
+                basePrior with { DefaultDisplayPatienceMinutes = 8.0, DefaultSleepWaitMinutes = 15.0 },
             MachineArchetype.ModernStandbyLaptop when singleFlag == ActivityFlags.Normal =>
                 basePrior with { DefaultSleepWaitMinutes = 8.0 },
             MachineArchetype.ModernStandbyLaptop when singleFlag == ActivityFlags.Locked =>

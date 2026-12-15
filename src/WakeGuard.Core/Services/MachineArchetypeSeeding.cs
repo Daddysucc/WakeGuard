@@ -57,25 +57,222 @@ public static class HardwareCapabilityHasher
     }
 }
 
+/// <summary>
+/// Classifies graphics adapters strictly from DXGI/WDDM/D3D12 architectural properties rather than
+/// vendor or marketing names, so future GPUs are classified accurately without app updates.
+/// </summary>
+public static class GpuArchitectureClassifier
+{
+    public const uint DxgiAdapterFlagSoftware = 0x2u;
+    public const uint MicrosoftSoftwareVendorId = 0x1414u;
+    public const ulong DedicatedVramFallbackThresholdBytes = 1UL << 30; // 1 GiB
+
+    public static bool IsSoftwareOrVirtualAdapter(GpuAdapterFacts adapter) =>
+        (adapter.Flags & DxgiAdapterFlagSoftware) != 0
+        || adapter.VendorId == MicrosoftSoftwareVendorId
+        || adapter.WddmSoftwareDevice == true
+        || adapter.WddmIndirectDisplayDevice == true;
+
+    public static bool IsDiscreteAdapter(GpuAdapterFacts adapter)
+    {
+        if (IsSoftwareOrVirtualAdapter(adapter))
+        {
+            return false;
+        }
+
+        if (adapter.WddmHybridDiscrete == true)
+        {
+            return true;
+        }
+
+        if (adapter.WddmHybridIntegrated == true)
+        {
+            return false;
+        }
+
+        if (adapter.D3d12Uma.HasValue)
+        {
+            return !adapter.D3d12Uma.Value;
+        }
+
+        return adapter.DedicatedVideoMemoryBytes >= DedicatedVramFallbackThresholdBytes;
+    }
+
+    public static bool HasDiscreteGpu(IEnumerable<GpuAdapterFacts>? adapters) =>
+        adapters?.Any(IsDiscreteAdapter) == true;
+
+    public static string SelectPrimaryGpuName(IEnumerable<GpuAdapterFacts>? adapters, string? fallbackName = null)
+    {
+        if (adapters is not null)
+        {
+            string? firstHardwareName = null;
+            foreach (var adapter in adapters)
+            {
+                if (IsSoftwareOrVirtualAdapter(adapter))
+                {
+                    continue;
+                }
+
+                var trimmed = adapter.Description?.Trim();
+                if (string.IsNullOrWhiteSpace(trimmed))
+                {
+                    continue;
+                }
+
+                if (IsDiscreteAdapter(adapter))
+                {
+                    return trimmed;
+                }
+
+                firstHardwareName ??= trimmed;
+            }
+
+            if (!string.IsNullOrWhiteSpace(firstHardwareName))
+            {
+                return firstHardwareName;
+            }
+        }
+
+        return string.IsNullOrWhiteSpace(fallbackName) ? "Unknown GPU" : fallbackName.Trim();
+    }
+}
+
 /// <summary>Silently classifies the host PC into a starting <see cref="MachineArchetype"/> from hardware capabilities.</summary>
 public static class MachineArchetypeDetector
 {
+    private static readonly HashSet<int> MobileChassisTypes = [8, 9, 10, 11, 14, 30, 31, 32];
+    private static readonly HashSet<int> DesktopChassisTypes = [3, 4, 5, 6, 7, 13, 15, 16, 24, 35, 36];
+    private static readonly HashSet<int> ServerChassisTypes = [17, 23, 25, 28, 29];
+
+    private static readonly HashSet<string> DedicatedMediaServerProcessNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "plexmediaserver",
+        "plex media server",
+        "jellyfin",
+        "embyserver",
+        "kodi"
+    };
+
+    public static string NormalizeProcessName(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return string.Empty;
+        }
+
+        var trimmed = name.Trim();
+        if (trimmed.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+        {
+            trimmed = trimmed[..^4].Trim();
+        }
+
+        return trimmed;
+    }
+
+    public static bool IsDedicatedMediaServerProcess(string? processName)
+    {
+        var normalized = NormalizeProcessName(processName);
+        return normalized.Length > 0 && DedicatedMediaServerProcessNames.Contains(normalized);
+    }
+
+    public static bool IsDedicatedMediaPort(int localPort) => localPort is 32400 or 8096 or 8920;
+
+    public static bool IsSmbPort(int localPort) => localPort == 445;
+
+    public static bool HasDedicatedMediaServerActivity(
+        IEnumerable<string>? runningProcessNames,
+        IEnumerable<int>? activeInboundLocalPorts = null)
+    {
+        if (activeInboundLocalPorts is not null && activeInboundLocalPorts.Any(IsDedicatedMediaPort))
+        {
+            return true;
+        }
+
+        return runningProcessNames is not null && runningProcessNames.Any(IsDedicatedMediaServerProcess);
+    }
+
     public static MachineArchetype Detect(HardwareProfileSnapshot hw)
     {
-        // Battery + lid / S0ix / internal laptop panel => Modern Standby / mobile laptop profile
-        if (hw.HasBattery && (hw.IsModernStandbyS0ix || hw.HasLid || hw.HasInternalPanel))
+        // 1. Portable / Laptop (guarded against desktop USB UPS false positives)
+        if (IsPortableOrLaptop(hw))
         {
             return MachineArchetype.ModernStandbyLaptop;
         }
 
-        // Only auto-seed HTPC / Home Server on explicit non-battery server/share signals;
-        // uncertain AC-only systems (e.g. HDMI monitors, monitors asleep, or RDP launch with 0 displays) default to Desktop.
+        // 2. Server OS, Server/Appliance ACPI platform role, or Server chassis
+        if (hw.OsProductType is > 1
+            || hw.PlatformRole is AcpiPlatformRole.EnterpriseServer
+                or AcpiPlatformRole.SohoServer
+                or AcpiPlatformRole.PerformanceServer
+                or AcpiPlatformRole.AppliancePc
+            || HasAnyChassis(hw.ChassisTypes, ServerChassisTypes))
+        {
+            return MachineArchetype.HtpcHomeServer;
+        }
+
+        // 3. Desktop / Workstation with a discrete GPU stays Desktop even if launched with monitors asleep or over RDP
+        if (hw.HasDiscreteGpu)
+        {
+            return MachineArchetype.DesktopGamingWorkstation;
+        }
+
+        // 4. Headless non-discrete-GPU desktop (no active physical display attached)
+        if (!hw.HasActiveDisplay)
+        {
+            return MachineArchetype.HtpcHomeServer;
+        }
+
+        // 5. Non-discrete-GPU desktop / mini-PC running a dedicated media server
         if (hw.HasInboundServerActivityOrShares)
         {
             return MachineArchetype.HtpcHomeServer;
         }
 
+        // 6. All other desktops
         return MachineArchetype.DesktopGamingWorkstation;
+    }
+
+    private static bool IsPortableOrLaptop(HardwareProfileSnapshot hw)
+    {
+        if (hw.PlatformRole is AcpiPlatformRole.Mobile or AcpiPlatformRole.Slate
+            || HasAnyChassis(hw.ChassisTypes, MobileChassisTypes)
+            || hw.PcSystemType is 2 or 8)
+        {
+            return true;
+        }
+
+        if (hw.PlatformRole is AcpiPlatformRole.Desktop
+                or AcpiPlatformRole.Workstation
+                or AcpiPlatformRole.EnterpriseServer
+                or AcpiPlatformRole.SohoServer
+                or AcpiPlatformRole.AppliancePc
+                or AcpiPlatformRole.PerformanceServer
+            || HasAnyChassis(hw.ChassisTypes, DesktopChassisTypes)
+            || HasAnyChassis(hw.ChassisTypes, ServerChassisTypes)
+            || hw.PcSystemType is 1 or 3 or 4 or 5 or 6 or 7)
+        {
+            return false;
+        }
+
+        return hw.HasBattery;
+    }
+
+    private static bool HasAnyChassis(IReadOnlyList<int>? chassisTypes, HashSet<int> targets)
+    {
+        if (chassisTypes is null || chassisTypes.Count == 0)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < chassisTypes.Count; i++)
+        {
+            if (targets.Contains(chassisTypes[i]))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     public static string FormatLabel(MachineArchetype archetype) => archetype switch
