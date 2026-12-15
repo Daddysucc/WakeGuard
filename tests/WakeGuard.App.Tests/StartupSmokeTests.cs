@@ -448,13 +448,76 @@ public sealed class StartupSmokeTests(AvaloniaHeadlessFixture fx)
     }
 
     [Fact]
-    public async Task WindowsHardwareProfileProvider_ReadWmiPlatformFacts_DoesNotDeadlockFromMtaThreadUnderAvaloniaHeadless()
+    public void WindowsHardwareProfileProvider_ReadWmiPlatformFacts_DoesNotDeadlockFromMtaThreadUnderAvaloniaHeadless()
     {
         _ = fx.App;
 
-        var facts = await Task.Run(() => WindowsHardwareProfileProvider.ReadWmiPlatformFacts())
-            .WaitAsync(TimeSpan.FromSeconds(8));
+        (IReadOnlyList<int>? ChassisTypes, int? PcSystemType, int? OsProductType) facts = default;
+        Exception? error = null;
+        using var done = new ManualResetEventSlim(false);
+        var mtaThread = new Thread(() =>
+        {
+            try
+            {
+                facts = WindowsHardwareProfileProvider.ReadWmiPlatformFacts();
+            }
+            catch (Exception ex)
+            {
+                error = ex;
+            }
+            finally
+            {
+                done.Set();
+            }
+        })
+        {
+            IsBackground = true
+        };
+        if (OperatingSystem.IsWindows())
+        {
+            mtaThread.SetApartmentState(ApartmentState.MTA);
+        }
+        mtaThread.Start();
+
+        Assert.True(done.Wait(TimeSpan.FromSeconds(8)));
+        Assert.Null(error);
         Assert.Contains(facts.OsProductType, new int?[] { 1, 2, 3 });
+    }
+
+    [Fact]
+    public void WindowsSystemPowerController_DisposeOffUiThread_DoesNotDeadlockUnderAvaloniaHeadless()
+    {
+        _ = fx.App;
+
+        Exception? error = null;
+        using var done = new ManualResetEventSlim(false);
+        var mtaThread = new Thread(() =>
+        {
+            try
+            {
+                using var controller = new WindowsSystemPowerController(new ProcessRunner());
+                controller.ClearKeepAwakeHold();
+            }
+            catch (Exception ex)
+            {
+                error = ex;
+            }
+            finally
+            {
+                done.Set();
+            }
+        })
+        {
+            IsBackground = true
+        };
+        if (OperatingSystem.IsWindows())
+        {
+            mtaThread.SetApartmentState(ApartmentState.MTA);
+        }
+        mtaThread.Start();
+
+        Assert.True(done.Wait(TimeSpan.FromSeconds(5)));
+        Assert.Null(error);
     }
 
     private sealed class StubProcessRunner(params ProcessResult[] responses) : IProcessRunner

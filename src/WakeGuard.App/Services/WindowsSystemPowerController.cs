@@ -1,4 +1,6 @@
 using System.Runtime.InteropServices;
+using Avalonia;
+using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Threading;
 using WakeGuard.Core.Commands;
 using WakeGuard.Core.Models;
@@ -26,6 +28,7 @@ public sealed partial class WindowsSystemPowerController : ISystemPowerControlle
     private readonly IProcessRunner _runner;
     private readonly SystemPowerCapabilities _startupCapabilities;
     private Win32HiddenWindow? _topLevelSink;
+    private bool _hasActiveKeepAwakeHold;
     private bool _disposed;
 
     public WindowsSystemPowerController(IProcessRunner runner)
@@ -78,6 +81,7 @@ public sealed partial class WindowsSystemPowerController : ISystemPowerControlle
         var execSucceeded = prev != 0;
         var flagText = string.Join(" | ", names);
         CurrentExecutionStateSummary = flagText;
+        _hasActiveKeepAwakeHold = blockSleep || blockDisplay;
 
         var shutdownCmd = string.Empty;
         if (blockInteractiveShutdown)
@@ -111,6 +115,7 @@ public sealed partial class WindowsSystemPowerController : ISystemPowerControlle
         var (prev, _) = InvokeExecutionStateOnConsistentThread(EsContinuous);
         var execSucceeded = prev != 0;
         CurrentExecutionStateSummary = "ES_CONTINUOUS (None)";
+        _hasActiveKeepAwakeHold = false;
 
         var hadShutdownBlock = IsShutdownBlockActive;
         if (hadShutdownBlock)
@@ -175,19 +180,28 @@ public sealed partial class WindowsSystemPowerController : ISystemPowerControlle
             return (prev, prev == 0 ? Marshal.GetLastWin32Error() : 0);
         }
 
-        try
+        if (Application.Current?.ApplicationLifetime is IClassicDesktopStyleApplicationLifetime)
         {
-            return Dispatcher.UIThread.Invoke(() =>
+            try
             {
-                var prev = SetThreadExecutionState(flags);
-                return (prev, prev == 0 ? Marshal.GetLastWin32Error() : 0);
-            });
+                var op = Dispatcher.UIThread.InvokeAsync(() =>
+                {
+                    var prev = SetThreadExecutionState(flags);
+                    return (prev, prev == 0 ? Marshal.GetLastWin32Error() : 0);
+                });
+                if (op.GetTask().Wait(TimeSpan.FromSeconds(2)))
+                {
+                    return op.GetTask().Result;
+                }
+            }
+            catch
+            {
+                // Fall through to calling SetThreadExecutionState directly if UI loop is stopping/unavailable
+            }
         }
-        catch
-        {
-            var prev = SetThreadExecutionState(flags);
-            return (prev, prev == 0 ? Marshal.GetLastWin32Error() : 0);
-        }
+
+        var directPrev = SetThreadExecutionState(flags);
+        return (directPrev, directPrev == 0 ? Marshal.GetLastWin32Error() : 0);
     }
 
     private static bool TryReadPowerCapabilities(out SYSTEM_POWER_CAPABILITIES caps)
@@ -361,7 +375,10 @@ public sealed partial class WindowsSystemPowerController : ISystemPowerControlle
         }
 
         _disposed = true;
-        try { ClearKeepAwakeHold(); } catch { }
+        if (_hasActiveKeepAwakeHold || IsShutdownBlockActive)
+        {
+            try { ClearKeepAwakeHold(); } catch { }
+        }
 
         var sink = _topLevelSink;
         _topLevelSink = null;
