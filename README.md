@@ -30,6 +30,12 @@
     <em>Silent and hands-free by default: unsolicited toasts, pre-sleep countdown popups, and first-run wizards stay off unless enabled in Settings. WakeGuard learns your PC quietly in the background and stays out of your way until you open it.</em>
 </p>
 
+<p align="center">
+    <img src="docs/screenshots/dashboard.png" alt="WakeGuard Dashboard showing the 24-hour sleep/wake activity chart, mode switcher, and live resource breakdown" width="800" />
+    <br />
+    <sub><em>Main dashboard: 24-hour activity and sleep timeline, quick mode controls, and live resource attribution.</em></sub>
+</p>
+
 ---
 
 ## Heuristic Auto-Sleep
@@ -41,6 +47,12 @@ Adaptive sleep autopilot that learns what *idle* and *real work* actually look l
 - **Games, media, remote sessions & hardware vetoes:** Uses read-only metadata for Game Bar, Steam, Epic, EA, Ubisoft, GOG, Riot, and Xbox games (safe with anti-cheat, per-monitor occlusion checks, Alt-Tab grace, and unattended menu fallback); reads Windows media sessions (GSMTC) so paused browser tabs never block sleep; tracks RDP and remote streaming (Sunshine, Apollo, Vibepollo, Steam Remote Play, Moonlight, Parsec, GeForce NOW); respects Presentation Mode, active multi-user Windows sessions, and Windows Human Presence Sensors; gives Bluetooth audio prompt screen-off with extra sleep patience; and protects removable-drive writes, inbound SMB/media streams, print jobs, Explorer copies, and capped installers.
 - **Modern Standby (S0ix), laptop protection & quick-wake patience:** Cooperates cleanly with Modern Standby (S0ix) and classic S3; triggers lid-closed rapid-drain or thermal ("hot-bag") emergency hibernate on battery-powered laptops; silently auto-seeds machine-archetype defaults (with an optional override in Settings); and adapts display patience passively when you wake the screen within 15 seconds without inflating sleep wait.
 - **Clean credit, Learned From You & passive transparency:** Attributes helper and child processes (WebView, launcher helpers, compilers) to their owning app, treats VM/WSL/Docker hosts as unattended work, excludes generic OS host processes (`svchost`, `MsMpEng`, etc.) and WakeGuard itself from learning, routes learned adaptations through a cascading **Undo** ledger, and shows live structured decision reasons, 7-day outcomes, learning confidence, and **Background Work Score** inside the app.
+
+<p align="center">
+    <img src="docs/screenshots/heuristic-auto-sleep.jpg" alt="WakeGuard Heuristic Auto-Sleep panel showing learned baseline, background work score, sensitivity policy, and game and remote desktop awareness" width="860" />
+    <br />
+    <sub><em>Heuristic Auto-Sleep: learned quiet baseline, live Background Work Score, 7-day outcomes, and game/media/remote session policies.</em></sub>
+</p>
 
 ---
 
