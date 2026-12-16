@@ -54,6 +54,12 @@ Adaptive sleep autopilot that learns what *idle* and *real work* actually look l
     <sub><em>Heuristic Auto-Sleep: learned quiet baseline, live Background Work Score, 7-day outcomes, and game/media/remote session policies.</em></sub>
 </p>
 
+<p align="center">
+    <img src="docs/screenshots/heuristic-auto-sleep-signals.jpg" alt="WakeGuard Heuristic Auto-Sleep lower panel showing Signal Health and Dynamic Pruning table, Stuck Keep-Awakes and Ghost Wakes mitigations, Learned From You undo ledger, and Technical Details" width="860" />
+    <br />
+    <sub><em>Heuristic Auto-Sleep (continued): Signal Health &amp; Dynamic Pruning, stuck-hold and ghost-wake mitigations, Learned From You undo ledger, and live Technical Details.</em></sub>
+</p>
+
 ---
 
 ## Live Monitoring and Persistent Overrides
