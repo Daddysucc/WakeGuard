@@ -20,10 +20,7 @@ public partial class AlertDialog : Window, IResultWindow<object?>
         WindowTitleText.Text = title;
         MessageText.Text = message;
 
-        if (isError && Application.Current?.TryFindResource("StatusBadBrush", ActualThemeVariant, out var brushObj) == true && brushObj is IBrush badBrush)
-        {
-            WindowTitleText.Foreground = badBrush;
-        }
+        WindowTitleText.Classes.Set("error", isError);
 
         Opened += (_, _) => WindowCorners.Round(TryGetPlatformHandle()?.Handle ?? 0);
     }

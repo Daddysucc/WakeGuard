@@ -140,7 +140,7 @@
 
         <!-- Right now: what's happening, then the live power requests -->
         <Border Classes="card" Padding="14,12">
-            <StackPanel Spacing="8" Grid.IsSharedSizeScope="True">
+            <StackPanel Spacing="8">
                 <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="10">
                     <TextBlock
                         Grid.Column="0"
@@ -221,14 +221,14 @@
                     <ItemsControl.ItemTemplate>
                         <DataTemplate x:DataType="vm:ActiveRequestRowViewModel">
                             <Border BorderBrush="{DynamicResource InsetDividerBrush}" BorderThickness="0,1,0,0" Padding="0,7">
-                                <!-- Shared column sizes keep tags, notes and buttons lined up across rows -->
+                                <!-- Fixed column widths keep tags, notes and buttons aligned across rows -->
                                 <Grid ColumnSpacing="10">
                                     <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="1.3*" />
-                                        <ColumnDefinition Width="Auto" SharedSizeGroup="ReqTag" />
-                                        <ColumnDefinition Width="1.6*" />
-                                        <ColumnDefinition Width="Auto" SharedSizeGroup="ReqStatus" />
-                                        <ColumnDefinition Width="Auto" SharedSizeGroup="ReqAction" />
+                                        <ColumnDefinition Width="1.25*" MinWidth="128" />
+                                        <ColumnDefinition Width="116" />
+                                        <ColumnDefinition Width="1.55*" MinWidth="146" />
+                                        <ColumnDefinition Width="138" />
+                                        <ColumnDefinition Width="76" />
                                     </Grid.ColumnDefinitions>
                                     <Grid
                                         Grid.Column="0"
@@ -258,13 +258,16 @@
                                     <Border
                                         Grid.Column="1"
                                         Classes="req-tag"
+                                        HorizontalAlignment="Left"
                                         VerticalAlignment="Center"
                                         ToolTip.Tip="{Binding RequestTypesToolTip, Converter={x:Static conv:NonEmptyToolTipConverter.Instance}}">
                                         <TextBlock
                                             Text="{Binding RequestTypesText}"
                                             FontSize="10.5"
                                             FontWeight="SemiBold"
-                                            Foreground="{DynamicResource TextSecondaryBrush}" />
+                                            Foreground="{DynamicResource TextSecondaryBrush}"
+                                            MaxLines="1"
+                                            TextTrimming="CharacterEllipsis" />
                                     </Border>
 
                                     <TextBlock
@@ -284,6 +287,7 @@
                                         Classes.warn="{Binding IsScreenViolating}"
                                         Classes.accent="{Binding IsNeutralHighlight}"
                                         Classes.ok="{Binding IsOverridden}"
+                                        HorizontalAlignment="Right"
                                         VerticalAlignment="Center"
                                         ToolTip.Tip="{Binding StatusToolTip}">
                                         <StackPanel Orientation="Horizontal" Spacing="6">
@@ -304,6 +308,7 @@
                                     <Button
                                         Grid.Column="4"
                                         Theme="{StaticResource SecondaryButton}"
+                                        HorizontalAlignment="Right"
                                         Padding="8,3"
                                         MinWidth="72"
                                         Content="{Binding ActionLabel}"

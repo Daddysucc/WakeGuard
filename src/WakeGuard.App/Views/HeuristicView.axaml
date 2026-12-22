@@ -9,7 +9,7 @@
     x:CompileBindings="True"
     x:DataType="vm:HeuristicViewModel"
     Classes="window-surface">
-    <ScrollViewer VerticalScrollBarVisibility="Auto">
+    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
         <StackPanel Margin="22,18,22,22" Spacing="14">
             <!-- Page Header -->
             <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
@@ -520,29 +520,29 @@
                             Text="{Binding SignalHealthSubtitleText}" />
                     </StackPanel>
 
-                    <ScrollViewer
+                    <controls:TableViewport
+                        x:Name="SignalTableViewport"
                         Grid.Row="1"
-                        HorizontalScrollBarVisibility="Auto"
-                        VerticalScrollBarVisibility="Disabled">
-                        <Grid MinWidth="820" RowDefinitions="Auto,*">
-                            <Border Grid.Row="0" Classes="table-header">
-                                <Grid ColumnSpacing="10">
+                        MinTableWidth="0">
+                        <Grid x:Name="SignalTableGrid" RowDefinitions="Auto,*">
+                            <Border Grid.Row="0" Classes="table-header" Padding="16,9">
+                                <Grid ColumnSpacing="12">
                                     <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="1.15*" MinWidth="136" />
-                                        <ColumnDefinition Width="80" />
-                                        <ColumnDefinition Width="128" />
-                                        <ColumnDefinition Width="54" />
-                                        <ColumnDefinition Width="52" />
+                                        <ColumnDefinition Width="0.35*" MinWidth="136" />
                                         <ColumnDefinition Width="96" />
-                                        <ColumnDefinition Width="1.45*" MinWidth="170" />
+                                        <ColumnDefinition Width="132" />
+                                        <ColumnDefinition Width="50" />
+                                        <ColumnDefinition Width="46" />
+                                        <ColumnDefinition Width="88" />
+                                        <ColumnDefinition Width="1.0*" MinWidth="90" />
                                     </Grid.ColumnDefinitions>
                                     <TextBlock Grid.Column="0" Classes="table-col-header" Text="Signal" ToolTip.Tip="Telemetry signal monitored by Heuristic Auto-Sleep." />
-                                    <TextBlock Grid.Column="1" Classes="table-col-header" HorizontalAlignment="Right" Text="Current" ToolTip.Tip="Current live raw reading for this signal." />
-                                    <TextBlock Grid.Column="2" Classes="table-col-header" Text="Floor / Edge" ToolTip.Tip="Learned quiet median (Floor) / quiet 85th percentile (Edge)." />
-                                    <TextBlock Grid.Column="3" Classes="table-col-header" HorizontalAlignment="Right" Text="Weight" ToolTip.Tip="Current dynamic reliability weight assigned to this signal." />
-                                    <TextBlock Grid.Column="4" Classes="table-col-header" HorizontalAlignment="Right" Text="Score" ToolTip.Tip="Contribution to the Background Work Score right now (* indicates relative surge; holds sleep after you step away)." />
-                                    <TextBlock Grid.Column="5" Classes="table-col-header" Text="Status" ToolTip.Tip="Signal health &amp; quiet-learning progress (learns after 5m idle; saved across reboots)." />
-                                    <TextBlock Grid.Column="6" Classes="table-col-header" Text="Notes" ToolTip.Tip="45s rolling average, active work typical value, and quiet learning progress." />
+                                    <TextBlock Grid.Column="1" Classes="table-col-header" HorizontalAlignment="Right" TextAlignment="Right" Text="Current" ToolTip.Tip="Current live raw reading for this signal." />
+                                    <TextBlock Grid.Column="2" Classes="table-col-header" HorizontalAlignment="Right" TextAlignment="Right" Text="Floor / Edge" ToolTip.Tip="Learned quiet median (Floor) / quiet 85th percentile (Edge)." />
+                                    <TextBlock Grid.Column="3" Classes="table-col-header" HorizontalAlignment="Right" TextAlignment="Right" Text="Weight" ToolTip.Tip="Current dynamic reliability weight assigned to this signal." />
+                                    <TextBlock Grid.Column="4" Classes="table-col-header" HorizontalAlignment="Right" TextAlignment="Right" Text="Score" ToolTip.Tip="Contribution to the Background Work Score right now (* indicates relative surge; holds sleep after you step away)." />
+                                    <TextBlock Grid.Column="5" Classes="table-col-header" HorizontalAlignment="Right" TextAlignment="Right" Text="Status" ToolTip.Tip="Signal health &amp; quiet-learning progress (learns after 5m idle; saved across reboots)." />
+                                    <TextBlock Grid.Column="6" Classes="table-col-header" HorizontalAlignment="Right" TextAlignment="Right" Text="Notes" ToolTip.Tip="45s rolling average, active work typical value, and quiet learning progress." />
                                 </Grid>
                             </Border>
 
@@ -556,20 +556,18 @@
                                 <ListBox.ItemTemplate>
                                     <DataTemplate x:DataType="vm:HeuristicSignalRowViewModel">
                                         <Border
-                                            Background="Transparent"
-                                            BorderBrush="{DynamicResource InsetDividerBrush}"
-                                            BorderThickness="0,0,0,1"
-                                            Padding="14,8"
+                                            Classes="table-row"
+                                            Padding="16,8"
                                             ToolTip.Tip="{Binding RowToolTipText}">
-                                            <Grid ColumnSpacing="10" MinHeight="28">
+                                            <Grid ColumnSpacing="12" MinHeight="28">
                                                 <Grid.ColumnDefinitions>
-                                                    <ColumnDefinition Width="1.15*" MinWidth="136" />
-                                                    <ColumnDefinition Width="80" />
-                                                    <ColumnDefinition Width="128" />
-                                                    <ColumnDefinition Width="54" />
-                                                    <ColumnDefinition Width="52" />
+                                                    <ColumnDefinition Width="0.35*" MinWidth="136" />
                                                     <ColumnDefinition Width="96" />
-                                                    <ColumnDefinition Width="1.45*" MinWidth="170" />
+                                                    <ColumnDefinition Width="132" />
+                                                    <ColumnDefinition Width="50" />
+                                                    <ColumnDefinition Width="46" />
+                                                    <ColumnDefinition Width="88" />
+                                                    <ColumnDefinition Width="1.0*" MinWidth="90" />
                                                 </Grid.ColumnDefinitions>
 
                                                 <TextBlock
@@ -578,6 +576,8 @@
                                                     FontSize="12.5"
                                                     FontWeight="SemiBold"
                                                     Foreground="{DynamicResource TextPrimaryBrush}"
+                                                    HorizontalAlignment="Stretch"
+                                                    TextAlignment="Left"
                                                     MaxLines="1"
                                                     TextTrimming="CharacterEllipsis"
                                                     VerticalAlignment="Center"
@@ -589,9 +589,12 @@
                                                     Text="{Binding CurrentReadingText}"
                                                     FontSize="12"
                                                     Foreground="{DynamicResource TextSecondaryBrush}"
+                                                    HorizontalAlignment="Stretch"
+                                                    TextAlignment="Right"
                                                     MaxLines="1"
-                                                    HorizontalAlignment="Right"
-                                                    VerticalAlignment="Center" />
+                                                    TextTrimming="CharacterEllipsis"
+                                                    VerticalAlignment="Center"
+                                                    ToolTip.Tip="{Binding CurrentReadingText}" />
 
                                                 <TextBlock
                                                     Grid.Column="2"
@@ -599,6 +602,8 @@
                                                     Text="{Binding FloorEdgeText}"
                                                     FontSize="12"
                                                     Foreground="{DynamicResource TextMutedBrush}"
+                                                    HorizontalAlignment="Stretch"
+                                                    TextAlignment="Right"
                                                     MaxLines="1"
                                                     TextTrimming="CharacterEllipsis"
                                                     VerticalAlignment="Center"
@@ -610,8 +615,9 @@
                                                     Text="{Binding WeightText}"
                                                     FontSize="12"
                                                     Foreground="{DynamicResource TextSecondaryBrush}"
+                                                    HorizontalAlignment="Stretch"
+                                                    TextAlignment="Right"
                                                     MaxLines="1"
-                                                    HorizontalAlignment="Right"
                                                     VerticalAlignment="Center" />
 
                                                 <TextBlock
@@ -621,8 +627,9 @@
                                                     FontSize="12"
                                                     FontWeight="SemiBold"
                                                     Foreground="{DynamicResource AccentTextBrush}"
+                                                    HorizontalAlignment="Stretch"
+                                                    TextAlignment="Right"
                                                     MaxLines="1"
-                                                    HorizontalAlignment="Right"
                                                     VerticalAlignment="Center" />
 
                                                 <Border
@@ -632,7 +639,8 @@
                                                     Classes.accent="{Binding IsStatusAccent}"
                                                     Classes.warn="{Binding IsStatusWarn}"
                                                     Classes.bad="{Binding IsStatusBad}"
-                                                    HorizontalAlignment="Left"
+                                                    HorizontalAlignment="Right"
+                                                    VerticalAlignment="Center"
                                                     ToolTip.Tip="{Binding StatusText}">
                                                     <StackPanel Orientation="Horizontal" Spacing="5">
                                                         <Ellipse
@@ -654,7 +662,10 @@
                                                     Text="{Binding ReasonText}"
                                                     FontSize="11.5"
                                                     Foreground="{DynamicResource TextMutedBrush}"
+                                                    HorizontalAlignment="Stretch"
+                                                    TextAlignment="Right"
                                                     MaxLines="2"
+                                                    TextWrapping="Wrap"
                                                     TextTrimming="CharacterEllipsis"
                                                     VerticalAlignment="Center"
                                                     ToolTip.Tip="{Binding RowToolTipText}" />
@@ -664,7 +675,7 @@
                                 </ListBox.ItemTemplate>
                             </ListBox>
                         </Grid>
-                    </ScrollViewer>
+                    </controls:TableViewport>
                 </Grid>
             </Border>
 
@@ -843,7 +854,7 @@
                                                     <Border Classes="status-chip warn" Margin="0,0,0,2">
                                                         <StackPanel Orientation="Horizontal" Spacing="5">
                                                             <Ellipse Classes="status-dot warn" />
-                                                            <TextBlock Text="{Binding StateBadgeText}" FontSize="11" Foreground="{DynamicResource StatusWarnBrush}" />
+                                                            <TextBlock Text="{Binding StateBadgeText}" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource StatusWarnBrush}" />
                                                         </StackPanel>
                                                     </Border>
                                                 </WrapPanel>

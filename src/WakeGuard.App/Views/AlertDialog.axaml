@@ -18,6 +18,11 @@
     ExtendClientAreaToDecorationsHint="True"
     ExtendClientAreaTitleBarHeightHint="0"
     WindowDecorations="BorderOnly">
+    <Window.Styles>
+        <Style Selector="TextBlock#WindowTitleText.error">
+            <Setter Property="Foreground" Value="{DynamicResource StatusBadBrush}" />
+        </Style>
+    </Window.Styles>
     <Grid RowDefinitions="32,*">
         <Border
             Grid.Row="0"

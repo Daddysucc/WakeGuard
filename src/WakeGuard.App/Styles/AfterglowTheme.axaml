@@ -2,17 +2,17 @@
     xmlns="https://github.com/avaloniaui"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
 >
-    <!--  ==== Shared Accent Tokens (1:1 Afterglow palette) ====  -->
-    <Color x:Key="AccentColor">#7EA6F0</Color>
-    <SolidColorBrush x:Key="AccentBrush" Color="#7EA6F0" />
-    <SolidColorBrush x:Key="AccentTextBrush" Color="#7EA6F0" />
-    <SolidColorBrush x:Key="AccentSoftBrush" Color="#247EA6F0" />
-    <SolidColorBrush x:Key="AccentTrackBrush" Color="#737EA6F0" />
-    <SolidColorBrush x:Key="AccentBorderBrush" Color="#8C7EA6F0" />
-    <SolidColorBrush x:Key="OnAccentBrush" Color="#181818" />
-
     <ResourceDictionary.ThemeDictionaries>
         <ResourceDictionary x:Key="Dark">
+            <!--  Accent Tokens  -->
+            <Color x:Key="AccentColor">#7EA6F0</Color>
+            <SolidColorBrush x:Key="AccentBrush" Color="#7EA6F0" />
+            <SolidColorBrush x:Key="AccentTextBrush" Color="#7EA6F0" />
+            <SolidColorBrush x:Key="AccentSoftBrush" Color="#247EA6F0" />
+            <SolidColorBrush x:Key="AccentTrackBrush" Color="#737EA6F0" />
+            <SolidColorBrush x:Key="AccentBorderBrush" Color="#8C7EA6F0" />
+            <SolidColorBrush x:Key="OnAccentBrush" Color="#181818" />
+
             <!--  Surfaces  -->
             <SolidColorBrush x:Key="WindowBrush" Color="#202020" />
             <SolidColorBrush x:Key="TitleBarBrush" Color="#1B1B1B" />
@@ -23,7 +23,7 @@
             <SolidColorBrush x:Key="InsetBrush" Color="#1F1F1F" />
             <SolidColorBrush x:Key="InsetBorderBrush" Color="#3F3F3F" />
             <SolidColorBrush x:Key="InsetHeaderBrush" Color="#232323" />
-            <SolidColorBrush x:Key="InsetDividerBrush" Color="#2F2F2F" />
+            <SolidColorBrush x:Key="InsetDividerBrush" Color="#343434" />
             <SolidColorBrush x:Key="DividerBrush" Color="#353535" />
             <SolidColorBrush x:Key="SeparatorBrush" Color="#343434" />
             <SolidColorBrush x:Key="HintBrush" Color="#252525" />
@@ -50,7 +50,7 @@
             <SolidColorBrush x:Key="NavHoverBrush" Color="#282828" />
             <SolidColorBrush x:Key="NavSelectedBrush" Color="#313131" />
             <SolidColorBrush x:Key="SegmentOnBrush" Color="#353535" />
-            <SolidColorBrush x:Key="RowHoverBrush" Color="#282828" />
+            <SolidColorBrush x:Key="RowHoverBrush" Color="#10FFFFFF" />
             <SolidColorBrush x:Key="IconHoverBrush" Color="#2C2C2C" />
             <SolidColorBrush x:Key="CaptionHoverBrush" Opacity="0.08" Color="#FFFFFF" />
             <SolidColorBrush x:Key="CloseHoverBrush" Color="#C42B1C" />
@@ -96,6 +96,15 @@
         </ResourceDictionary>
 
         <ResourceDictionary x:Key="Light">
+            <!--  Accent Tokens  -->
+            <Color x:Key="AccentColor">#3E65C5</Color>
+            <SolidColorBrush x:Key="AccentBrush" Color="#3E65C5" />
+            <SolidColorBrush x:Key="AccentTextBrush" Color="#2F55B3" />
+            <SolidColorBrush x:Key="AccentSoftBrush" Color="#1E3E65C5" />
+            <SolidColorBrush x:Key="AccentTrackBrush" Color="#663E65C5" />
+            <SolidColorBrush x:Key="AccentBorderBrush" Color="#803E65C5" />
+            <SolidColorBrush x:Key="OnAccentBrush" Color="#FFFFFF" />
+
             <!--  Surfaces  -->
             <SolidColorBrush x:Key="WindowBrush" Color="#F3F3F3" />
             <SolidColorBrush x:Key="TitleBarBrush" Color="#EEEEEE" />
@@ -106,7 +115,7 @@
             <SolidColorBrush x:Key="InsetBrush" Color="#F6F6F6" />
             <SolidColorBrush x:Key="InsetBorderBrush" Color="#D2D2D2" />
             <SolidColorBrush x:Key="InsetHeaderBrush" Color="#F0F0F0" />
-            <SolidColorBrush x:Key="InsetDividerBrush" Color="#E7E7E7" />
+            <SolidColorBrush x:Key="InsetDividerBrush" Color="#E6E6E6" />
             <SolidColorBrush x:Key="DividerBrush" Color="#E6E6E6" />
             <SolidColorBrush x:Key="SeparatorBrush" Color="#D2D2D2" />
             <SolidColorBrush x:Key="HintBrush" Color="#F6F6F6" />
@@ -133,7 +142,7 @@
             <SolidColorBrush x:Key="NavHoverBrush" Color="#E7E7E7" />
             <SolidColorBrush x:Key="NavSelectedBrush" Color="#E1E1E1" />
             <SolidColorBrush x:Key="SegmentOnBrush" Color="#FFFFFF" />
-            <SolidColorBrush x:Key="RowHoverBrush" Color="#F1F1F1" />
+            <SolidColorBrush x:Key="RowHoverBrush" Color="#0B000000" />
             <SolidColorBrush x:Key="IconHoverBrush" Color="#E9E9E9" />
             <SolidColorBrush x:Key="CaptionHoverBrush" Opacity="0.08" Color="#000000" />
             <SolidColorBrush x:Key="CloseHoverBrush" Color="#C42B1C" />

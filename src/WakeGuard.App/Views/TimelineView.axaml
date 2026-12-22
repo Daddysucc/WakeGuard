@@ -201,23 +201,21 @@
         <!-- Timeline Shared Table + TechnicalDetailsDrawer (Default Closed) -->
         <Grid Grid.Row="5" ColumnDefinitions="*,Auto" ColumnSpacing="14">
             <Border Grid.Column="0" Classes="table-shell">
-                <ScrollViewer
-                    HorizontalScrollBarVisibility="Auto"
-                    VerticalScrollBarVisibility="Disabled">
-                    <Grid MinWidth="680" RowDefinitions="Auto,*">
-                        <Border Grid.Row="0" Classes="table-header" Padding="12,9">
+                <controls:TableViewport x:Name="TimelineTableViewport" MinTableWidth="660">
+                    <Grid x:Name="TimelineTableGrid" RowDefinitions="Auto,*">
+                        <Border Grid.Row="0" Classes="table-header">
                             <Grid ColumnSpacing="10">
                                 <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="88" />
-                                    <ColumnDefinition Width="128" />
-                                    <ColumnDefinition Width="1.35*" MinWidth="160" />
-                                    <ColumnDefinition Width="66" />
-                                    <ColumnDefinition Width="1.25*" MinWidth="150" />
+                                    <ColumnDefinition Width="96" />
+                                    <ColumnDefinition Width="130" />
+                                    <ColumnDefinition Width="1.45*" MinWidth="160" />
+                                    <ColumnDefinition Width="68" />
+                                    <ColumnDefinition Width="1.15*" MinWidth="136" />
                                 </Grid.ColumnDefinitions>
                                 <TextBlock Grid.Column="0" Classes="table-col-header" Text="Time" ToolTip.Tip="Local time or time range for this event." />
                                 <TextBlock Grid.Column="1" Classes="table-col-header" Text="Category" ToolTip.Tip="Event type (Sleep/Wake, Display, Power Plan, Violation, Boot/Shutdown)." />
                                 <TextBlock Grid.Column="2" Classes="table-col-header" Text="Event / Details" ToolTip.Tip="Plain-English summary or raw event details (when Technical View is enabled)." />
-                                <TextBlock Grid.Column="3" Classes="table-col-header" HorizontalAlignment="Right" Text="Duration" ToolTip.Tip="Measured duration of the sleep, display-off, or blocked interval." />
+                                <TextBlock Grid.Column="3" Classes="table-col-header" HorizontalAlignment="Right" TextAlignment="Right" Text="Duration" ToolTip.Tip="Measured duration of the sleep, display-off, or blocked interval." />
                                 <TextBlock Grid.Column="4" Classes="table-col-header" Text="Culprit / Source" ToolTip.Tip="Identified blocker, wake source, or Windows event provider (click links to jump to Blockers)." />
                             </Grid>
                         </Border>
@@ -241,17 +239,15 @@
                                 <ListBox.ItemTemplate>
                                     <DataTemplate x:DataType="vm:TimelineEntryRowViewModel">
                                         <Border
-                                            BorderBrush="{DynamicResource InsetDividerBrush}"
-                                            BorderThickness="0,0,0,1"
-                                            Padding="12,8"
+                                            Classes="table-row"
                                             ToolTip.Tip="{Binding FullSummaryTooltip}">
                                             <Grid ColumnSpacing="10">
                                                 <Grid.ColumnDefinitions>
-                                                    <ColumnDefinition Width="88" />
-                                                    <ColumnDefinition Width="128" />
-                                                    <ColumnDefinition Width="1.35*" MinWidth="160" />
-                                                    <ColumnDefinition Width="66" />
-                                                    <ColumnDefinition Width="1.25*" MinWidth="150" />
+                                                    <ColumnDefinition Width="96" />
+                                                    <ColumnDefinition Width="130" />
+                                                    <ColumnDefinition Width="1.45*" MinWidth="160" />
+                                                    <ColumnDefinition Width="68" />
+                                                    <ColumnDefinition Width="1.15*" MinWidth="136" />
                                                 </Grid.ColumnDefinitions>
 
                                                 <!-- Time -->
@@ -262,6 +258,8 @@
                                                     FontSize="11.5"
                                                     Foreground="{DynamicResource TextSecondaryBrush}"
                                                     MaxLines="1"
+                                                    TextTrimming="CharacterEllipsis"
+                                                    ToolTip.Tip="{Binding TimeSpanText}"
                                                     VerticalAlignment="Center" />
 
                                                 <!-- Category Pill -->
@@ -291,24 +289,24 @@
                                                 </Border>
 
                                                 <!-- Event / Details -->
-                                                <StackPanel Grid.Column="2" VerticalAlignment="Center" Spacing="2">
+                                                <StackPanel Grid.Column="2" VerticalAlignment="Center" Spacing="2" ClipToBounds="True">
                                                     <TextBlock
                                                         Text="{Binding Headline}"
                                                         FontSize="12.5"
                                                         FontWeight="Medium"
                                                         Foreground="{DynamicResource TextPrimaryBrush}"
-                                                        TextWrapping="WrapWithOverflow" />
+                                                        TextWrapping="Wrap" />
                                                     <TextBlock
                                                         Text="{Binding Details}"
                                                         FontSize="11.5"
                                                         Foreground="{DynamicResource TextSecondaryBrush}"
-                                                        TextWrapping="WrapWithOverflow"
+                                                        TextWrapping="Wrap"
                                                         IsVisible="{Binding HasDetails}" />
                                                     <TextBlock
                                                         Text="{Binding AudioSessionsSummary}"
                                                         FontSize="11"
                                                         Foreground="{DynamicResource AccentTextBrush}"
-                                                        TextWrapping="WrapWithOverflow"
+                                                        TextWrapping="Wrap"
                                                         IsVisible="{Binding HasAudioSummary}" />
                                                 </StackPanel>
 
@@ -319,18 +317,28 @@
                                                     Text="{Binding DurationText}"
                                                     FontSize="11.5"
                                                     Foreground="{DynamicResource TextSecondaryBrush}"
-                                                    HorizontalAlignment="Right"
+                                                    HorizontalAlignment="Stretch"
+                                                    TextAlignment="Right"
+                                                    MaxLines="1"
+                                                    TextTrimming="CharacterEllipsis"
                                                     VerticalAlignment="Center" />
 
                                                 <!-- Culprit / Source -->
-                                                <StackPanel Grid.Column="4" VerticalAlignment="Center" Spacing="2">
+                                                <StackPanel Grid.Column="4" VerticalAlignment="Center" Spacing="2" ClipToBounds="True">
                                                     <Button
                                                         Theme="{StaticResource LinkButton}"
-                                                        Content="{Binding CulpritName}"
                                                         HorizontalAlignment="Left"
                                                         IsVisible="{Binding CanNavigateToCulprit}"
+                                                        ToolTip.Tip="{Binding CulpritName}"
                                                         Command="{Binding $parent[UserControl].((vm:TimelineViewModel)DataContext).NavigateToCulpritCommand}"
-                                                        CommandParameter="{Binding}" />
+                                                        CommandParameter="{Binding}">
+                                                        <TextBlock
+                                                            Text="{Binding CulpritName}"
+                                                            FontSize="11.5"
+                                                            FontWeight="SemiBold"
+                                                            MaxLines="1"
+                                                            TextTrimming="CharacterEllipsis" />
+                                                    </Button>
                                                     <TextBlock
                                                         Text="{Binding CulpritName}"
                                                         FontSize="11.5"
@@ -344,7 +352,8 @@
                                                         FontSize="10.5"
                                                         Foreground="{DynamicResource TextMutedBrush}"
                                                         TextTrimming="CharacterEllipsis"
-                                                        MaxLines="1" />
+                                                        MaxLines="1"
+                                                        ToolTip.Tip="{Binding SourceText}" />
                                                 </StackPanel>
                                             </Grid>
                                         </Border>
@@ -353,7 +362,7 @@
                             </ListBox>
                         </Grid>
                     </Grid>
-                </ScrollViewer>
+                </controls:TableViewport>
             </Border>
 
             <!-- Collapsible Technical Details Drawer (Default Closed) -->

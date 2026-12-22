@@ -19,6 +19,7 @@ public partial class TimelineView : UserControl
         InitializeComponent();
         DataContextChanged += OnDataContextChanged;
         TimelineBarCanvas.SizeChanged += (_, _) => RenderDayBar();
+        ActualThemeVariantChanged += (_, _) => RenderDayBar();
     }
 
     private void OnDataContextChanged(object? sender, EventArgs e)

@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.2.1
+
+- **Locked, non-shifting data tables:** Replaced auto-expanding horizontal scroll containers with a finite-width table viewport across *Signal Health & Dynamic Pruning*, *Sleep Timeline*, *Blockers & Overrides*, *Power & Wake Devices*, *Change Log*, *Dashboard*, and *Setup Wizard*, preventing unintended horizontal table scrolling and row-by-row column shifting when live text updates or long paths/names appear. *Signal Health & Dynamic Pruning* data columns are now right-aligned with clean multi-line wrapping and ellipsis truncation.
+- **Unified table styling and Light/Dark theme consistency:** Standardized shared table header/row padding, hover and selection states, dynamic theme-variant accent brushes (meeting WCAG AA contrast in both Light and Dark modes), dynamic alert/toast foreground styling, and theme-reactive *Sleep Timeline* bar gridlines across solid and Windows 11 Mica backdrops.
+
 ## 1.2.0
 
 - **Smarter, spike-resistant Heuristic Auto-Sleep:** Per-signal activity and Background Work Score now use a bounded `[0.00, 1.00]` scale with rolling-median spike filtering, continuity checks that separate brief background bursts from sustained downloads, builds, renders, and GPU jobs, and hysteresis thresholds that prevent hold/release chatter. Learned quiet baselines, 24-hour routines, and 7-day outcomes stay strictly isolated from policy and sensitivity edits, remain stable across DisplayPort/HDMI sleep hotplugs, and defer temporary override expiry probes while you're away overnight—cleaning up any pending temporary overrides automatically on return, shutdown, or next startup.

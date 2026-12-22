@@ -1,10 +1,16 @@
+using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
+using Avalonia.Layout;
+using Avalonia.Media;
+using Avalonia.Styling;
 using Avalonia.VisualTree;
+using WakeGuard.App.Controls;
 using WakeGuard.App.Services;
 using WakeGuard.App.ViewModels;
 using WakeGuard.App.Views;
 using WakeGuard.Core.Commands;
+using WakeGuard.Core.Events;
 using WakeGuard.Core.Interop;
 using WakeGuard.Core.Models;
 using WakeGuard.Core.Parsing;
@@ -358,12 +364,14 @@ public sealed class Phase1AUiStabilityTests(AvaloniaHeadlessFixture fx)
                 host.Show();
                 host.UpdateLayout();
 
+                var changeLogViewport = Assert.IsType<TableViewport>(changeLogView.FindControl<TableViewport>("ChangeLogHorizontalScrollViewer"));
                 var grid = Assert.IsType<Grid>(changeLogView.FindControl<Grid>("ChangeLogTableGrid"));
-                Assert.True(grid.Bounds.Width >= 936 - 0.5, $"ChangeLogTableGrid width {grid.Bounds.Width} should be >= 936.");
+                Assert.Equal(ScrollBarVisibility.Disabled, changeLogViewport.HorizontalScrollBarVisibility);
+                Assert.True(grid.Bounds.Width >= 940 - 0.5, $"ChangeLogTableGrid width {grid.Bounds.Width} should be >= 940.");
 
                 settingsVm.IsDetailPanelVisible = true;
                 host.UpdateLayout();
-                Assert.True(grid.Bounds.Width >= 936 - 0.5, $"ChangeLogTableGrid width with drawer open {grid.Bounds.Width} should remain >= 936.");
+                Assert.True(grid.Bounds.Width >= 740 - 0.5, $"ChangeLogTableGrid width with drawer open {grid.Bounds.Width} should remain >= 740.");
                 host.Close();
 
                 // 2. HeuristicView Signal Health Column 0 >= 136px
@@ -467,6 +475,419 @@ public sealed class Phase1AUiStabilityTests(AvaloniaHeadlessFixture fx)
         }
 
         static void monitoringDisposeSafe() { }
+    }
+
+    [Fact]
+    public void AllDataTables_KeepColumnsAlignedAndLocked_AcrossLongStringsLiveUpdatesAndThemes()
+    {
+        var dbPath = Path.Combine(Path.GetTempPath(), $"wg-table-align-{Guid.NewGuid():N}.db");
+        var profilePath = Path.Combine(Path.GetTempPath(), $"wg-table-align-prof-{Guid.NewGuid():N}.json");
+        try
+        {
+            var db = new WakeGuardDatabase(dbPath, disablePooling: true);
+            db.Initialize();
+            var store = new WakeGuardStore(db);
+            var configStore = new SleepControlConfigStore(store, new UserLearnedProfileStore(profilePath));
+
+            var runner = new StubRunner();
+            var normalizer = new CallerNormalizer(new StubDosResolver());
+            var overridesParser = new PowerOverridesParser();
+            var planReader = new StubPlanReader();
+            using var listener = new PowerBroadcastListener();
+            var eval = new PollEvaluator(store, new RequestCrossReferencer(normalizer), normalizer);
+            using var monitoring = new MonitoringService(
+                store, runner, new PowerRequestsParser(), overridesParser, new StubSchemeReader(),
+                new StubIdleProvider(), new StubLastWakeProvider(), eval, listener);
+            var overrideService = new OverrideManagementService(store, runner, overridesParser, normalizer);
+            var revertAll = new RevertAllService(store, runner);
+            var stateExport = new StateExportService(store, configStore);
+            var seedLoader = new SeedProfileLoader();
+            var seedRecon = new SeedReconciliationService(store, normalizer);
+            var inspector = new WindowsPowerSettingsInspector(store, runner, planReader, new StubRegistry());
+            var settingService = new PowerSettingService(store, runner);
+            var scheduler = new TaskSchedulerService(store, runner);
+            var dialogs = new DialogService(store);
+            var timelineService = new DayTimelineService(store, new StubEventReader());
+            using var sleepControl = new SleepControlService(
+                configStore, store, new StubTelemetry(), new StubPower(hibernateAvailable: true),
+                () => false, () => [], () => new ActivePowerPlanInfo(PowerBroadcastConstants.SchemeBalanced, "Balanced", 600, 1800));
+
+            var originalTheme = fx.App.RequestedThemeVariant;
+            try
+            {
+                fx.RunOnUi(() =>
+                {
+                    var unbrokenLongPath = @"\Device\HarddiskVolume3\ProgramFiles\ExtremelyLongVendorNameWithoutSpaces\Subfolder\DeepExecutableNameHoldingWakeLock.exe";
+                    var longReason = $"Antigravity: app ({unbrokenLongPath}) asking Windows to keep the display and system awake continuously " + new string('X', 160);
+
+                    // 1. Signal Health & Dynamic Pruning (HeuristicView)
+                    var heurVm = new HeuristicViewModel(sleepControl, dialogs, (_, _) => { });
+                    var shortRow = new HeuristicSignalRowViewModel
+                    {
+                        Score = new HeuristicSignalScore(
+                            "Cpu", "CPU", "9.8%", "floor 2.0% (edge 6.0%)", 0.0, 1.0, 0.0,
+                            SignalReliabilityStatus.Active, false, "3.6% on average")
+                    };
+                    var longWakelockRow = new HeuristicSignalRowViewModel
+                    {
+                        Score = new HeuristicSignalScore(
+                            "ExternalSystemReq", "Wakelocks", "Steam Streaming Microphone", "Stuck after 30m idle", 1.0, 1.0, 1.0,
+                            SignalReliabilityStatus.Active, false, longReason)
+                    };
+                    var screenRow = new HeuristicSignalRowViewModel
+                    {
+                        Score = new HeuristicSignalScore(
+                            HeuristicAutoSleepEvaluator.ContextRowPrefix + "Screen", "Screen", "Antigravity", "Stuck after 45m idle", 0.0, 0.0, 0.0,
+                            SignalReliabilityStatus.Active, false, longReason)
+                    };
+                    heurVm.SignalRows.Add(shortRow);
+                    heurVm.SignalRows.Add(longWakelockRow);
+                    heurVm.SignalRows.Add(screenRow);
+
+                    var heurView = new HeuristicView { DataContext = heurVm };
+                    var hHost = new Window { Width = 1180, Height = 800, Content = heurView };
+                    hHost.Show();
+                    hHost.UpdateLayout();
+
+                    var signalViewport = Assert.IsType<TableViewport>(heurView.FindControl<TableViewport>("SignalTableViewport"));
+                    var signalGrid = Assert.IsType<Grid>(heurView.FindControl<Grid>("SignalTableGrid"));
+                    var signalList = Assert.IsType<ListBox>(heurView.FindControl<ListBox>("SignalRowsListBox"));
+
+                    Assert.Equal(ScrollBarVisibility.Disabled, signalViewport.HorizontalScrollBarVisibility);
+                    Assert.True(signalViewport.Extent.Width <= signalViewport.Viewport.Width + 0.5,
+                        $"SignalTableViewport extent {signalViewport.Extent.Width} exceeds viewport {signalViewport.Viewport.Width}.");
+
+                    var initialOffsets = AssertTableColumnsAligned("HeuristicView@1180", signalGrid, signalList);
+
+                    // Verify Columns 1..6 are right-aligned in both header and rows
+                    var headerGrid = Assert.IsType<Grid>(Assert.IsType<Border>(signalGrid.Children[0]).Child);
+                    for (var c = 1; c < headerGrid.ColumnDefinitions.Count; c++)
+                    {
+                        var htb = Assert.IsType<TextBlock>(headerGrid.Children[c]);
+                        Assert.Equal(HorizontalAlignment.Right, htb.HorizontalAlignment);
+                        Assert.Equal(TextAlignment.Right, htb.TextAlignment);
+                    }
+                    var firstRowGrid = GetRowGrids(signalList).First();
+                    for (var c = 1; c < firstRowGrid.ColumnDefinitions.Count; c++)
+                    {
+                        var cell = firstRowGrid.Children[c];
+                        if (cell is TextBlock tb)
+                        {
+                            Assert.Equal(TextAlignment.Right, tb.TextAlignment);
+                        }
+                        else if (cell is Border b)
+                        {
+                            Assert.Equal(HorizontalAlignment.Right, b.HorizontalAlignment);
+                        }
+                    }
+
+                    // Live in-place mutation must not shift any column X-offset
+                    shortRow.Score = shortRow.Score with { ReasonText = new string('M', 300) };
+                    hHost.UpdateLayout();
+                    var afterMutationOffsets = AssertTableColumnsAligned("HeuristicView@1180-mutated", signalGrid, signalList);
+                    Assert.Equal(initialOffsets.Count, afterMutationOffsets.Count);
+                    for (var i = 0; i < initialOffsets.Count; i++)
+                    {
+                        Assert.Equal(initialOffsets[i], afterMutationOffsets[i], 0.01);
+                    }
+
+                    // Resize to narrowest supported SettingsWindow width (1000x760)
+                    hHost.Width = 1000;
+                    hHost.Height = 760;
+                    hHost.UpdateLayout();
+                    Assert.Equal(ScrollBarVisibility.Disabled, signalViewport.HorizontalScrollBarVisibility);
+                    Assert.True(signalViewport.Extent.Width <= signalViewport.Viewport.Width + 0.5);
+                    AssertTableColumnsAligned("HeuristicView@1000", signalGrid, signalList);
+                    hHost.Close();
+
+                    // 2. TimelineView with 320-char Headline/Details and 140-char clickable CulpritName
+                    var timelineVm = new TimelineViewModel(timelineService, dialogs, _ => { }, (_, _) => { });
+                    var now = DateTimeOffset.UtcNow;
+                    timelineVm.FilteredEntries.Add(new TimelineEntryRowViewModel
+                    {
+                        Entry = new TimelineEntry(now, now.AddMinutes(5), TimelineCategory.SleepResume, "Sleep", "Slept", "Entered S3.", TimeSpan.FromMinutes(5), null, "Power Button", null, null, "Kernel-Power", 42),
+                        TimeSpanText = "08:00 → 08:05",
+                        CategoryBadgeText = "Sleep / Wake",
+                        CategoryToolTip = "Sleep",
+                        Category = TimelineCategory.SleepResume,
+                        Headline = "Slept",
+                        Details = "Entered S3.",
+                        DurationText = "5m"
+                    });
+                    timelineVm.FilteredEntries.Add(new TimelineEntryRowViewModel
+                    {
+                        Entry = new TimelineEntry(
+                            now.AddHours(-1), now, TimelineCategory.SleepBlocked, "Blocked",
+                            "Blocked " + new string('H', 160) + " " + unbrokenLongPath,
+                            "Details " + new string('D', 160) + " " + unbrokenLongPath,
+                            TimeSpan.FromHours(1), 42,
+                            "VeryLongCulpritProcessName_" + new string('C', 115) + ".exe",
+                            "SYSTEM", null, "WakeGuard", 1),
+                        TimeSpanText = "07:00 → 08:00",
+                        CategoryBadgeText = "Sleep Blocked",
+                        CategoryToolTip = "Sleep blocked",
+                        Category = TimelineCategory.SleepBlocked,
+                        Headline = "Blocked " + new string('H', 160) + " " + unbrokenLongPath,
+                        Details = "Details " + new string('D', 160) + " " + unbrokenLongPath,
+                        DurationText = "1h 0m"
+                    });
+                    timelineVm.HasNoEntries = false;
+
+                    var timelineView = new TimelineView { DataContext = timelineVm };
+                    var tHost = new Window { Width = 1000, Height = 760, Content = timelineView };
+                    tHost.Show();
+                    tHost.UpdateLayout();
+                    var tlViewport = Assert.IsType<TableViewport>(timelineView.FindControl<TableViewport>("TimelineTableViewport"));
+                    var tlGrid = Assert.IsType<Grid>(timelineView.FindControl<Grid>("TimelineTableGrid"));
+                    var tlList = Assert.IsType<ListBox>(timelineView.FindControl<ListBox>("TimelineListBox"));
+                    Assert.Equal(ScrollBarVisibility.Disabled, tlViewport.HorizontalScrollBarVisibility);
+                    Assert.True(tlViewport.Extent.Width <= tlViewport.Viewport.Width + 0.5);
+                    AssertTableColumnsAligned("TimelineView@1000", tlGrid, tlList);
+                    tHost.Close();
+
+                    // 3. BlockersView
+                    var blockersVm = new BlockersViewModel(store, overrideService, monitoring, dialogs, (_, _) => { });
+                    blockersVm.FilteredEntities.Add(new BlockerEntityRowViewModel
+                    {
+                        Entity = new RequestEntity
+                        {
+                            Id = 1, CallerType = CallerType.Process, CanonicalName = "short.exe",
+                            CanonicalKey = "PROCESS:short.exe", Status = EntityStatus.Blocked,
+                            ObservedRequestTypes = PowerRequestTypeFlags.System, LastSeenUtc = now, TotalViolationCount = 2
+                        },
+                        HasSleepViolation = true
+                    });
+                    blockersVm.FilteredEntities.Add(new BlockerEntityRowViewModel
+                    {
+                        Entity = new RequestEntity
+                        {
+                            Id = 2, CallerType = CallerType.Driver,
+                            CanonicalName = "ExtremelyLongKernelDriverName_" + new string('K', 120),
+                            CanonicalKey = "DRIVER:long", Status = EntityStatus.External,
+                            ObservedRequestTypes = PowerRequestTypeFlags.Display | PowerRequestTypeFlags.System | PowerRequestTypeFlags.AwayMode | PowerRequestTypeFlags.Execution,
+                            LastSeenUtc = now, TotalViolationCount = 999
+                        },
+                        HasDisplayViolation = true,
+                        HasSleepViolation = true
+                    });
+
+                    var blockersView = new BlockersView { DataContext = blockersVm };
+                    var bHost = new Window { Width = 1000, Height = 760, Content = blockersView };
+                    bHost.Show();
+                    bHost.UpdateLayout();
+                    var bViewport = Assert.IsType<TableViewport>(blockersView.FindControl<TableViewport>("BlockersTableViewport"));
+                    var bGrid = Assert.IsType<Grid>(blockersView.FindControl<Grid>("BlockersTableGrid"));
+                    var bList = Assert.IsType<ListBox>(blockersView.FindControl<ListBox>("BlockersListBox"));
+                    Assert.Equal(ScrollBarVisibility.Disabled, bViewport.HorizontalScrollBarVisibility);
+                    AssertTableColumnsAligned("BlockersView@1000", bGrid, bList);
+                    bHost.Close();
+
+                    // 4. ChangeLogView
+                    var settingsVm = new SettingsViewModel(
+                        store, runner, overridesParser, planReader, normalizer, monitoring,
+                        revertAll, stateExport, seedLoader, seedRecon, inspector, scheduler, dialogs,
+                        configStore, sleepControl, () => throw new NotSupportedException(),
+                        () => { }, _ => { }, (_, _) => { });
+                    settingsVm.ChangeLogEntries.Add(new ChangeLogRowViewModel
+                    {
+                        Entry = new ChangeLogEntry
+                        {
+                            Id = 1, TimestampUtc = now, ActionType = ChangeActionType.OverrideAdded,
+                            TargetDescription = "short.exe", PreviousValue = "None", NewValue = "SYSTEM",
+                            Succeeded = true, Initiator = ChangeInitiator.User
+                        }
+                    });
+                    settingsVm.ChangeLogEntries.Add(new ChangeLogRowViewModel
+                    {
+                        Entry = new ChangeLogEntry
+                        {
+                            Id = 2, TimestampUtc = now, ActionType = ChangeActionType.PowerSettingChanged,
+                            TargetDescription = "Target " + new string('T', 180) + " " + unbrokenLongPath,
+                            PreviousValue = "Disabled_" + new string('P', 80),
+                            NewValue = "Enabled_" + new string('N', 80),
+                            CommandExecuted = "powercfg /setacvalueindex", Succeeded = true, Initiator = ChangeInitiator.DriftMonitor
+                        }
+                    });
+
+                    var changeLogView = new ChangeLogView { DataContext = settingsVm };
+                    var cHost = new Window { Width = 1000, Height = 760, Content = changeLogView };
+                    cHost.Show();
+                    cHost.UpdateLayout();
+                    var cViewport = Assert.IsType<TableViewport>(changeLogView.FindControl<TableViewport>("ChangeLogHorizontalScrollViewer"));
+                    var cGrid = Assert.IsType<Grid>(changeLogView.FindControl<Grid>("ChangeLogTableGrid"));
+                    var cList = Assert.IsType<ListBox>(changeLogView.FindControl<ListBox>("ChangeLogListBox"));
+                    Assert.Equal(ScrollBarVisibility.Disabled, cViewport.HorizontalScrollBarVisibility);
+                    AssertTableColumnsAligned("ChangeLogView@1000", cGrid, cList);
+                    cHost.Close();
+
+                    // 5. PowerSettingsView (PowerPlans, WakeDevices, NicProperties) with 100-char active plan name
+                    var powerVm = new PowerSettingsViewModel(store, inspector, settingService, planReader, runner, dialogs, (_, _) => { })
+                    {
+                        IsLoaded = true
+                    };
+                    powerVm.PowerPlans.Add(new PowerPlanRowViewModel
+                    {
+                        Plan = new PowerPlanSnapshot(Guid.NewGuid(), "Balanced", false, 600, 1800, 0, 0, 0, 0),
+                        OriginalSummary = "None", IsDrifted = false, DriftBadgeText = "Synced", DriftToolTip = "",
+                        CanApplyRecommended = true, CanRevert = false
+                    });
+                    powerVm.PowerPlans.Add(new PowerPlanRowViewModel
+                    {
+                        Plan = new PowerPlanSnapshot(Guid.NewGuid(), "ActivePlan_" + new string('A', 90), true, 900, 3600, 0, 1, 1, 1),
+                        OriginalSummary = "None", IsDrifted = true, DriftBadgeText = "Drifted", DriftToolTip = "Drifted",
+                        CanApplyRecommended = true, CanRevert = true
+                    });
+                    powerVm.WakeDevices.Add(new WakeDeviceRowViewModel
+                    {
+                        Device = new WakeDeviceInfo("HID Mouse", true, false, null, "dev:1")
+                    });
+                    powerVm.WakeDevices.Add(new WakeDeviceRowViewModel
+                    {
+                        Device = new WakeDeviceInfo(
+                            "HID-compliant mouse " + new string('W', 100), false, true, "armed", "dev:2",
+                            FriendlyHardwareName: "Very Long Friendly Gaming Mouse Name " + new string('F', 90),
+                            Transport: "USB / Bluetooth")
+                    });
+                    powerVm.NicProperties.Add(new NicPropertyRowViewModel
+                    {
+                        Property = new NicWakePropertyInfo("Ethernet", "Intel NIC", "802.3", "Up", true, "*WakeOnMagicPacket", "Wake on Magic Packet", "1", "Enabled", true, "Locked", "nic:1", "1", true)
+                    });
+                    powerVm.NicProperties.Add(new NicPropertyRowViewModel
+                    {
+                        Property = new NicWakePropertyInfo(
+                            "EthernetAdapterWithExtremelyLongName_" + new string('E', 60), "NIC", "802.3", "Up", true,
+                            "*WakeOnPattern", "Wake on Pattern Match " + new string('N', 90),
+                            "0", "DisabledVeryLongLocalizedValueText", false, null, "nic:2", "1", true)
+                    });
+
+                    var powerView = new PowerSettingsView { DataContext = powerVm };
+                    var pHost = new Window { Width = 1000, Height = 760, Content = powerView };
+                    pHost.Show();
+                    pHost.UpdateLayout();
+                    foreach (var (vpName, gridName, listName) in new[]
+                             {
+                                 ("PowerPlansTableViewport", "PowerPlansTableGrid", "PowerPlansListBox"),
+                                 ("WakeDevicesTableViewport", "WakeDevicesTableGrid", "WakeDevicesListBox"),
+                                 ("NicPropertiesTableViewport", "NicPropertiesTableGrid", "NicPropertiesListBox")
+                             })
+                    {
+                        var vp = Assert.IsType<TableViewport>(powerView.FindControl<TableViewport>(vpName));
+                        var g = Assert.IsType<Grid>(powerView.FindControl<Grid>(gridName));
+                        var lb = Assert.IsType<ListBox>(powerView.FindControl<ListBox>(listName));
+                        Assert.Equal(ScrollBarVisibility.Disabled, vp.HorizontalScrollBarVisibility);
+                        AssertTableColumnsAligned($"{gridName}@1000", g, lb);
+                    }
+                    pHost.Close();
+
+                    // 6. Theme variants (Dark & Light): WCAG >= 4.5 contrast for AccentTextBrush on CardBrush
+                    foreach (var variant in new[] { ThemeVariant.Dark, ThemeVariant.Light })
+                    {
+                        fx.App.RequestedThemeVariant = variant;
+                        Assert.True(fx.App.TryGetResource("AccentTextBrush", variant, out var accentObj));
+                        Assert.True(fx.App.TryGetResource("CardBrush", variant, out var cardObj));
+                        var accentColor = Assert.IsAssignableFrom<ISolidColorBrush>(accentObj).Color;
+                        var cardColor = Assert.IsAssignableFrom<ISolidColorBrush>(cardObj).Color;
+                        var ratio = ContrastRatio(accentColor, cardColor);
+                        Assert.True(ratio >= 4.5, $"AccentTextBrush on CardBrush contrast in {variant} is {ratio:F2}:1 (< 4.5:1).");
+
+                        var themeHost = new Window { Width = 1000, Height = 760, Content = new HeuristicView { DataContext = heurVm } };
+                        themeHost.Show();
+                        themeHost.UpdateLayout();
+                        AssertTableColumnsAligned($"HeuristicView-{variant}",
+                            Assert.IsType<Grid>(Assert.IsType<HeuristicView>(themeHost.Content).FindControl<Grid>("SignalTableGrid")),
+                            Assert.IsType<ListBox>(Assert.IsType<HeuristicView>(themeHost.Content).FindControl<ListBox>("SignalRowsListBox")));
+                        themeHost.Close();
+                    }
+                });
+            }
+            finally
+            {
+                fx.RunOnUi(() => fx.App.RequestedThemeVariant = originalTheme);
+            }
+        }
+        finally
+        {
+            try { if (File.Exists(dbPath)) File.Delete(dbPath); } catch { }
+            try { if (File.Exists(profilePath)) File.Delete(profilePath); } catch { }
+        }
+    }
+
+    private static List<Grid> GetRowGrids(ListBox listBox) =>
+        listBox.GetVisualDescendants()
+            .OfType<Border>()
+            .Where(b => b.Classes.Contains("table-row"))
+            .Select(b => b.Child)
+            .OfType<Grid>()
+            .ToList();
+
+    private static List<double> AssertTableColumnsAligned(string label, Grid tableGrid, ListBox listBox)
+    {
+        var headerBorder = Assert.IsType<Border>(tableGrid.Children[0]);
+        var headerGrid = Assert.IsType<Grid>(headerBorder.Child);
+        var rows = GetRowGrids(listBox);
+        Assert.NotEmpty(rows);
+
+        var headerX = headerGrid.TranslatePoint(default, tableGrid)?.X ?? 0;
+        var headerOffsets = ComputeColumnOffsets(headerGrid, headerX);
+
+        for (var r = 0; r < rows.Count; r++)
+        {
+            var rowGrid = rows[r];
+            Assert.Equal(headerGrid.ColumnDefinitions.Count, rowGrid.ColumnDefinitions.Count);
+            var rowX = rowGrid.TranslatePoint(default, tableGrid)?.X ?? 0;
+            Assert.True(Math.Abs(headerX - rowX) <= 0.5,
+                $"{label} row {r}: rowGrid X={rowX:F2} != headerGrid X={headerX:F2}");
+
+            var rowOffsets = ComputeColumnOffsets(rowGrid, rowX);
+            for (var c = 0; c < headerGrid.ColumnDefinitions.Count; c++)
+            {
+                var hw = headerGrid.ColumnDefinitions[c].ActualWidth;
+                var rw = rowGrid.ColumnDefinitions[c].ActualWidth;
+                Assert.True(Math.Abs(hw - rw) <= 0.5,
+                    $"{label} row {r} col {c}: width {rw:F2} != header width {hw:F2}");
+                Assert.True(Math.Abs(headerOffsets[c] - rowOffsets[c]) <= 0.5,
+                    $"{label} row {r} col {c}: offset {rowOffsets[c]:F2} != header offset {headerOffsets[c]:F2}");
+            }
+        }
+
+        return headerOffsets;
+    }
+
+    private static List<double> ComputeColumnOffsets(Grid grid, double originX)
+    {
+        var offsets = new List<double>(grid.ColumnDefinitions.Count);
+        var x = originX;
+        for (var c = 0; c < grid.ColumnDefinitions.Count; c++)
+        {
+            offsets.Add(x);
+            x += grid.ColumnDefinitions[c].ActualWidth + grid.ColumnSpacing;
+        }
+        return offsets;
+    }
+
+    private static double ContrastRatio(Color c1, Color c2)
+    {
+        static double RelativeLuminance(Color c)
+        {
+            static double Channel(byte v)
+            {
+                var s = v / 255.0;
+                return s <= 0.03928 ? s / 12.92 : Math.Pow((s + 0.055) / 1.055, 2.4);
+            }
+            return 0.2126 * Channel(c.R) + 0.7152 * Channel(c.G) + 0.0722 * Channel(c.B);
+        }
+
+        var l1 = RelativeLuminance(c1);
+        var l2 = RelativeLuminance(c2);
+        var lighter = Math.Max(l1, l2);
+        var darker = Math.Min(l1, l2);
+        return (lighter + 0.05) / (darker + 0.05);
+    }
+
+    private sealed class StubEventReader : IEventLogReader
+    {
+        public Task<IReadOnlyList<NormalizedSystemEvent>> ReadSystemEventsAsync(DateTimeOffset startUtc, DateTimeOffset endUtc, CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<NormalizedSystemEvent>>([]);
     }
 
     private sealed class StubRunner : IProcessRunner

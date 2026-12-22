@@ -14,6 +14,11 @@
     SizeToContent="Manual"
     Width="396"
     Height="168">
+    <Window.Styles>
+        <Style Selector="TextBlock#TitleText.info">
+            <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+        </Style>
+    </Window.Styles>
     <Border
         Margin="6"
         Padding="14"

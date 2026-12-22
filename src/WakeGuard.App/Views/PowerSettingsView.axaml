@@ -49,7 +49,7 @@
             </Grid>
 
             <!-- Scrollable Content (Health Card + Query Warnings + Tables Aligned Inside Identical Gutter) -->
-            <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+            <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                 <StackPanel Spacing="14" Margin="0,0,12,0">
                     <!-- WoL Health Summary Card -->
                     <Border
@@ -141,31 +141,31 @@
                                 </WrapPanel>
                             </Grid>
 
-                            <ScrollViewer
+                            <controls:TableViewport
+                                x:Name="PowerPlansTableViewport"
                                 Grid.Row="1"
-                                HorizontalScrollBarVisibility="Auto"
-                                VerticalScrollBarVisibility="Disabled">
-                                <Grid MinWidth="720" RowDefinitions="Auto,*">
-                                    <Border Grid.Row="0" Classes="table-header" Padding="10,9">
+                                MinTableWidth="724">
+                                <Grid x:Name="PowerPlansTableGrid" RowDefinitions="Auto,*">
+                                    <Border Grid.Row="0" Classes="table-header" Padding="12,9,14,9">
                                         <Grid ColumnSpacing="8">
                                             <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="1.5*" MinWidth="135" />
-                                                <ColumnDefinition Width="60" />
-                                                <ColumnDefinition Width="60" />
+                                                <ColumnDefinition Width="1.5*" MinWidth="120" />
+                                                <ColumnDefinition Width="56" />
+                                                <ColumnDefinition Width="56" />
                                                 <ColumnDefinition Width="76" />
                                                 <ColumnDefinition Width="76" />
                                                 <ColumnDefinition Width="76" />
-                                                <ColumnDefinition Width="68" />
-                                                <ColumnDefinition Width="116" />
+                                                <ColumnDefinition Width="70" />
+                                                <ColumnDefinition Width="112" />
                                             </Grid.ColumnDefinitions>
                                             <TextBlock Grid.Column="0" Classes="table-col-header" Text="Power Plan" ToolTip.Tip="Windows power scheme name and active status." />
-                                            <TextBlock Grid.Column="1" Classes="table-col-header" HorizontalAlignment="Right" Text="Display" ToolTip.Tip="Configured AC display turn-off timeout for this plan." />
-                                            <TextBlock Grid.Column="2" Classes="table-col-header" HorizontalAlignment="Right" Text="Sleep" ToolTip.Tip="Configured AC idle sleep timeout for this plan." />
+                                            <TextBlock Grid.Column="1" Classes="table-col-header" HorizontalAlignment="Right" TextAlignment="Right" Text="Display" ToolTip.Tip="Configured AC display turn-off timeout for this plan." />
+                                            <TextBlock Grid.Column="2" Classes="table-col-header" HorizontalAlignment="Right" TextAlignment="Right" Text="Sleep" ToolTip.Tip="Configured AC idle sleep timeout for this plan." />
                                             <TextBlock Grid.Column="3" Classes="table-col-header" Text="Away (AC)" ToolTip.Tip="Whether apps can enter Away Mode instead of sleeping while plugged in." />
                                             <TextBlock Grid.Column="4" Classes="table-col-header" Text="Away (DC)" ToolTip.Tip="Whether apps can enter Away Mode instead of sleeping while on battery." />
                                             <TextBlock Grid.Column="5" Classes="table-col-header" Text="Timers (AC)" ToolTip.Tip="Whether scheduled Wake Timers are permitted while plugged in." />
                                             <TextBlock Grid.Column="6" Classes="table-col-header" Text="Status" ToolTip.Tip="Shows whether managed WakeGuard policies match live Windows settings or drifted." />
-                                            <TextBlock Grid.Column="7" Classes="table-col-header" HorizontalAlignment="Right" Text="Actions" ToolTip.Tip="Apply WakeGuard's recommended anti-wake policies or revert to original values." />
+                                            <TextBlock Grid.Column="7" Classes="table-col-header" HorizontalAlignment="Right" TextAlignment="Right" Text="Actions" ToolTip.Tip="Apply WakeGuard's recommended anti-wake policies or revert to original values." />
                                         </Grid>
                                     </Border>
 
@@ -180,28 +180,30 @@
                                         <ListBox.ItemTemplate>
                                             <DataTemplate x:DataType="vm:PowerPlanRowViewModel">
                                                 <Border
-                                                    BorderBrush="{DynamicResource InsetDividerBrush}"
-                                                    BorderThickness="0,0,0,1"
-                                                    Padding="10,8">
+                                                    Classes="table-row"
+                                                    Padding="12,8,14,8">
                                                     <Grid ColumnSpacing="8">
                                                         <Grid.ColumnDefinitions>
-                                                            <ColumnDefinition Width="1.5*" MinWidth="135" />
-                                                            <ColumnDefinition Width="60" />
-                                                            <ColumnDefinition Width="60" />
+                                                            <ColumnDefinition Width="1.5*" MinWidth="120" />
+                                                            <ColumnDefinition Width="56" />
+                                                            <ColumnDefinition Width="56" />
                                                             <ColumnDefinition Width="76" />
                                                             <ColumnDefinition Width="76" />
                                                             <ColumnDefinition Width="76" />
-                                                            <ColumnDefinition Width="68" />
-                                                            <ColumnDefinition Width="116" />
+                                                            <ColumnDefinition Width="70" />
+                                                            <ColumnDefinition Width="112" />
                                                         </Grid.ColumnDefinitions>
 
-                                                        <StackPanel
+                                                        <Grid
                                                             Grid.Column="0"
-                                                            Orientation="Horizontal"
-                                                            Spacing="6"
+                                                            HorizontalAlignment="Left"
+                                                            ColumnDefinitions="*,Auto"
+                                                            ColumnSpacing="6"
                                                             VerticalAlignment="Center"
+                                                            ClipToBounds="True"
                                                             ToolTip.Tip="{Binding NameToolTip}">
                                                             <TextBlock
+                                                                Grid.Column="0"
                                                                 Text="{Binding Name}"
                                                                 FontSize="12.5"
                                                                 FontWeight="SemiBold"
@@ -210,6 +212,7 @@
                                                                 MaxLines="1"
                                                                 VerticalAlignment="Center" />
                                                             <Border
+                                                                Grid.Column="1"
                                                                 Classes="req-tag"
                                                                 Background="{DynamicResource StatusAccentBgBrush}"
                                                                 BorderBrush="{DynamicResource AccentBorderBrush}"
@@ -220,7 +223,7 @@
                                                                     FontWeight="SemiBold"
                                                                     Foreground="{DynamicResource AccentTextBrush}" />
                                                             </Border>
-                                                        </StackPanel>
+                                                        </Grid>
 
                                                         <TextBlock
                                                             Grid.Column="1"
@@ -228,7 +231,8 @@
                                                             Text="{Binding DisplayTimeoutText}"
                                                             FontSize="12"
                                                             Foreground="{DynamicResource TextSecondaryBrush}"
-                                                            HorizontalAlignment="Right"
+                                                            HorizontalAlignment="Stretch"
+                                                            TextAlignment="Right"
                                                             VerticalAlignment="Center" />
 
                                                         <TextBlock
@@ -237,7 +241,8 @@
                                                             Text="{Binding SleepTimeoutText}"
                                                             FontSize="12"
                                                             Foreground="{DynamicResource TextSecondaryBrush}"
-                                                            HorizontalAlignment="Right"
+                                                            HorizontalAlignment="Stretch"
+                                                            TextAlignment="Right"
                                                             VerticalAlignment="Center" />
 
                                                         <TextBlock
@@ -320,7 +325,7 @@
                                         </ListBox.ItemTemplate>
                                     </ListBox>
                                 </Grid>
-                            </ScrollViewer>
+                            </controls:TableViewport>
                         </Grid>
                     </Border>
 
@@ -334,23 +339,23 @@
                                     Text="Devices currently permitted to wake the PC from sleep (for example, sensitive optical mice)." />
                             </StackPanel>
 
-                            <ScrollViewer
+                            <controls:TableViewport
+                                x:Name="WakeDevicesTableViewport"
                                 Grid.Row="1"
-                                HorizontalScrollBarVisibility="Auto"
-                                VerticalScrollBarVisibility="Disabled">
-                                <Grid MinWidth="640" RowDefinitions="Auto,*">
-                                    <Border Grid.Row="0" Classes="table-header" Padding="12,9">
+                                MinTableWidth="620">
+                                <Grid x:Name="WakeDevicesTableGrid" RowDefinitions="Auto,*">
+                                    <Border Grid.Row="0" Classes="table-header">
                                         <Grid ColumnSpacing="10">
                                             <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="*" MinWidth="190" />
-                                                <ColumnDefinition Width="116" />
-                                                <ColumnDefinition Width="82" />
+                                                <ColumnDefinition Width="*" MinWidth="180" />
+                                                <ColumnDefinition Width="112" />
+                                                <ColumnDefinition Width="80" />
                                                 <ColumnDefinition Width="178" />
                                             </Grid.ColumnDefinitions>
                                             <TextBlock Grid.Column="0" Classes="table-col-header" Text="Device" ToolTip.Tip="Hardware device friendly name and Windows powercfg identifier." />
                                             <TextBlock Grid.Column="1" Classes="table-col-header" Text="Current" ToolTip.Tip="Whether this device is currently allowed to wake the PC from sleep." />
                                             <TextBlock Grid.Column="2" Classes="table-col-header" Text="Original" ToolTip.Tip="Original state saved when WakeGuard first modified this device." />
-                                            <TextBlock Grid.Column="3" Classes="table-col-header" HorizontalAlignment="Right" Text="Actions" ToolTip.Tip="Enable/Disable device wake permission or revert to original state." />
+                                            <TextBlock Grid.Column="3" Classes="table-col-header" HorizontalAlignment="Right" TextAlignment="Right" Text="Actions" ToolTip.Tip="Enable/Disable device wake permission or revert to original state." />
                                         </Grid>
                                     </Border>
 
@@ -364,15 +369,12 @@
                                         SelectionChanged="OnWakeDeviceSelectionChanged">
                                         <ListBox.ItemTemplate>
                                             <DataTemplate x:DataType="vm:WakeDeviceRowViewModel">
-                                                <Border
-                                                    BorderBrush="{DynamicResource InsetDividerBrush}"
-                                                    BorderThickness="0,0,0,1"
-                                                    Padding="12,8">
+                                                <Border Classes="table-row">
                                                     <Grid ColumnSpacing="10">
                                                         <Grid.ColumnDefinitions>
-                                                            <ColumnDefinition Width="*" MinWidth="190" />
-                                                            <ColumnDefinition Width="116" />
-                                                            <ColumnDefinition Width="82" />
+                                                            <ColumnDefinition Width="*" MinWidth="180" />
+                                                            <ColumnDefinition Width="112" />
+                                                            <ColumnDefinition Width="80" />
                                                             <ColumnDefinition Width="178" />
                                                         </Grid.ColumnDefinitions>
 
@@ -381,18 +383,19 @@
                                                             VerticalAlignment="Center"
                                                             Spacing="2"
                                                             Background="Transparent"
+                                                            ClipToBounds="True"
                                                             ToolTip.Tip="{Binding DeviceToolTip, Converter={x:Static conv:NonEmptyToolTipConverter.Instance}}">
                                                             <TextBlock
                                                                 Text="{Binding PrimaryName}"
                                                                 FontSize="12.5"
                                                                 FontWeight="SemiBold"
                                                                 Foreground="{DynamicResource TextPrimaryBrush}"
-                                                                TextWrapping="WrapWithOverflow" />
+                                                                TextWrapping="Wrap" />
                                                             <TextBlock
                                                                 Text="{Binding SecondarySubtitle}"
                                                                 FontSize="11"
                                                                 Foreground="{DynamicResource TextMutedBrush}"
-                                                                TextWrapping="WrapWithOverflow"
+                                                                TextWrapping="Wrap"
                                                                 IsVisible="{Binding HasSecondarySubtitle}" />
                                                         </StackPanel>
 
@@ -454,7 +457,7 @@
                                         </ListBox.ItemTemplate>
                                     </ListBox>
                                 </Grid>
-                            </ScrollViewer>
+                            </controls:TableViewport>
                         </Grid>
                     </Border>
 
@@ -468,25 +471,25 @@
                                     Text="Pattern Match wakes on noisy network traffic and can safely be turned off. Ethernet Magic Packet &amp; S5 Wake-on-LAN stay locked." />
                             </StackPanel>
 
-                            <ScrollViewer
+                            <controls:TableViewport
+                                x:Name="NicPropertiesTableViewport"
                                 Grid.Row="1"
-                                HorizontalScrollBarVisibility="Auto"
-                                VerticalScrollBarVisibility="Disabled">
-                                <Grid MinWidth="680" RowDefinitions="Auto,*">
-                                    <Border Grid.Row="0" Classes="table-header" Padding="12,9">
+                                MinTableWidth="650">
+                                <Grid x:Name="NicPropertiesTableGrid" RowDefinitions="Auto,*">
+                                    <Border Grid.Row="0" Classes="table-header">
                                         <Grid ColumnSpacing="10">
                                             <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="140" />
-                                                <ColumnDefinition Width="*" MinWidth="160" />
-                                                <ColumnDefinition Width="115" />
-                                                <ColumnDefinition Width="72" />
-                                                <ColumnDefinition Width="145" />
+                                                <ColumnDefinition Width="136" />
+                                                <ColumnDefinition Width="*" MinWidth="150" />
+                                                <ColumnDefinition Width="112" />
+                                                <ColumnDefinition Width="68" />
+                                                <ColumnDefinition Width="144" />
                                             </Grid.ColumnDefinitions>
                                             <TextBlock Grid.Column="0" Classes="table-col-header" Text="Adapter" ToolTip.Tip="Windows network adapter name and media type." />
                                             <TextBlock Grid.Column="1" Classes="table-col-header" Text="Wake Setting" ToolTip.Tip="Adapter advanced power/wake property name and registry keyword." />
                                             <TextBlock Grid.Column="2" Classes="table-col-header" Text="Current" ToolTip.Tip="Current value read from Windows Get-NetAdapterAdvancedProperty." />
                                             <TextBlock Grid.Column="3" Classes="table-col-header" Text="Original" ToolTip.Tip="Original value saved before WakeGuard modified this property." />
-                                            <TextBlock Grid.Column="4" Classes="table-col-header" HorizontalAlignment="Right" Text="Actions" ToolTip.Tip="Enable/Disable unlocked wake properties or revert to saved original values." />
+                                            <TextBlock Grid.Column="4" Classes="table-col-header" HorizontalAlignment="Right" TextAlignment="Right" Text="Actions" ToolTip.Tip="Enable/Disable unlocked wake properties or revert to saved original values." />
                                         </Grid>
                                     </Border>
 
@@ -500,17 +503,14 @@
                                         SelectionChanged="OnNicSelectionChanged">
                                         <ListBox.ItemTemplate>
                                             <DataTemplate x:DataType="vm:NicPropertyRowViewModel">
-                                                <Border
-                                                    BorderBrush="{DynamicResource InsetDividerBrush}"
-                                                    BorderThickness="0,0,0,1"
-                                                    Padding="12,8">
+                                                <Border Classes="table-row">
                                                     <Grid ColumnSpacing="10">
                                                         <Grid.ColumnDefinitions>
-                                                            <ColumnDefinition Width="140" />
-                                                            <ColumnDefinition Width="*" MinWidth="160" />
-                                                            <ColumnDefinition Width="115" />
-                                                            <ColumnDefinition Width="72" />
-                                                            <ColumnDefinition Width="145" />
+                                                            <ColumnDefinition Width="136" />
+                                                            <ColumnDefinition Width="*" MinWidth="150" />
+                                                            <ColumnDefinition Width="112" />
+                                                            <ColumnDefinition Width="68" />
+                                                            <ColumnDefinition Width="144" />
                                                         </Grid.ColumnDefinitions>
 
                                                         <StackPanel
@@ -518,6 +518,7 @@
                                                             VerticalAlignment="Center"
                                                             Spacing="2"
                                                             Background="Transparent"
+                                                            ClipToBounds="True"
                                                             ToolTip.Tip="{Binding RowToolTip, Converter={x:Static conv:NonEmptyToolTipConverter.Instance}}">
                                                             <TextBlock
                                                                 Text="{Binding AdapterName}"
@@ -529,7 +530,9 @@
                                                             <TextBlock
                                                                 Text="{Binding AdapterTypeText}"
                                                                 FontSize="11"
-                                                                Foreground="{DynamicResource TextMutedBrush}" />
+                                                                Foreground="{DynamicResource TextMutedBrush}"
+                                                                TextTrimming="CharacterEllipsis"
+                                                                MaxLines="1" />
                                                         </StackPanel>
 
                                                         <StackPanel
@@ -537,18 +540,21 @@
                                                             VerticalAlignment="Center"
                                                             Spacing="2"
                                                             Background="Transparent"
+                                                            ClipToBounds="True"
                                                             ToolTip.Tip="{Binding RowToolTip, Converter={x:Static conv:NonEmptyToolTipConverter.Instance}}">
                                                             <TextBlock
                                                                 Text="{Binding PropertyDisplayName}"
                                                                 FontSize="12"
                                                                 FontWeight="Medium"
                                                                 Foreground="{DynamicResource TextPrimaryBrush}"
-                                                                TextWrapping="WrapWithOverflow" />
+                                                                TextWrapping="Wrap" />
                                                             <TextBlock
                                                                 Text="{Binding RegistryKeyword}"
                                                                 FontSize="10.5"
                                                                 FontFamily="{DynamicResource MonoFont}"
                                                                 Foreground="{DynamicResource TextMutedBrush}"
+                                                                TextTrimming="CharacterEllipsis"
+                                                                MaxLines="1"
                                                                 IsVisible="{Binding ShowKeywordSubtitle}" />
                                                         </StackPanel>
 
@@ -557,7 +563,7 @@
                                                             Text="{Binding CurrentValueText}"
                                                             FontSize="12"
                                                             Foreground="{DynamicResource TextSecondaryBrush}"
-                                                            TextWrapping="WrapWithOverflow"
+                                                            TextWrapping="Wrap"
                                                             VerticalAlignment="Center" />
 
                                                         <TextBlock
@@ -613,7 +619,7 @@
                                         </ListBox.ItemTemplate>
                                     </ListBox>
                                 </Grid>
-                            </ScrollViewer>
+                            </controls:TableViewport>
                         </Grid>
                     </Border>
 

@@ -35,11 +35,7 @@ public partial class ToastNotificationWindow : Window
         InitializeComponent();
 
         TitleText.Text = title;
-        var titleBrushKey = showOffenderActions ? "StatusBadBrush" : "AccentTextBrush";
-        if (Application.Current?.TryFindResource(titleBrushKey, ActualThemeVariant, out var brushObj) == true && brushObj is IBrush brush)
-        {
-            TitleText.Foreground = brush;
-        }
+        TitleText.Classes.Set("info", !showOffenderActions);
 
         CallerText.Text = callerLine;
         DetailsText.Text = details;

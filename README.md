@@ -145,7 +145,7 @@ dotnet test WakeGuard.sln -c Release --no-build
 To publish a standalone single-file executable:
 
 ```powershell
-dotnet publish src/WakeGuard.App/WakeGuard.App.csproj -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -p:Version=1.2.0 -o publish/win-x64
+dotnet publish src/WakeGuard.App/WakeGuard.App.csproj -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -p:Version=1.2.1 -o publish/win-x64
 ```
 
 Outputs a standalone `WakeGuard.App.exe` to `publish/win-x64/`.

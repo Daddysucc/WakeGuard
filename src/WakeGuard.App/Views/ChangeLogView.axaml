@@ -41,20 +41,19 @@
 
             <!-- Audit Change Log -->
             <Border Grid.Row="1" Classes="table-shell">
-                <ScrollViewer
+                <controls:TableViewport
                     x:Name="ChangeLogHorizontalScrollViewer"
-                    HorizontalScrollBarVisibility="Auto"
-                    VerticalScrollBarVisibility="Disabled">
-                    <Grid x:Name="ChangeLogTableGrid" MinWidth="936" RowDefinitions="Auto,*">
+                    MinTableWidth="740">
+                    <Grid x:Name="ChangeLogTableGrid" RowDefinitions="Auto,*">
                         <Border Grid.Row="0" Classes="table-header">
-                            <Grid ColumnSpacing="12">
+                            <Grid ColumnSpacing="10">
                                 <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="142" />
-                                    <ColumnDefinition Width="150" />
-                                    <ColumnDefinition Width="1.4*" MinWidth="180" />
-                                    <ColumnDefinition Width="1.1*" MinWidth="150" />
-                                    <ColumnDefinition Width="105" />
-                                    <ColumnDefinition Width="100" />
+                                    <ColumnDefinition Width="128" />
+                                    <ColumnDefinition Width="136" />
+                                    <ColumnDefinition Width="1.4*" MinWidth="126" />
+                                    <ColumnDefinition Width="1.1*" MinWidth="104" />
+                                    <ColumnDefinition Width="84" />
+                                    <ColumnDefinition Width="82" />
                                 </Grid.ColumnDefinitions>
                                 <TextBlock Grid.Column="0" Classes="table-col-header" Text="Timestamp" ToolTip.Tip="Local date and time when the change was recorded." />
                                 <TextBlock Grid.Column="1" Classes="table-col-header" Text="Action" ToolTip.Tip="Type of configuration change or power mode transition." />
@@ -74,18 +73,15 @@
                             SelectedItem="{Binding SelectedChangeLogEntry}">
                             <ListBox.ItemTemplate>
                                 <DataTemplate x:DataType="vm:ChangeLogRowViewModel">
-                                    <Border
-                                        BorderBrush="{DynamicResource InsetDividerBrush}"
-                                        BorderThickness="0,0,0,1"
-                                        Padding="14,8">
-                                        <Grid ColumnSpacing="12">
+                                    <Border Classes="table-row">
+                                        <Grid ColumnSpacing="10">
                                             <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="142" />
-                                                <ColumnDefinition Width="150" />
-                                                <ColumnDefinition Width="1.4*" MinWidth="180" />
-                                                <ColumnDefinition Width="1.1*" MinWidth="150" />
-                                                <ColumnDefinition Width="105" />
-                                                <ColumnDefinition Width="100" />
+                                                <ColumnDefinition Width="128" />
+                                                <ColumnDefinition Width="136" />
+                                                <ColumnDefinition Width="1.4*" MinWidth="126" />
+                                                <ColumnDefinition Width="1.1*" MinWidth="104" />
+                                                <ColumnDefinition Width="84" />
+                                                <ColumnDefinition Width="82" />
                                             </Grid.ColumnDefinitions>
 
                                             <TextBlock
@@ -95,6 +91,8 @@
                                                 FontSize="11.5"
                                                 Foreground="{DynamicResource TextSecondaryBrush}"
                                                 MaxLines="1"
+                                                TextTrimming="CharacterEllipsis"
+                                                ToolTip.Tip="{Binding TimestampText}"
                                                 VerticalAlignment="Center" />
 
                                             <TextBlock
@@ -113,7 +111,7 @@
                                                 Text="{Binding TargetDescription}"
                                                 FontSize="12"
                                                 Foreground="{DynamicResource TextSecondaryBrush}"
-                                                TextWrapping="WrapWithOverflow"
+                                                TextWrapping="Wrap"
                                                 VerticalAlignment="Center" />
 
                                             <TextBlock
@@ -121,7 +119,7 @@
                                                 Text="{Binding TransitionText}"
                                                 FontSize="11.5"
                                                 Foreground="{DynamicResource TextMutedBrush}"
-                                                TextWrapping="WrapWithOverflow"
+                                                TextWrapping="Wrap"
                                                 VerticalAlignment="Center" />
 
                                             <Border
@@ -154,6 +152,7 @@
                                                 Foreground="{DynamicResource TextSecondaryBrush}"
                                                 TextTrimming="CharacterEllipsis"
                                                 MaxLines="1"
+                                                ToolTip.Tip="{Binding InitiatorText}"
                                                 VerticalAlignment="Center" />
                                         </Grid>
                                     </Border>
@@ -161,7 +160,7 @@
                             </ListBox.ItemTemplate>
                         </ListBox>
                     </Grid>
-                </ScrollViewer>
+                </controls:TableViewport>
             </Border>
         </Grid>
 

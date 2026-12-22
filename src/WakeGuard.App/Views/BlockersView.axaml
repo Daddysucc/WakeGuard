@@ -3,6 +3,7 @@
     xmlns="https://github.com/avaloniaui"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:vm="using:WakeGuard.App.ViewModels"
+    xmlns:controls="using:WakeGuard.App.Controls"
     xmlns:models="using:WakeGuard.Core.Models"
     xmlns:conv="using:WakeGuard.App.Converters"
     x:CompileBindings="True"
@@ -65,28 +66,26 @@
         <!-- Main Shared Table + Collapsible Historical Detail Sidebar -->
         <Grid Grid.Row="2" ColumnDefinitions="*,Auto" ColumnSpacing="14">
             <Border Grid.Column="0" Classes="table-shell">
-                <ScrollViewer
-                    HorizontalScrollBarVisibility="Auto"
-                    VerticalScrollBarVisibility="Disabled">
-                    <Grid MinWidth="700" RowDefinitions="Auto,*">
-                        <Border Grid.Row="0" Classes="table-header" Padding="10,9">
+                <controls:TableViewport x:Name="BlockersTableViewport" MinTableWidth="740">
+                    <Grid x:Name="BlockersTableGrid" RowDefinitions="Auto,*">
+                        <Border Grid.Row="0" Classes="table-header" Padding="12,9,14,9">
                             <Grid ColumnSpacing="8">
                                 <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="1.6*" MinWidth="130" />
-                                    <ColumnDefinition Width="68" />
-                                    <ColumnDefinition Width="114" />
-                                    <ColumnDefinition Width="1.2*" MinWidth="110" />
+                                    <ColumnDefinition Width="1.5*" MinWidth="124" />
+                                    <ColumnDefinition Width="64" />
+                                    <ColumnDefinition Width="144" />
+                                    <ColumnDefinition Width="1.15*" MinWidth="104" />
                                     <ColumnDefinition Width="112" />
-                                    <ColumnDefinition Width="38" />
-                                    <ColumnDefinition Width="80" />
+                                    <ColumnDefinition Width="40" />
+                                    <ColumnDefinition Width="78" />
                                 </Grid.ColumnDefinitions>
                                 <TextBlock Grid.Column="0" Classes="table-col-header" Text="Caller" ToolTip.Tip="Process, service, or driver name (hover a row to see its full resolved path)." />
                                 <TextBlock Grid.Column="1" Classes="table-col-header" Text="Type" ToolTip.Tip="Caller classification: Process, Service, or Kernel Driver." />
                                 <TextBlock Grid.Column="2" Classes="table-col-header" Text="Status" ToolTip.Tip="Override state (Blocked, Unblocked, Allowed, Drifted, or External) plus D/S violation tags." />
                                 <TextBlock Grid.Column="3" Classes="table-col-header" Text="Request Types" ToolTip.Tip="Power request types covered by the override or observed blocking sleep." />
                                 <TextBlock Grid.Column="4" Classes="table-col-header" Text="Last Seen" ToolTip.Tip="Most recent date and time this caller was recorded." />
-                                <TextBlock Grid.Column="5" Classes="table-col-header" HorizontalAlignment="Right" Text="Hits" ToolTip.Tip="Total sleep/display timeout violations attributed to this caller." />
-                                <TextBlock Grid.Column="6" Classes="table-col-header" HorizontalAlignment="Right" Text="Action" ToolTip.Tip="Apply or remove the Windows powercfg override for this caller." />
+                                <TextBlock Grid.Column="5" Classes="table-col-header" HorizontalAlignment="Right" TextAlignment="Right" Text="Hits" ToolTip.Tip="Total sleep/display timeout violations attributed to this caller." />
+                                <TextBlock Grid.Column="6" Classes="table-col-header" HorizontalAlignment="Right" TextAlignment="Right" Text="Action" ToolTip.Tip="Apply or remove the Windows powercfg override for this caller." />
                             </Grid>
                         </Border>
 
@@ -112,18 +111,17 @@
                             <ListBox.ItemTemplate>
                                 <DataTemplate x:DataType="vm:BlockerEntityRowViewModel">
                                     <Border
-                                        BorderBrush="{DynamicResource InsetDividerBrush}"
-                                        BorderThickness="0,0,0,1"
-                                        Padding="10,8">
+                                        Classes="table-row"
+                                        Padding="12,8,14,8">
                                         <Grid ColumnSpacing="8">
                                             <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="1.6*" MinWidth="130" />
-                                                <ColumnDefinition Width="68" />
-                                                <ColumnDefinition Width="114" />
-                                                <ColumnDefinition Width="1.2*" MinWidth="110" />
+                                                <ColumnDefinition Width="1.5*" MinWidth="124" />
+                                                <ColumnDefinition Width="64" />
+                                                <ColumnDefinition Width="144" />
+                                                <ColumnDefinition Width="1.15*" MinWidth="104" />
                                                 <ColumnDefinition Width="112" />
-                                                <ColumnDefinition Width="38" />
-                                                <ColumnDefinition Width="80" />
+                                                <ColumnDefinition Width="40" />
+                                                <ColumnDefinition Width="78" />
                                             </Grid.ColumnDefinitions>
 
                                             <!-- Caller (Icon + Truncated Name) -->
@@ -164,7 +162,8 @@
                                                 Grid.Column="2"
                                                 Orientation="Horizontal"
                                                 Spacing="4"
-                                                VerticalAlignment="Center">
+                                                VerticalAlignment="Center"
+                                                ClipToBounds="True">
                                                 <Border
                                                     Classes="status-chip"
                                                     Classes.ok="{Binding IsStatusOk}"
@@ -211,6 +210,7 @@
                                             <Grid
                                                 Grid.Column="3"
                                                 VerticalAlignment="Center"
+                                                ClipToBounds="True"
                                                 ToolTip.Tip="{Binding RequestTypesToolTip, Converter={x:Static conv:NonEmptyToolTipConverter.Instance}}">
                                                 <TextBlock
                                                     Text="&#x2014;"
@@ -250,6 +250,7 @@
                                                 FontSize="11.5"
                                                 Foreground="{DynamicResource TextSecondaryBrush}"
                                                 MaxLines="1"
+                                                TextTrimming="CharacterEllipsis"
                                                 VerticalAlignment="Center" />
 
                                             <!-- Hits -->
@@ -259,13 +260,15 @@
                                                 Text="{Binding TotalViolations}"
                                                 FontSize="12"
                                                 Foreground="{DynamicResource TextPrimaryBrush}"
-                                                HorizontalAlignment="Right"
+                                                HorizontalAlignment="Stretch"
+                                                TextAlignment="Right"
                                                 VerticalAlignment="Center" />
 
                                             <!-- Action -->
                                             <Button
                                                 Grid.Column="6"
                                                 HorizontalAlignment="Right"
+                                                MinWidth="68"
                                                 Theme="{StaticResource SecondaryButton}"
                                                 Padding="8,4"
                                                 Content="{Binding ToggleLabel}"
@@ -278,7 +281,7 @@
                             </ListBox.ItemTemplate>
                         </ListBox>
                     </Grid>
-                </ScrollViewer>
+                </controls:TableViewport>
             </Border>
 
             <!-- Collapsible Historical Detail Sidebar (Default Closed, Scrollbar Safe) -->

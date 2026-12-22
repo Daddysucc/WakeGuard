@@ -113,34 +113,26 @@
                 <!-- Seed Profile Mode -->
                 <TabControl IsVisible="{Binding HasSeedProfile}">
                     <TabItem Header="Overrides">
-                        <Border Classes="list" Margin="0,6,0,0">
+                        <Border Classes="table-shell" Margin="0,6,0,0">
                             <Grid RowDefinitions="Auto,*">
-                                <Border
-                                    Grid.Row="0"
-                                    Background="{DynamicResource InsetHeaderBrush}"
-                                    BorderBrush="{DynamicResource InsetDividerBrush}"
-                                    BorderThickness="0,0,0,1"
-                                    Padding="12,8">
-                                    <Grid ColumnDefinitions="72,1.2*,130,85,1.2*">
-                                        <TextBlock Grid.Column="0" Text="Type" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" />
-                                        <TextBlock Grid.Column="1" Text="Caller Name" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" />
-                                        <TextBlock Grid.Column="2" Text="Flags" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" />
-                                        <TextBlock Grid.Column="3" Text="Live Match" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" />
-                                        <TextBlock Grid.Column="4" Text="Note" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" />
+                                <Border Grid.Row="0" Classes="table-header">
+                                    <Grid ColumnDefinitions="72,1.2*,130,85,1.2*" ColumnSpacing="10">
+                                        <TextBlock Grid.Column="0" Classes="table-col-header" Text="Type" />
+                                        <TextBlock Grid.Column="1" Classes="table-col-header" Text="Caller Name" />
+                                        <TextBlock Grid.Column="2" Classes="table-col-header" Text="Flags" />
+                                        <TextBlock Grid.Column="3" Classes="table-col-header" Text="Live Match" />
+                                        <TextBlock Grid.Column="4" Classes="table-col-header" Text="Note" />
                                     </Grid>
                                 </Border>
-                                <ScrollViewer Grid.Row="1">
+                                <ScrollViewer Grid.Row="1" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto" AllowAutoHide="True">
                                     <ItemsControl ItemsSource="{Binding SeedOverrides}">
                                         <ItemsControl.ItemTemplate>
                                             <DataTemplate x:DataType="vm:OnboardingSeedOverridePreviewRow">
-                                                <Border
-                                                    BorderBrush="{DynamicResource InsetDividerBrush}"
-                                                    BorderThickness="0,0,0,1"
-                                                    Padding="12,8">
-                                                    <Grid ColumnDefinitions="72,1.2*,130,85,1.2*">
+                                                <Border Classes="table-row">
+                                                    <Grid ColumnDefinitions="72,1.2*,130,85,1.2*" ColumnSpacing="10">
                                                         <TextBlock Grid.Column="0" Text="{Binding CallerTypeText}" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" VerticalAlignment="Center" />
-                                                        <TextBlock Grid.Column="1" Text="{Binding Name}" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" TextWrapping="Wrap" VerticalAlignment="Center" Margin="0,0,8,0" />
-                                                        <TextBlock Grid.Column="2" Text="{Binding TypesText}" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap" VerticalAlignment="Center" Margin="0,0,8,0" />
+                                                        <TextBlock Grid.Column="1" Text="{Binding Name}" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" TextWrapping="Wrap" VerticalAlignment="Center" />
+                                                        <TextBlock Grid.Column="2" Text="{Binding TypesText}" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap" VerticalAlignment="Center" />
                                                         <TextBlock Grid.Column="3" Text="{Binding StateText}" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" VerticalAlignment="Center" />
                                                         <TextBlock Grid.Column="4" Text="{Binding Note}" FontSize="12" Foreground="{DynamicResource TextMutedBrush}" TextWrapping="Wrap" VerticalAlignment="Center" />
                                                     </Grid>
@@ -154,32 +146,24 @@
                     </TabItem>
 
                     <TabItem Header="Power &amp; Wake Settings">
-                        <Border Classes="list" Margin="0,6,0,0">
+                        <Border Classes="table-shell" Margin="0,6,0,0">
                             <Grid RowDefinitions="Auto,*">
-                                <Border
-                                    Grid.Row="0"
-                                    Background="{DynamicResource InsetHeaderBrush}"
-                                    BorderBrush="{DynamicResource InsetDividerBrush}"
-                                    BorderThickness="0,0,0,1"
-                                    Padding="12,8">
-                                    <Grid ColumnDefinitions="1.6*,175,110,90">
-                                        <TextBlock Grid.Column="0" Text="Setting" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" />
-                                        <TextBlock Grid.Column="1" Text="Seed Rule" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" />
-                                        <TextBlock Grid.Column="2" Text="Live Value" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" />
-                                        <TextBlock Grid.Column="3" Text="Status" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" />
+                                <Border Grid.Row="0" Classes="table-header">
+                                    <Grid ColumnDefinitions="1.6*,175,110,90" ColumnSpacing="10">
+                                        <TextBlock Grid.Column="0" Classes="table-col-header" Text="Setting" />
+                                        <TextBlock Grid.Column="1" Classes="table-col-header" Text="Seed Rule" />
+                                        <TextBlock Grid.Column="2" Classes="table-col-header" Text="Live Value" />
+                                        <TextBlock Grid.Column="3" Classes="table-col-header" Text="Status" />
                                     </Grid>
                                 </Border>
-                                <ScrollViewer Grid.Row="1">
+                                <ScrollViewer Grid.Row="1" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto" AllowAutoHide="True">
                                     <ItemsControl ItemsSource="{Binding SeedSettings}">
                                         <ItemsControl.ItemTemplate>
                                             <DataTemplate x:DataType="vm:OnboardingSeedSettingPreviewRow">
-                                                <Border
-                                                    BorderBrush="{DynamicResource InsetDividerBrush}"
-                                                    BorderThickness="0,0,0,1"
-                                                    Padding="12,8">
-                                                    <Grid ColumnDefinitions="1.6*,175,110,90">
-                                                        <TextBlock Grid.Column="0" Text="{Binding DisplayName}" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" TextWrapping="Wrap" VerticalAlignment="Center" Margin="0,0,8,0" />
-                                                        <TextBlock Grid.Column="1" Text="{Binding TransitionText}" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap" VerticalAlignment="Center" Margin="0,0,8,0" />
+                                                <Border Classes="table-row">
+                                                    <Grid ColumnDefinitions="1.6*,175,110,90" ColumnSpacing="10">
+                                                        <TextBlock Grid.Column="0" Text="{Binding DisplayName}" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" TextWrapping="Wrap" VerticalAlignment="Center" />
+                                                        <TextBlock Grid.Column="1" Text="{Binding TransitionText}" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap" VerticalAlignment="Center" />
                                                         <TextBlock Grid.Column="2" Text="{Binding ObservedText}" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap" VerticalAlignment="Center" />
                                                         <TextBlock Grid.Column="3" Text="{Binding StateText}" FontSize="12" Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center" />
                                                     </Grid>
@@ -222,33 +206,25 @@
                                 Text="Checked overrides will be adopted as Managed by WakeGuard. Unchecked overrides remain External (unmanaged)." />
                         </StackPanel>
 
-                        <Border Grid.Row="1" Classes="list">
+                        <Border Grid.Row="1" Classes="table-shell">
                             <Grid RowDefinitions="Auto,*">
-                                <Border
-                                    Grid.Row="0"
-                                    Background="{DynamicResource InsetHeaderBrush}"
-                                    BorderBrush="{DynamicResource InsetDividerBrush}"
-                                    BorderThickness="0,0,0,1"
-                                    Padding="12,8">
-                                    <Grid ColumnDefinitions="70,80,*,180">
-                                        <TextBlock Grid.Column="0" Text="Manage" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" />
-                                        <TextBlock Grid.Column="1" Text="Type" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" />
-                                        <TextBlock Grid.Column="2" Text="Caller Name" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" />
-                                        <TextBlock Grid.Column="3" Text="Override Flags" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" />
+                                <Border Grid.Row="0" Classes="table-header">
+                                    <Grid ColumnDefinitions="70,80,*,180" ColumnSpacing="10">
+                                        <TextBlock Grid.Column="0" Classes="table-col-header" Text="Manage" />
+                                        <TextBlock Grid.Column="1" Classes="table-col-header" Text="Type" />
+                                        <TextBlock Grid.Column="2" Classes="table-col-header" Text="Caller Name" />
+                                        <TextBlock Grid.Column="3" Classes="table-col-header" Text="Override Flags" />
                                     </Grid>
                                 </Border>
-                                <ScrollViewer Grid.Row="1">
+                                <ScrollViewer Grid.Row="1" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto" AllowAutoHide="True">
                                     <ItemsControl ItemsSource="{Binding DiscoveredOverrides}">
                                         <ItemsControl.ItemTemplate>
                                             <DataTemplate x:DataType="vm:OnboardingDiscoveredOverrideItem">
-                                                <Border
-                                                    BorderBrush="{DynamicResource InsetDividerBrush}"
-                                                    BorderThickness="0,0,0,1"
-                                                    Padding="12,8">
-                                                    <Grid ColumnDefinitions="70,80,*,180">
+                                                <Border Classes="table-row">
+                                                    <Grid ColumnDefinitions="70,80,*,180" ColumnSpacing="10">
                                                         <CheckBox Grid.Column="0" IsChecked="{Binding AdoptAsManaged}" VerticalAlignment="Center" />
                                                         <TextBlock Grid.Column="1" Text="{Binding CallerTypeText}" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" VerticalAlignment="Center" />
-                                                        <TextBlock Grid.Column="2" Text="{Binding CallerName}" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" TextWrapping="Wrap" VerticalAlignment="Center" Margin="0,0,8,0" />
+                                                        <TextBlock Grid.Column="2" Text="{Binding CallerName}" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" TextWrapping="Wrap" VerticalAlignment="Center" />
                                                         <TextBlock Grid.Column="3" Text="{Binding RequestTypesText}" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap" VerticalAlignment="Center" />
                                                     </Grid>
                                                 </Border>
