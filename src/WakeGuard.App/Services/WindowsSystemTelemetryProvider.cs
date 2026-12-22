@@ -114,6 +114,7 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
     private static readonly TimeSpan LiveResourceInterval = TimeSpan.FromSeconds(3);
     private volatile bool _liveUiActive;
     private DateTimeOffset _lastResourceSampleUtc = DateTimeOffset.MinValue;
+    private long _lastResourceCompletedUtcTicks = DateTimeOffset.MinValue.Ticks;
     private double _cachedGpuPercent;
     private double _cachedGpu3DPercent;
     private double _cachedGpuComputePercent;
@@ -126,6 +127,17 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
     private volatile SafeIoHoldSnapshot _cachedSafeIoHold = SafeIoHoldSnapshot.Empty;
     private int _cachedHasExternalMonitorState = -1;
     private int _hasSampledDisplayTopology;
+    private int _lastObservedDisplayState = (int)DisplayState.On;
+    private long _lastDisplayWakeUtcTicks = DateTimeOffset.MinValue.Ticks;
+    private static readonly TimeSpan DisplayWakeTopologySettle = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan PdhFailureBackoff = TimeSpan.FromMinutes(5);
+    private const int PdhMaxConsecutiveFailures = 3;
+    private int _pdhDiskFailureCount;
+    private DateTimeOffset _pdhDiskRetryAfterUtc = DateTimeOffset.MinValue;
+    private int _pdhGpuFailureCount;
+    private DateTimeOffset _pdhGpuRetryAfterUtc = DateTimeOffset.MinValue;
+    private int _pdhThermalFailureCount;
+    private DateTimeOffset _pdhThermalRetryAfterUtc = DateTimeOffset.MinValue;
     private DateTimeOffset _lastTopCpuSampleUtc = DateTimeOffset.MinValue;
     private IReadOnlyDictionary<int, ProcessCounters> _prevProcCpuMs = new Dictionary<int, ProcessCounters>();
     private string? _cachedTopCpuProcessName;
@@ -283,6 +295,11 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
             : (false, null, null, "Not Polled", false);
 
         var displayPowerState = _displayStateProvider?.Invoke() ?? DisplayState.On;
+        var prevDisplayState = (DisplayState)Interlocked.Exchange(ref _lastObservedDisplayState, (int)displayPowerState);
+        if (prevDisplayState != DisplayState.On && displayPowerState == DisplayState.On)
+        {
+            Volatile.Write(ref _lastDisplayWakeUtcTicks, nowUtc.Ticks);
+        }
 
         double gpuPct = _cachedGpuPercent;
         double gpu3DPct = _cachedGpu3DPercent;
@@ -474,7 +491,8 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
             HumanPresence: humanPresence,
             IsLidClosed: lidClosed,
             IsBluetoothHeadsetConnected: isBluetoothHeadsetConnected,
-            ThermalCelsius: thermalCelsius);
+            ThermalCelsius: thermalCelsius,
+            ResourceSampledUtc: ReadResourceSampledUtc());
     }
 
     public IReadOnlyList<string> GetNetworkAdapterNames()
@@ -499,6 +517,18 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         try
         {
+            if (ProcessSnapshot.TryReadCached(DateTimeOffset.UtcNow, out var cached, out _))
+            {
+                foreach (var c in cached.Values)
+                {
+                    if (!string.IsNullOrWhiteSpace(c.Name))
+                    {
+                        names.Add(c.Name);
+                    }
+                }
+                return names.OrderBy(n => n, StringComparer.OrdinalIgnoreCase).ToList();
+            }
+
             foreach (var p in Process.GetProcesses())
             {
                 try
@@ -775,6 +805,29 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
     internal static int? NormalizeWin32BatteryPercent(byte rawPercent) =>
         rawPercent <= 100 ? rawPercent : null;
 
+    internal static (bool HasBattery, bool IsOnBattery, int? BatteryPercent) NormalizeBatteryStatus(
+        bool systemHasNonUpsBattery,
+        byte acLineStatus,
+        byte batteryFlag,
+        byte rawPercent)
+    {
+        if (!systemHasNonUpsBattery)
+        {
+            return (false, false, null);
+        }
+
+        // 128 = no system battery; 255 = unknown
+        var hasBattery = (batteryFlag & 128) == 0 && batteryFlag != 255;
+        if (!hasBattery)
+        {
+            return (false, false, null);
+        }
+
+        var onBattery = acLineStatus == 0;
+        var pct = NormalizeWin32BatteryPercent(rawPercent);
+        return (true, onBattery, pct);
+    }
+
     private static (bool HasBattery, bool IsOnBattery, int? BatteryPercent) SampleBattery()
     {
         if (!GetSystemPowerStatus(out var status))
@@ -782,16 +835,11 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
             return (false, false, null);
         }
 
-        // 128 = no system battery; 255 = unknown
-        var hasBattery = (status.BatteryFlag & 128) == 0 && status.BatteryFlag != 255;
-        if (!hasBattery)
-        {
-            return (false, false, null);
-        }
-
-        var onBattery = status.ACLineStatus == 0;
-        var pct = NormalizeWin32BatteryPercent(status.BatteryLifePercent);
-        return (true, onBattery, pct);
+        return NormalizeBatteryStatus(
+            Win32PowerSchemeReader.HasRealSystemBattery(),
+            status.ACLineStatus,
+            status.BatteryFlag,
+            status.BatteryLifePercent);
     }
 
     private (TimeSpan RawIdle, TimeSpan KeyboardIdle, TimeSpan MouseIdle, int CursorX, int CursorY, double DeltaPx, bool IgnoredJitter)
@@ -1259,18 +1307,32 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
 
         try
         {
-            WriteCachedHasExternalMonitor(SampleHasExternalMonitor());
-            Volatile.Write(ref _hasSampledDisplayTopology, 1);
+            var currentDisplay = _displayStateProvider?.Invoke() ?? DisplayState.On;
+            var lastWakeTicks = Volatile.Read(ref _lastDisplayWakeUtcTicks);
+            var inWakeSettle = lastWakeTicks != DateTimeOffset.MinValue.Ticks
+                && (nowUtc.Ticks - lastWakeTicks) < DisplayWakeTopologySettle.Ticks;
+            var alreadySampled = Volatile.Read(ref _hasSampledDisplayTopology) != 0;
+
+            // Freeze cached monitor topology while the display is off or settling after wake so
+            // DisplayPort HPD drops during monitor sleep never flicker HasExternalMonitor.
+            if (!alreadySampled || (currentDisplay == DisplayState.On && !inWakeSettle))
+            {
+                WriteCachedHasExternalMonitor(SampleHasExternalMonitor());
+                Volatile.Write(ref _hasSampledDisplayTopology, 1);
+            }
         }
         catch
         {
-            WriteCachedHasExternalMonitor(null);
+            if (Volatile.Read(ref _hasSampledDisplayTopology) == 0)
+            {
+                WriteCachedHasExternalMonitor(null);
+            }
         }
 
         // PDH Disk I/O and double-buffered GPU Engine wildcard counters (safe fallback on unsupported systems)
         try
         {
-            SamplePdhDiskCounter();
+            SamplePdhDiskCounter(nowUtc);
             SamplePdhGpuWildcardCounters(nowUtc);
         }
         catch
@@ -1293,6 +1355,13 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
         {
             // Keep telemetry resilient if thermal PDH counters are unavailable
         }
+        Volatile.Write(ref _lastResourceCompletedUtcTicks, nowUtc.Ticks);
+    }
+
+    private DateTimeOffset? ReadResourceSampledUtc()
+    {
+        var ticks = Volatile.Read(ref _lastResourceCompletedUtcTicks);
+        return ticks > DateTimeOffset.MinValue.Ticks ? new DateTimeOffset(ticks, TimeSpan.Zero) : null;
     }
 
     private bool? ReadCachedHasExternalMonitor() =>
@@ -1521,9 +1590,9 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
         return ParentProcessAttribution.ResolveTopWeightedProcess(rateByPid, tree ?? ownedTree!, TopCpuMinMsPerSecond);
     }
 
-    private void SamplePdhDiskCounter()
+    private void SamplePdhDiskCounter(DateTimeOffset nowUtc)
     {
-        if (_disposed)
+        if (_disposed || nowUtc < _pdhDiskRetryAfterUtc)
         {
             return;
         }
@@ -1539,23 +1608,18 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
 
         if (_disposed)
         {
-            if (_mediaTransportProvider is IDisposable disposableMedia)
-        {
-            disposableMedia.Dispose();
-        }
-        if (_humanPresenceProvider is IDisposable disposableHpd)
-        {
-            disposableHpd.Dispose();
-        }
-        CloseQuery(ref _pdhDiskQuery, ref _pdhDiskCounter);
+            CloseQuery(ref _pdhDiskQuery, ref _pdhDiskCounter);
             return;
         }
 
         if (_pdhDiskQuery == IntPtr.Zero || PdhCollectQueryData(_pdhDiskQuery) != 0)
         {
             _cachedDiskAvailable = false;
+            RecordPdhFailure(ref _pdhDiskFailureCount, ref _pdhDiskRetryAfterUtc, ref _pdhDiskQuery, ref _pdhDiskCounter, nowUtc, resetInitFlag: () => { _pdhDiskInitialized = false; _pdhDiskHasBaseline = false; });
             return;
         }
+
+        _pdhDiskFailureCount = 0;
 
         if (!_pdhDiskHasBaseline)
         {
@@ -1566,6 +1630,7 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
         if (_pdhDiskCounter == IntPtr.Zero)
         {
             _cachedDiskAvailable = false;
+            RecordPdhFailure(ref _pdhDiskFailureCount, ref _pdhDiskRetryAfterUtc, ref _pdhDiskQuery, ref _pdhDiskCounter, nowUtc, resetInitFlag: () => { _pdhDiskInitialized = false; _pdhDiskHasBaseline = false; });
             return;
         }
 
@@ -1575,7 +1640,24 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
         if (avail)
         {
             _cachedDiskMBps = mbps;
-            _topIoSampler.ObserveDiskRate(mbps, DateTimeOffset.UtcNow);
+            _topIoSampler.ObserveDiskRate(mbps, nowUtc);
+        }
+    }
+
+    private static void RecordPdhFailure(
+        ref int failureCount,
+        ref DateTimeOffset retryAfterUtc,
+        ref IntPtr queryHandle,
+        ref IntPtr counterHandle,
+        DateTimeOffset nowUtc,
+        Action? resetInitFlag = null)
+    {
+        if (++failureCount >= PdhMaxConsecutiveFailures)
+        {
+            failureCount = 0;
+            retryAfterUtc = nowUtc + PdhFailureBackoff;
+            CloseQuery(ref queryHandle, ref counterHandle);
+            resetInitFlag?.Invoke();
         }
     }
 
@@ -1595,7 +1677,7 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
 
     private void SamplePdhGpuWildcardCounters(DateTimeOffset nowUtc)
     {
-        if (_disposed)
+        if (_disposed || nowUtc < _pdhGpuRetryAfterUtc)
         {
             return;
         }
@@ -1609,9 +1691,12 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
             {
                 _lastGpuQueryRefreshUtc = nowUtc;
                 _pdhGpuHasBaseline = false;
+                _pdhGpuFailureCount = 0;
             }
             else
             {
+                _cachedGpuAvailable = false;
+                RecordPdhFailure(ref _pdhGpuFailureCount, ref _pdhGpuRetryAfterUtc, ref _pdhGpuQuery, ref _pdhGpuCounter, nowUtc);
                 CloseQuery(ref _pdhGpuQuery, ref _pdhGpuCounter);
             }
             return;
@@ -1669,8 +1754,11 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
         if (PdhCollectQueryData(_pdhGpuQuery) != 0)
         {
             _cachedGpuAvailable = false;
+            RecordPdhFailure(ref _pdhGpuFailureCount, ref _pdhGpuRetryAfterUtc, ref _pdhGpuQuery, ref _pdhGpuCounter, nowUtc, resetInitFlag: () => _pdhGpuHasBaseline = false);
             return;
         }
+
+        _pdhGpuFailureCount = 0;
 
         if (!_pdhGpuHasBaseline)
         {
@@ -1915,9 +2003,12 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
 
     private void SampleThermalCelsius(DateTimeOffset nowUtc)
     {
-        if (_disposed || Volatile.Read(ref _shouldProbeThermal) == 0)
+        if (_disposed || Volatile.Read(ref _shouldProbeThermal) == 0 || nowUtc < _pdhThermalRetryAfterUtc)
         {
-            WriteCachedThermalCelsius(null);
+            if (Volatile.Read(ref _shouldProbeThermal) == 0)
+            {
+                WriteCachedThermalCelsius(null);
+            }
             return;
         }
 
@@ -1942,8 +2033,11 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
 
             if (_pdhThermalQuery == IntPtr.Zero || _pdhThermalCounter == IntPtr.Zero || PdhCollectQueryData(_pdhThermalQuery) != 0)
             {
+                RecordPdhFailure(ref _pdhThermalFailureCount, ref _pdhThermalRetryAfterUtc, ref _pdhThermalQuery, ref _pdhThermalCounter, nowUtc, resetInitFlag: () => _pdhThermalInitialized = false);
                 return;
             }
+
+            _pdhThermalFailureCount = 0;
 
             uint bufSize = 0;
             uint itemCount = 0;

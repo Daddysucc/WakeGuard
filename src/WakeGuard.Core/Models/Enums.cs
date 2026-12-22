@@ -193,7 +193,12 @@ public enum RequestClassification
     /// WakeGuard's own request while it is deliberately keeping the PC awake (Keep Awake mode or a heuristic
     /// hold). Not a culprit: never counted as blocking, flagged as a violation, or offered for override.
     /// </summary>
-    WakeGuardHold = 2
+    WakeGuardHold = 2,
+
+    /// <summary>
+    /// Neutralized by an active reversible Heuristic mitigation (temporary OS override or soft stuck-request hold).
+    /// </summary>
+    TemporarilyOverridden = 3
 }
 
 public enum EntityStatus
@@ -218,7 +223,8 @@ public enum ViolationEndReason
     RequestCleared = 1,
     PlanChanged = 2,
     SystemSuspend = 3,
-    AppShutdown = 4
+    AppShutdown = 4,
+    SystemOffline = 5
 }
 
 public enum ManagedSettingCategory

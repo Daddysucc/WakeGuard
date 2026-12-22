@@ -158,14 +158,22 @@
                 Classes="feedback-bar"
                 Classes.error="{Binding IsFeedbackError}"
                 IsVisible="{Binding HasFeedback}">
-                <Grid ColumnDefinitions="*,Auto">
+                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
                     <TextBlock
                         Text="{Binding FeedbackMessage}"
                         FontSize="12.5"
                         Foreground="{DynamicResource TextPrimaryBrush}"
                         TextWrapping="Wrap"
                         VerticalAlignment="Center" />
-                    <Button Grid.Column="1" Theme="{StaticResource GhostButton}" Padding="8,3" Content="Dismiss" Command="{Binding DismissFeedbackCommand}" />
+                    <Button
+                        x:Name="FeedbackDismissButton"
+                        Grid.Column="1"
+                        Theme="{StaticResource GhostButton}"
+                        Padding="10,4"
+                        MinHeight="26"
+                        VerticalAlignment="Center"
+                        Content="Dismiss"
+                        Command="{Binding DismissFeedbackCommand}" />
                 </Grid>
             </Border>
 

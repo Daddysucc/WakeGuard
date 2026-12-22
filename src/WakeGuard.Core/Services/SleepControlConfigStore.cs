@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using WakeGuard.Core.Models;
 using WakeGuard.Core.Storage;
 
@@ -17,7 +18,8 @@ public sealed class SleepControlConfigStore
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         WriteIndented = false,
-        PropertyNameCaseInsensitive = true
+        PropertyNameCaseInsensitive = true,
+        NumberHandling = JsonNumberHandling.AllowNamedFloatingPointLiterals
     };
 
     private readonly WakeGuardStore _store;
@@ -44,16 +46,62 @@ public sealed class SleepControlConfigStore
 
         try
         {
+            bool hasPresenceAndMedia = false;
+            bool hasStartupBehavior = false;
+            using (var doc = JsonDocument.Parse(raw))
+            {
+                if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                {
+                    foreach (var prop in doc.RootElement.EnumerateObject())
+                    {
+                        if (string.Equals(prop.Name, nameof(SleepControlSettings.PresenceAndMedia), StringComparison.OrdinalIgnoreCase))
+                        {
+                            hasPresenceAndMedia = true;
+                        }
+                        else if (string.Equals(prop.Name, nameof(SleepControlSettings.StartupBehavior), StringComparison.OrdinalIgnoreCase))
+                        {
+                            hasStartupBehavior = true;
+                        }
+                    }
+                }
+            }
+
             var parsed = JsonSerializer.Deserialize<SleepControlSettings>(raw, JsonOptions);
             if (parsed is null)
             {
                 return new SleepControlSettings();
             }
 
+            parsed.PresenceAndMedia ??= new PresenceAndMediaPolicy();
             parsed.KeepAwake ??= new KeepAwakeConfig();
             parsed.AutoSleep ??= new AutoSleepConfig();
             parsed.Heuristic ??= new HeuristicConfig();
+
+            if (!hasPresenceAndMedia)
+            {
+                if (parsed.Mode == SleepControlMode.AutoSleep)
+                {
+                    parsed.PullSharedPolicyFromAutoSleep();
+                }
+                else
+                {
+                    parsed.PullSharedPolicyFromHeuristic();
+                }
+            }
+
+            if (!hasStartupBehavior)
+            {
+                parsed.StartupBehavior = parsed.KeepAwake.StartupMode switch
+                {
+                    StartupKeepAwakeMode.AutoStartKeepAwake => StartupBehavior.StartKeepAwakePreset,
+                    StartupKeepAwakeMode.RestoreHeuristic => StartupBehavior.StartHeuristic,
+                    _ => StartupBehavior.ResumeLastMode
+                };
+            }
+
             parsed.PowerActionCountdownSeconds = Math.Clamp(parsed.PowerActionCountdownSeconds, 3, 60);
+            parsed.ClampPresenceAndMedia();
+            parsed.SyncSharedPolicyToModes();
             parsed.AutoSleep.PreSleepWarningSeconds = Math.Clamp(parsed.AutoSleep.PreSleepWarningSeconds, 0, 120);
             parsed.AutoSleep.AudioGraceHoldSeconds = Math.Clamp(parsed.AutoSleep.AudioGraceHoldSeconds, 0, 120);
             parsed.AutoSleep.MouseJitterTolerancePx = Math.Clamp(parsed.AutoSleep.MouseJitterTolerancePx, 0, 50);
@@ -109,6 +157,8 @@ public sealed class SleepControlConfigStore
 
     public void Save(SleepControlSettings settings, DateTimeOffset nowUtc)
     {
+        settings.PresenceAndMedia ??= new PresenceAndMediaPolicy();
+        settings.ClampPresenceAndMedia();
         var json = JsonSerializer.Serialize(settings, JsonOptions);
         _store.SetAppSetting(SettingsKey, json, nowUtc);
     }
@@ -172,9 +222,11 @@ public sealed class SleepControlConfigStore
     public LearnedProfileImportResult ImportLearnedProfileJson(
         string json,
         DateTimeOffset importedUtc,
-        string? currentHardwareHash = null)
+        string? currentHardwareHash = null,
+        IReadOnlyList<DailyOutcomeBucket>? preserveLocalOutcomes = null)
     {
-        var result = UserLearnedProfileStore.ImportFromJson(json, importedUtc, currentHardwareHash);
+        var outcomesToPreserve = preserveLocalOutcomes ?? LoadHeuristicBaseline()?.RecentDailyOutcomes;
+        var result = UserLearnedProfileStore.ImportFromJson(json, importedUtc, currentHardwareHash, outcomesToPreserve);
         SaveHeuristicBaseline(result.Baseline, importedUtc);
         return result;
     }

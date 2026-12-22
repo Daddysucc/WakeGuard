@@ -27,17 +27,20 @@ public sealed partial class KeepAwakeViewModel : ObservableObject
     private readonly SleepControlService _sleepControl;
     private readonly DialogService _dialogService;
     private readonly Action<string?, bool> _showFeedback;
+    private readonly Action? _openGeneralSettings;
     private bool _isLoadingFromService;
-    private bool _isUiActive = true;
+    private volatile bool _isUiActive = true;
 
     public KeepAwakeViewModel(
         SleepControlService sleepControl,
         DialogService dialogService,
-        Action<string?, bool> showFeedback)
+        Action<string?, bool> showFeedback,
+        Action? openGeneralSettings = null)
     {
         _sleepControl = sleepControl;
         _dialogService = dialogService;
         _showFeedback = showFeedback;
+        _openGeneralSettings = openGeneralSettings;
 
         CompletionActionChoices =
         [
@@ -64,11 +67,13 @@ public sealed partial class KeepAwakeViewModel : ObservableObject
             new(480, "8 hours")
         ];
 
+        LoadFromSettings(_sleepControl.Settings);
         RefreshNetworkAdapters();
         RefreshProcesses();
-        LoadFromSettings(_sleepControl.Settings);
 
         _sleepControl.StateChanged += (_, live) =>
+        {
+            if (!_isUiActive) return;
             Avalonia.Threading.Dispatcher.UIThread.Post(() =>
             {
                 if (_isUiActive)
@@ -76,6 +81,7 @@ public sealed partial class KeepAwakeViewModel : ObservableObject
                     ApplyLiveState(live);
                 }
             });
+        };
 
         if (_sleepControl.LatestState is { } initial)
         {
@@ -85,10 +91,37 @@ public sealed partial class KeepAwakeViewModel : ObservableObject
 
     public void SetUiActive(bool isActive)
     {
-        _isUiActive = isActive;
-        if (isActive && _sleepControl.LatestState is { } latest)
+        if (_isUiActive == isActive)
         {
-            ApplyLiveState(latest);
+            return;
+        }
+
+        _isUiActive = isActive;
+        if (!isActive)
+        {
+            return;
+        }
+
+        void Hydrate()
+        {
+            if (!_isUiActive)
+            {
+                return;
+            }
+            LoadFromSettings(_sleepControl.Settings);
+            if (_sleepControl.LatestState is { } latest)
+            {
+                ApplyLiveState(latest);
+            }
+        }
+
+        if (Avalonia.Threading.Dispatcher.UIThread.CheckAccess())
+        {
+            Hydrate();
+        }
+        else
+        {
+            Avalonia.Threading.Dispatcher.UIThread.Post(Hydrate);
         }
     }
 
@@ -173,6 +206,32 @@ public sealed partial class KeepAwakeViewModel : ObservableObject
         SleepControlMode.AutoSleep => "Disarmed (Auto-Sleep)",
         _ => "Off"
     };
+    public bool IsHibernateAvailable => _sleepControl.IsHibernateAvailable;
+    public string HibernateQuickActionTooltip => IsHibernateAvailable
+        ? "Release Keep Awake holds and hibernate the PC after a cancelable countdown."
+        : "Hibernate is unavailable on this PC (disabled via powercfg -h off or unsupported by firmware).";
+
+    public static DateTimeOffset RollForwardTargetIfPast(DateTimeOffset targetLocal, DateTimeOffset nowLocal)
+    {
+        var localNow = nowLocal.ToLocalTime();
+        var localTarget = targetLocal.ToLocalTime();
+        if (localTarget >= localNow)
+        {
+            return localTarget;
+        }
+
+        var todayCandidate = localNow.Date + localTarget.TimeOfDay;
+        var todayOffset = TimeZoneInfo.Local.GetUtcOffset(todayCandidate);
+        var rolled = new DateTimeOffset(todayCandidate, todayOffset);
+        if (rolled <= localNow)
+        {
+            var tomorrowCandidate = localNow.Date.AddDays(1) + localTarget.TimeOfDay;
+            rolled = new DateTimeOffset(tomorrowCandidate, TimeZoneInfo.Local.GetUtcOffset(tomorrowCandidate));
+        }
+
+        return rolled;
+    }
+
     public bool IsStatusOk => CurrentMode == SleepControlMode.KeepAwake;
     public bool IsStatusWarn => CurrentMode is SleepControlMode.Heuristic or SleepControlMode.AutoSleep;
     public bool IsPreset15Active => TimerEnabled && UseDurationTimer && TimerDurationMinutes == 15;
@@ -219,7 +278,28 @@ public sealed partial class KeepAwakeViewModel : ObservableObject
     partial void OnUseDateTimeTimerChanged(bool value)
     {
         if (_isLoadingFromService) return;
-        if (value) UseDurationTimer = false;
+        if (value)
+        {
+            UseDurationTimer = false;
+            if (TimeSpan.TryParse(TargetTimeText.Trim(), out var tod))
+            {
+                var candidate = new DateTimeOffset(TargetDate.Date + tod, TimeZoneInfo.Local.GetUtcOffset(TargetDate.Date + tod));
+                var rolled = RollForwardTargetIfPast(candidate, DateTimeOffset.Now);
+                if (rolled != candidate)
+                {
+                    _isLoadingFromService = true;
+                    try
+                    {
+                        TargetDate = rolled.Date;
+                        TargetTimeText = rolled.ToString("HH:mm");
+                    }
+                    finally
+                    {
+                        _isLoadingFromService = false;
+                    }
+                }
+            }
+        }
         NotifyPresetSelectionChanged();
         PersistIfReady(resetTimer: true);
     }
@@ -317,6 +397,9 @@ public sealed partial class KeepAwakeViewModel : ObservableObject
     private void CloseDetails() => IsDetailPanelVisible = false;
 
     [RelayCommand]
+    private void OpenGeneralSettings() => _openGeneralSettings?.Invoke();
+
+    [RelayCommand]
     private void ApplyTimerPreset(string minutesStr)
     {
         if (!int.TryParse(minutesStr, out var mins)) return;
@@ -341,37 +424,57 @@ public sealed partial class KeepAwakeViewModel : ObservableObject
         _showFeedback("Extended Keep Awake timer by +15 minutes.", false);
     }
 
+    public void ReloadFromSettings() => LoadFromSettings(_sleepControl.Settings);
+
     [RelayCommand]
     private void RefreshNetworkAdapters()
     {
-        var current = SelectedNetworkAdapter ?? string.Empty;
-        var adapters = _sleepControl.GetNetworkAdapterNames();
-        NetworkAdapters.Clear();
-        NetworkAdapters.Add(new NetworkAdapterChoice(string.Empty, "All active adapters (combined)"));
-        foreach (var a in adapters)
+        var wasLoading = _isLoadingFromService;
+        _isLoadingFromService = true;
+        try
         {
-            NetworkAdapters.Add(new NetworkAdapterChoice(a, a));
-        }
+            var current = SelectedNetworkAdapter ?? string.Empty;
+            var adapters = _sleepControl.GetNetworkAdapterNames();
+            NetworkAdapters.Clear();
+            NetworkAdapters.Add(new NetworkAdapterChoice(string.Empty, "All active adapters (combined)"));
+            foreach (var a in adapters)
+            {
+                NetworkAdapters.Add(new NetworkAdapterChoice(a, a));
+            }
 
-        if (!string.IsNullOrEmpty(current) && !NetworkAdapters.Any(n => string.Equals(n.AdapterName, current, StringComparison.OrdinalIgnoreCase)))
+            if (!string.IsNullOrEmpty(current) && !NetworkAdapters.Any(n => string.Equals(n.AdapterName, current, StringComparison.OrdinalIgnoreCase)))
+            {
+                NetworkAdapters.Add(new NetworkAdapterChoice(current, current));
+            }
+
+            SelectedNetworkAdapter = current;
+        }
+        finally
         {
-            NetworkAdapters.Add(new NetworkAdapterChoice(current, current));
+            _isLoadingFromService = wasLoading;
         }
-
-        SelectedNetworkAdapter = current;
     }
 
     [RelayCommand]
     private void RefreshProcesses()
     {
-        var current = TargetProcessName;
-        var procs = _sleepControl.GetRunningProcessNames();
-        ProcessNames.Clear();
-        foreach (var p in procs)
+        var wasLoading = _isLoadingFromService;
+        _isLoadingFromService = true;
+        try
         {
-            ProcessNames.Add(p);
+            var current = TargetProcessName;
+            var procs = _sleepControl.GetRunningProcessNames();
+            ProcessNames.Clear();
+            foreach (var p in procs)
+            {
+                ProcessNames.Add(p);
+            }
+            TargetProcessName = current;
         }
-        TargetProcessName = current;
+        finally
+        {
+            _isLoadingFromService = wasLoading;
+        }
     }
 
     [RelayCommand]
@@ -417,7 +520,8 @@ public sealed partial class KeepAwakeViewModel : ObservableObject
             UseDurationTimer = ka.TimerKind == KeepAwakeTimerKind.Duration;
             UseDateTimeTimer = ka.TimerKind == KeepAwakeTimerKind.TargetDateTime;
             TimerDurationMinutes = Math.Max(1, ka.TimerDurationMinutes);
-            var targetLocal = ka.TargetDateTimeLocal?.ToLocalTime() ?? DateTimeOffset.Now.AddHours(1);
+            var rawTarget = ka.TargetDateTimeLocal?.ToLocalTime() ?? DateTimeOffset.Now.AddHours(1);
+            var targetLocal = RollForwardTargetIfPast(rawTarget, DateTimeOffset.Now);
             TargetDate = targetLocal.Date;
             TargetTimeText = targetLocal.ToString("HH:mm");
 
@@ -473,7 +577,10 @@ public sealed partial class KeepAwakeViewModel : ObservableObject
             ka.TimerEnabled = TimerEnabled;
             ka.TimerKind = UseDateTimeTimer ? KeepAwakeTimerKind.TargetDateTime : KeepAwakeTimerKind.Duration;
             ka.TimerDurationMinutes = Math.Clamp(TimerDurationMinutes, 1, 10080);
-            ka.TargetDateTimeLocal = parsedTarget;
+            if (UseDateTimeTimer)
+            {
+                ka.TargetDateTimeLocal = parsedTarget;
+            }
             ka.CpuRuleEnabled = CpuRuleEnabled;
             ka.CpuThresholdPercent = Math.Clamp(CpuThresholdPercent, 1, 99);
             ka.CpuSustainMinutes = Math.Clamp(CpuSustainMinutes, 1, 240);
@@ -486,12 +593,6 @@ public sealed partial class KeepAwakeViewModel : ObservableObject
             ka.BatteryRuleEnabled = BatteryRuleEnabled;
             ka.BatteryThresholdPercent = Math.Clamp(BatteryThresholdPercent, 5, 95);
             ka.CompletionAction = CompletionAction;
-            ka.StartupMode = AutoStartOnLaunch
-                ? StartupKeepAwakeMode.AutoStartKeepAwake
-                : RestoreHeuristicOnLaunch
-                    ? StartupKeepAwakeMode.RestoreHeuristic
-                    : StartupKeepAwakeMode.AlwaysMonitorOnly;
-            ka.StartupDurationMinutes = Math.Max(0, StartupDurationMinutes);
             ka.AutoStartOnWake = AutoStartOnWake;
             ka.WakeDurationMinutes = Math.Max(0, WakeDurationMinutes);
         }, resetKeepAwakeTimerIfRunning: resetTimer);

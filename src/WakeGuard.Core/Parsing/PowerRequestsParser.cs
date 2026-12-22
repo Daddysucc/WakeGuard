@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using WakeGuard.Core.Models;
 
 namespace WakeGuard.Core.Parsing;
@@ -5,7 +6,7 @@ namespace WakeGuard.Core.Parsing;
 /// <summary>
 /// Parses output from <c>powercfg /requests</c>.
 /// </summary>
-public sealed class PowerRequestsParser
+public sealed partial class PowerRequestsParser
 {
     private readonly PowerCfgLocaleStrings _locale;
 
@@ -65,7 +66,8 @@ public sealed class PowerRequestsParser
                 continue;
             }
 
-            if (string.Equals(trimmed, _locale.NoneMarker, StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(trimmed, _locale.NoneMarker, StringComparison.OrdinalIgnoreCase)
+                || _locale.NoneMarkers.Contains(trimmed))
             {
                 FlushPending();
                 continue;
@@ -107,8 +109,52 @@ public sealed class PowerRequestsParser
             }
         }
 
+        // Locale-resilient structural fallback for unknown localized tags (e.g. "[PROSES] ...")
+        var match = BracketedCallerHeaderRegex().Match(trimmedLine);
+        if (match.Success)
+        {
+            var candidate = match.Groups["caller"].Value.Trim();
+            if (candidate.Length > 0)
+            {
+                callerType = InferCallerTypeFromName(candidate);
+                callerName = candidate;
+                return true;
+            }
+        }
+
         callerType = default;
         callerName = string.Empty;
         return false;
     }
+
+    private static CallerType InferCallerTypeFromName(string callerName)
+    {
+        if (callerName.Contains("svchost.exe (", StringComparison.OrdinalIgnoreCase))
+        {
+            return CallerType.Service;
+        }
+
+        if (callerName.Contains(@"HDAUDIO\", StringComparison.OrdinalIgnoreCase)
+            || callerName.Contains(@"USB\", StringComparison.OrdinalIgnoreCase)
+            || callerName.Contains(@"PCI\", StringComparison.OrdinalIgnoreCase)
+            || callerName.Contains(@"ACPI\", StringComparison.OrdinalIgnoreCase)
+            || callerName.Contains(@"BTHENUM\", StringComparison.OrdinalIgnoreCase)
+            || callerName.Contains(@"HID\", StringComparison.OrdinalIgnoreCase)
+            || callerName.Contains("Kernel Caller", StringComparison.OrdinalIgnoreCase))
+        {
+            return CallerType.Driver;
+        }
+
+        if (callerName.StartsWith(@"\Device\", StringComparison.OrdinalIgnoreCase)
+            || (callerName.Length >= 3 && char.IsLetter(callerName[0]) && callerName[1] == ':' && callerName[2] == '\\')
+            || callerName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+        {
+            return CallerType.Process;
+        }
+
+        return CallerType.Service;
+    }
+
+    [GeneratedRegex(@"^\[(?<tag>[^\[\]\r\n]{1,32})\]\s+(?<caller>.+)$")]
+    private static partial Regex BracketedCallerHeaderRegex();
 }

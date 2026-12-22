@@ -344,6 +344,35 @@ public sealed class WakeGuardStore
         cmd.ExecuteNonQuery();
     }
 
+    public int CloseAllOpenViolations(DateTimeOffset endedUtc, ViolationEndReason reason)
+    {
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            UPDATE sleep_violations
+            SET ended_utc = CASE WHEN started_utc > @ended THEN started_utc ELSE @ended END,
+                end_reason = @reason
+            WHERE ended_utc IS NULL;
+            """;
+        cmd.Parameters.AddWithValue("@ended", ToIsoUtc(endedUtc));
+        cmd.Parameters.AddWithValue("@reason", reason.ToString());
+        return cmd.ExecuteNonQuery();
+    }
+
+    public void UpdateEntityLastSeen(long entityId, DateTimeOffset lastSeenUtc)
+    {
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            UPDATE request_entities
+            SET last_seen_utc = @ts
+            WHERE id = @id AND last_seen_utc < @ts;
+            """;
+        cmd.Parameters.AddWithValue("@id", entityId);
+        cmd.Parameters.AddWithValue("@ts", ToIsoUtc(lastSeenUtc));
+        cmd.ExecuteNonQuery();
+    }
+
     public IReadOnlyList<SleepViolation> GetOpenViolations()
     {
         using var conn = _db.OpenConnection();
@@ -715,6 +744,47 @@ public sealed class WakeGuardStore
         return list;
     }
 
+    public PollSnapshot? GetLatestPollSnapshotBefore(DateTimeOffset beforeUtc)
+    {
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT id, captured_utc, active_plan_guid, active_plan_name, display_timeout_sec,
+                   sleep_timeout_sec, effective_idle_sec, display_state, active_request_count,
+                   blocking_request_count, active_entities_json, is_display_violating,
+                   is_sleep_violating, trigger_reason
+            FROM poll_snapshots
+            WHERE captured_utc <= @before
+            ORDER BY captured_utc DESC, id DESC
+            LIMIT 1;
+            """;
+        cmd.Parameters.AddWithValue("@before", ToIsoUtc(beforeUtc));
+
+        using var reader = cmd.ExecuteReader();
+        if (!reader.Read())
+        {
+            return null;
+        }
+
+        return new PollSnapshot
+        {
+            Id = reader.GetInt64(0),
+            CapturedUtc = FromIsoUtc(reader.GetString(1)),
+            ActivePlanGuid = Guid.Parse(reader.GetString(2)),
+            ActivePlanName = reader.GetString(3),
+            DisplayTimeoutSec = (uint)reader.GetInt64(4),
+            SleepTimeoutSec = (uint)reader.GetInt64(5),
+            EffectiveIdleSec = reader.GetInt32(6),
+            DisplayState = ParseEnumOrDefault(reader.GetString(7), DisplayState.On),
+            ActiveRequestCount = reader.GetInt32(8),
+            BlockingRequestCount = reader.GetInt32(9),
+            ActiveEntitiesJson = reader.GetString(10),
+            IsDisplayViolating = reader.GetInt32(11) != 0,
+            IsSleepViolating = reader.GetInt32(12) != 0,
+            TriggerReason = reader.GetString(13)
+        };
+    }
+
     public int PrunePollSnapshotsOlderThan(DateTimeOffset cutoffUtc)
     {
         using var conn = _db.OpenConnection();
@@ -933,6 +1003,46 @@ public sealed class WakeGuardStore
             LIMIT @limit;
             """;
         cmd.Parameters.AddWithValue("@limit", limit);
+        var list = new List<ChangeLogEntry>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            list.Add(ReadChangeLogEntry(reader));
+        }
+        return list;
+    }
+
+    public IReadOnlyList<ChangeLogEntry> GetChangeLogInRange(
+        DateTimeOffset startUtc,
+        DateTimeOffset endUtc,
+        ChangeActionType? actionType = null)
+    {
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = actionType is { }
+            ? """
+              SELECT id, timestamp_utc, action_type, entity_id, setting_key, target_description,
+                     previous_value, new_value, command_executed, exit_code, succeeded,
+                     error_message, initiator
+              FROM change_log
+              WHERE timestamp_utc >= @start AND timestamp_utc < @end AND action_type = @action
+              ORDER BY timestamp_utc ASC, id ASC;
+              """
+            : """
+              SELECT id, timestamp_utc, action_type, entity_id, setting_key, target_description,
+                     previous_value, new_value, command_executed, exit_code, succeeded,
+                     error_message, initiator
+              FROM change_log
+              WHERE timestamp_utc >= @start AND timestamp_utc < @end
+              ORDER BY timestamp_utc ASC, id ASC;
+              """;
+        cmd.Parameters.AddWithValue("@start", ToIsoUtc(startUtc));
+        cmd.Parameters.AddWithValue("@end", ToIsoUtc(endUtc));
+        if (actionType is { } at)
+        {
+            cmd.Parameters.AddWithValue("@action", at.ToString());
+        }
+
         var list = new List<ChangeLogEntry>();
         using var reader = cmd.ExecuteReader();
         while (reader.Read())

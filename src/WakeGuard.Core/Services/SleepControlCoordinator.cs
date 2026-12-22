@@ -54,6 +54,7 @@ public sealed class SleepControlCoordinator : IDisposable
     private readonly Func<ActivePowerPlanInfo?> _activePlanProvider;
     private readonly Func<PowerActionCountdownRequest, Task<CountdownOutcome>>? _countdownPrompter;
     private readonly Action? _onChangeLogMutated;
+    private readonly Action? _onMitigationsChanged;
     private readonly SettingsChangeTracker _settingsChanges = new();
 
     private readonly KeepAwakeRuleEvaluator _keepAwakeEvaluator = new();
@@ -100,7 +101,8 @@ public sealed class SleepControlCoordinator : IDisposable
         Func<LastWakeInfo?>? lastWakeProvider = null,
         Func<CancellationToken, Task<IReadOnlyList<ExternalRequestInfo>>>? freshExternalRequestsRefresher = null,
         DecisionLog? decisionLog = null,
-        IHardwareProfileProvider? hardwareProfileProvider = null)
+        IHardwareProfileProvider? hardwareProfileProvider = null,
+        Action? onMitigationsChanged = null)
     {
         _configStore = configStore;
         _decisionLog = decisionLog;
@@ -116,6 +118,7 @@ public sealed class SleepControlCoordinator : IDisposable
         _activePlanProvider = activePlanProvider;
         _countdownPrompter = countdownPrompter;
         _onChangeLogMutated = onChangeLogMutated;
+        _onMitigationsChanged = onMitigationsChanged;
 
         var now = initialNowUtc ?? DateTimeOffset.UtcNow;
         var hasSavedSettings = _configStore.HasSavedSettings();
@@ -177,17 +180,6 @@ public sealed class SleepControlCoordinator : IDisposable
             if (_baselineTracker.ApplyHardwareCapabilityHash(_currentHardwareHash, now))
             {
                 baselineChanged = true;
-                AppendLog(
-                    ChangeActionType.HeuristicAdapted,
-                    target: "Hardware capability hash changed",
-                    prev: "Prior hardware baseline",
-                    next: "Softened baseline maturity for re-tuning",
-                    cmd: null,
-                    exitCode: null,
-                    succeeded: true,
-                    err: "CPU, GPU, standby mode, or battery capability changed; softened signal baseline maturity while preserving App Care and undo history.",
-                    initiator: ChangeInitiator.System,
-                    nowUtc: now);
             }
 
             if (settingsChanged)
@@ -214,49 +206,69 @@ public sealed class SleepControlCoordinator : IDisposable
             if (startupGapMinutes > 0)
             {
                 _configStore.SaveHeuristicBaseline(_baselineTracker.State, now);
-                AppendLog(
-                    ChangeActionType.HeuristicAdapted,
-                    target: "Heuristic routine learned offline/sleep gap",
-                    prev: priorSavedUtc.ToLocalTime().ToString("g"),
-                    next: $"+{startupGapMinutes:F0}m quiet",
-                    cmd: null,
-                    exitCode: null,
-                    succeeded: true,
-                    err: $"Recorded {startupGapMinutes:F0}m offline/sleep gap into learned daily routine ({_baselineTracker.FormatLearnedOffHoursSummary()}).",
-                    initiator: ChangeInitiator.System,
-                    nowUtc: now);
             }
         }
 
-        if (Settings.KeepAwake.StartupMode == StartupKeepAwakeMode.AutoStartKeepAwake)
+        var startup = Settings.StartupBehavior;
+        if (startup == StartupBehavior.ResumeLastMode)
         {
-            StartKeepAwakeInternal(
-                Settings.KeepAwake.StartupDurationMinutes,
-                ChangeInitiator.System,
-                "Keep Awake auto-started on application launch",
-                now);
+            // Backward-compatible programmatic fallback if a caller/test only set KeepAwake.StartupMode
+            if (Settings.KeepAwake.StartupMode == StartupKeepAwakeMode.AutoStartKeepAwake)
+            {
+                startup = StartupBehavior.StartKeepAwakePreset;
+            }
+            else if (Settings.KeepAwake.StartupMode == StartupKeepAwakeMode.RestoreHeuristic)
+            {
+                startup = StartupBehavior.StartHeuristic;
+            }
         }
-        else if (Settings.KeepAwake.StartupMode == StartupKeepAwakeMode.RestoreHeuristic
-                 || Settings.Mode == SleepControlMode.Heuristic)
+
+        switch (startup)
         {
-            ArmHeuristicInternal(
-                ChangeInitiator.System,
-                Settings.KeepAwake.StartupMode == StartupKeepAwakeMode.RestoreHeuristic
-                    ? "Heuristic Auto-Sleep started on application launch"
-                    : "Heuristic Auto-Sleep restored from saved session mode",
-                now);
-        }
-        else if (Settings.Mode == SleepControlMode.KeepAwake)
-        {
-            lock (_settingsGate) Settings.Mode = SleepControlMode.MonitorOnly;
-            SaveSettings(now);
-        }
-        else if (Settings.Mode == SleepControlMode.AutoSleep)
-        {
-            ArmAutoSleepInternal(
-                ChangeInitiator.System,
-                "Auto-Sleep Guard restored from saved session mode",
-                now);
+            case StartupBehavior.StartKeepAwakePreset:
+                StartKeepAwakeInternal(
+                    Settings.KeepAwake.StartupDurationMinutes,
+                    ChangeInitiator.System,
+                    "Keep Awake auto-started on application launch",
+                    now);
+                break;
+
+            case StartupBehavior.StartHeuristic:
+                ArmHeuristicInternal(
+                    ChangeInitiator.System,
+                    "Heuristic Auto-Sleep started on application launch",
+                    now);
+                break;
+
+            case StartupBehavior.StartMonitorOnly:
+                if (Settings.Mode != SleepControlMode.MonitorOnly)
+                {
+                    lock (_settingsGate) Settings.Mode = SleepControlMode.MonitorOnly;
+                    SaveSettings(now);
+                }
+                break;
+
+            default:
+                if (Settings.Mode == SleepControlMode.Heuristic)
+                {
+                    ArmHeuristicInternal(
+                        ChangeInitiator.System,
+                        "Heuristic Auto-Sleep restored from saved session mode",
+                        now);
+                }
+                else if (Settings.Mode == SleepControlMode.AutoSleep)
+                {
+                    ArmAutoSleepInternal(
+                        ChangeInitiator.System,
+                        "Auto-Sleep Guard restored from saved session mode",
+                        now);
+                }
+                else if (Settings.Mode == SleepControlMode.KeepAwake)
+                {
+                    lock (_settingsGate) Settings.Mode = SleepControlMode.MonitorOnly;
+                    SaveSettings(now);
+                }
+                break;
         }
 
         ReconcileMitigationsOnStartup(now);
@@ -309,6 +321,13 @@ public sealed class SleepControlCoordinator : IDisposable
 
     public event EventHandler<SleepControlLiveState>? StateChanged;
 
+    public IReadOnlyList<TemporaryMitigationRecord> GetActiveRequestMitigations() =>
+        _heuristicEvaluator.Mitigations.ActiveMitigations
+            .ToArray()
+            .Where(m => m.State == MitigationState.Active
+                        && m.Kind is MitigationKind.TemporaryRequestOverride or MitigationKind.SoftStuckRequest)
+            .ToList();
+
     public void NotifySystemSuspending(DateTimeOffset? nowOverrideUtc = null)
     {
         if (_disposed)
@@ -318,6 +337,33 @@ public sealed class SleepControlCoordinator : IDisposable
 
         var now = nowOverrideUtc ?? DateTimeOffset.UtcNow;
         _lastSuspendUtc = now;
+        try
+        {
+            _store.CloseAllOpenViolations(now, ViolationEndReason.SystemSuspend);
+        }
+        catch
+        {
+            // Best-effort closure prior to sleep/hibernate
+        }
+
+        // Attribute cooperative S0ix / pre-sleep Windows suspend transitions to Heuristic 7-day outcomes
+        // without double-counting if ExecuteScheduledSleepNow already recorded this sleep episode.
+        if (Settings.Mode == SleepControlMode.Heuristic
+            && !_heuristicEvaluator.WasSleepRecordedRecently(now, TimeSpan.FromMinutes(2)))
+        {
+            var h = LatestState?.HeuristicEval;
+            var cooperativeHeuristicSleep = _isPromptOpen
+                || (h is not null && (
+                    h.Phase is HeuristicPhase.PreSleepCountdown or HeuristicPhase.DisplayDimmed
+                    || (h.Phase == HeuristicPhase.QuietObservation
+                        && (h.ShouldTurnOffDisplays
+                            || (h.QuietTarget > TimeSpan.Zero && h.QuietElapsed >= TimeSpan.FromTicks(h.QuietTarget.Ticks / 2))))));
+            if (cooperativeHeuristicSleep)
+            {
+                _heuristicEvaluator.NoteSleepExecuted(now, hibernated: false);
+            }
+        }
+
         _heuristicEvaluator.NotifySystemSuspending();
         try
         {
@@ -405,18 +451,6 @@ public sealed class SleepControlCoordinator : IDisposable
                     {
                         // Ignore persistence transient on resume
                     }
-
-                    AppendLog(
-                        ChangeActionType.HeuristicAdapted,
-                        target: "Heuristic routine learned sleep gap",
-                        prev: gapStart.ToLocalTime().ToString("g"),
-                        next: $"+{resumeGapMinutes:F0}m sleep",
-                        cmd: null,
-                        exitCode: null,
-                        succeeded: true,
-                        err: $"Recorded {resumeGapMinutes:F0}m sleep/hibernate gap into learned daily routine ({_baselineTracker.FormatLearnedOffHoursSummary()}).",
-                        initiator: ChangeInitiator.System,
-                        nowUtc: now);
                 }
             }
         }
@@ -610,7 +644,11 @@ public sealed class SleepControlCoordinator : IDisposable
         await _tickLock.WaitAsync().ConfigureAwait(false);
         try
         {
-            result = _configStore.ImportLearnedProfileJson(json, now, _currentHardwareHash);
+            result = _configStore.ImportLearnedProfileJson(
+                json,
+                now,
+                _currentHardwareHash,
+                preserveLocalOutcomes: _baselineTracker.State.RecentDailyOutcomes);
             _baselineTracker.ReplaceState(result.Baseline, now);
             _lastBaselinePersistUtc = now;
             _lastAppPruneUtc = now;
@@ -634,6 +672,46 @@ public sealed class SleepControlCoordinator : IDisposable
         return result;
     }
 
+    public async Task ReloadFromStoreAsync(DateTimeOffset? nowOverrideUtc = null)
+    {
+        var now = nowOverrideUtc ?? DateTimeOffset.UtcNow;
+        await _tickLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            lock (_settingsGate)
+            {
+                _settings = _configStore.Load();
+            }
+
+            var reloadedBaseline = _configStore.LoadHeuristicBaseline();
+            if (reloadedBaseline is not null)
+            {
+                _baselineTracker.ReplaceState(reloadedBaseline, now);
+                _lastBaselinePersistUtc = now;
+            }
+
+            var reloadedMitigations = _configStore.LoadHeuristicMitigations();
+            _heuristicEvaluator.Mitigations.ActiveMitigations.Clear();
+            _heuristicEvaluator.Mitigations.ActiveMitigations.AddRange(reloadedMitigations.ActiveMitigations);
+            _heuristicEvaluator.Mitigations.GhostWakeIncidents.Clear();
+            _heuristicEvaluator.Mitigations.GhostWakeIncidents.AddRange(reloadedMitigations.GhostWakeIncidents);
+            _heuristicEvaluator.Mitigations.AlwaysAllowedKeys.Clear();
+            foreach (var k in reloadedMitigations.AlwaysAllowedKeys)
+            {
+                _heuristicEvaluator.Mitigations.AlwaysAllowedKeys.Add(k);
+            }
+            _heuristicEvaluator.Mitigations.WakelockHistory.Clear();
+            foreach (var kv in reloadedMitigations.WakelockHistory)
+            {
+                _heuristicEvaluator.Mitigations.WakelockHistory[kv.Key] = kv.Value;
+            }
+        }
+        finally
+        {
+            _tickLock.Release();
+        }
+    }
+
     public async Task<bool> UndoHeuristicMitigationAsync(string mitigationId, DateTimeOffset? nowOverrideUtc = null)
     {
         var now = nowOverrideUtc ?? DateTimeOffset.UtcNow;
@@ -645,6 +723,7 @@ public sealed class SleepControlCoordinator : IDisposable
 
         var cmdRes = await RevertSystemMitigationAsync(removed).ConfigureAwait(false);
         _configStore.SaveHeuristicMitigations(_heuristicEvaluator.Mitigations, now);
+        _onMitigationsChanged?.Invoke();
 
         AppendLog(
             ChangeActionType.HeuristicMitigationReverted,
@@ -671,6 +750,7 @@ public sealed class SleepControlCoordinator : IDisposable
 
         var cmdRes = await RevertSystemMitigationAsync(rec).ConfigureAwait(false);
         _configStore.SaveHeuristicMitigations(_heuristicEvaluator.Mitigations, now);
+        _onMitigationsChanged?.Invoke();
 
         AppendLog(
             ChangeActionType.HeuristicProbeCompleted,
@@ -742,6 +822,10 @@ public sealed class SleepControlCoordinator : IDisposable
         }
 
         _configStore.SaveHeuristicMitigations(_heuristicEvaluator.Mitigations, now);
+        if (removed.Count > 0)
+        {
+            _onMitigationsChanged?.Invoke();
+        }
         return removed.Count > 0;
     }
 
@@ -824,7 +908,51 @@ public sealed class SleepControlCoordinator : IDisposable
         {
             var current = _settings;
             var next = SleepControlConfigStore.Clone(current);
+            var prevShared = CaptureSharedPolicy(next);
+            var prevHeuristic = CaptureSharedPolicy(next.Heuristic);
+            var prevAutoSleep = CaptureSharedPolicy(next.AutoSleep);
+            var prevStartupBehavior = next.StartupBehavior;
+            var prevStartupMode = next.KeepAwake.StartupMode;
+
             mutator(next);
+
+            var nextShared = CaptureSharedPolicy(next);
+            var nextHeuristic = CaptureSharedPolicy(next.Heuristic);
+            var nextAutoSleep = CaptureSharedPolicy(next.AutoSleep);
+
+            if (nextShared != prevShared)
+            {
+                next.ClampPresenceAndMedia();
+                next.SyncSharedPolicyToModes();
+            }
+            else if (nextHeuristic != prevHeuristic)
+            {
+                next.PullSharedPolicyFromHeuristic();
+            }
+            else if (nextAutoSleep != prevAutoSleep)
+            {
+                next.PullSharedPolicyFromAutoSleep();
+            }
+
+            if (next.StartupBehavior != prevStartupBehavior)
+            {
+                next.KeepAwake.StartupMode = next.StartupBehavior switch
+                {
+                    StartupBehavior.StartKeepAwakePreset => StartupKeepAwakeMode.AutoStartKeepAwake,
+                    StartupBehavior.StartHeuristic => StartupKeepAwakeMode.RestoreHeuristic,
+                    _ => StartupKeepAwakeMode.AlwaysMonitorOnly
+                };
+            }
+            else if (next.KeepAwake.StartupMode != prevStartupMode)
+            {
+                next.StartupBehavior = next.KeepAwake.StartupMode switch
+                {
+                    StartupKeepAwakeMode.AutoStartKeepAwake => StartupBehavior.StartKeepAwakePreset,
+                    StartupKeepAwakeMode.RestoreHeuristic => StartupBehavior.StartHeuristic,
+                    _ => StartupBehavior.ResumeLastMode
+                };
+            }
+
             var before = SettingsChangeTracker.Flatten(current);
             _settings = next;
             _configStore.Save(next, now);
@@ -909,6 +1037,7 @@ public sealed class SleepControlCoordinator : IDisposable
             }
         }
 
+        CloseOpenViolationsForPowerAction(action, now);
         var result = _powerController.ExecutePowerAction(action);
         _lastCommandText = result.CommandText;
         AppendLog(
@@ -1428,7 +1557,20 @@ public sealed class SleepControlCoordinator : IDisposable
             }
         }
 
-        var actionRes = _powerController.ExecutePowerAction(completion);
+        var effectiveCompletion = completion;
+        if (completion == PowerCompletionAction.Hibernate && !_powerController.IsHibernateAvailable())
+        {
+            var policy = StandbyPolicy.Resolve(
+                _powerController.GetPowerCapabilities(),
+                completion,
+                preferAdaptiveHibernate: false,
+                isLowBatteryOverride: false,
+                isEmergencyHibernate: false);
+            effectiveCompletion = policy.EffectiveSleepAction;
+        }
+
+        CloseOpenViolationsForPowerAction(effectiveCompletion, nowUtc);
+        var actionRes = _powerController.ExecutePowerAction(effectiveCompletion);
         _lastCommandText = actionRes.CommandText;
         AppendLog(
             ChangeActionType.PowerActionExecuted,
@@ -1552,14 +1694,35 @@ public sealed class SleepControlCoordinator : IDisposable
                 return;
             }
 
-            ActivateMonitorOnlyInternal(ChangeInitiator.System, $"Disarmed Auto-Sleep before executing {action}", nowUtc);
-            var res = _powerController.ExecutePowerAction(action);
+            var effectiveAction = action;
+            var useS0ixCooperativeSleep = false;
+            if (action is PowerCompletionAction.Sleep or PowerCompletionAction.Hibernate)
+            {
+                var policy = StandbyPolicy.Resolve(
+                    _powerController.GetPowerCapabilities(),
+                    action,
+                    preferAdaptiveHibernate: false,
+                    isLowBatteryOverride: false,
+                    isEmergencyHibernate: false);
+                effectiveAction = policy.EffectiveSleepAction;
+                useS0ixCooperativeSleep = policy.Mode == StandbyMode.ModernStandbyS0ix
+                    && effectiveAction == PowerCompletionAction.Sleep;
+            }
+
+            ActivateMonitorOnlyInternal(ChangeInitiator.System, $"Disarmed Auto-Sleep before executing {effectiveAction}", nowUtc);
+            CloseOpenViolationsForPowerAction(effectiveAction, nowUtc);
+            var res = useS0ixCooperativeSleep
+                ? _powerController.TurnOffDisplays()
+                : _powerController.ExecutePowerAction(effectiveAction);
             _lastCommandText = res.CommandText;
+            var logTarget = useS0ixCooperativeSleep
+                ? "Auto-Sleep Guard action: S0ix cooperative standby"
+                : $"Auto-Sleep Guard action: {effectiveAction}";
             AppendLog(
                 ChangeActionType.PowerActionExecuted,
-                target: $"Auto-Sleep Guard action: {action}",
+                target: logTarget,
                 prev: "AutoSleep",
-                next: action.ToString(),
+                next: effectiveAction.ToString(),
                 cmd: res.CommandText,
                 exitCode: res.ExitCode,
                 succeeded: res.Succeeded,
@@ -1571,24 +1734,14 @@ public sealed class SleepControlCoordinator : IDisposable
 
     private async Task HandleHeuristicEvaluationAsync(HeuristicEvaluationResult eval, DateTimeOffset nowUtc, string? activeGameProcessName = null)
     {
-        // Log adaptation events (signal pruning, shadow recovery, stuck external request down-weighting)
+        // Persist baseline immediately when adaptation events occurred, without cluttering Windows change_log
         if (eval.AdaptationEvents.Count > 0)
         {
-            foreach (var evt in eval.AdaptationEvents)
-            {
-                AppendLog(
-                    ChangeActionType.HeuristicAdapted,
-                    target: "Heuristic signal adaptation",
-                    prev: null,
-                    next: evt,
-                    cmd: null,
-                    exitCode: null,
-                    succeeded: true,
-                    err: null,
-                    initiator: ChangeInitiator.System,
-                    nowUtc: nowUtc);
-            }
             _configStore.SaveHeuristicBaseline(_baselineTracker.State, nowUtc);
+            if (_heuristicEvaluator.Mitigations.ActiveMitigations.Count > 0)
+            {
+                _configStore.SaveHeuristicMitigations(_heuristicEvaluator.Mitigations, nowUtc);
+            }
             _lastBaselinePersistUtc = nowUtc;
         }
         else if (nowUtc - _lastBaselinePersistUtc >= BaselineSaveEvery)
@@ -1609,6 +1762,7 @@ public sealed class SleepControlCoordinator : IDisposable
                 await ProcessMitigationEventAsync(me, nowUtc).ConfigureAwait(false);
             }
             _configStore.SaveHeuristicMitigations(_heuristicEvaluator.Mitigations, nowUtc);
+            _onMitigationsChanged?.Invoke();
         }
 
         // Apply or release ES_SYSTEM_REQUIRED (and optional ES_DISPLAY_REQUIRED strictly for visual ActiveUse vetoes)
@@ -1697,17 +1851,7 @@ public sealed class SleepControlCoordinator : IDisposable
                         // The refresh already fed the request into the monitor's cache, so the next ticks judge it
                         // properly; keep the quiet time observed so far instead of starting the whole window again.
                         _heuristicEvaluator.DeferSleepForRecheck(TimeSpan.FromSeconds(20), nowUtc);
-                        AppendLog(
-                            ChangeActionType.HeuristicAdapted,
-                            target: "Pre-sleep wakelock check",
-                            prev: eval.Phase.ToString(),
-                            next: $"Deferred sleep ({names})",
-                            cmd: "powercfg /requests",
-                            exitCode: 0,
-                            succeeded: true,
-                            err: $"Pre-sleep verification detected newly active power request ({names}) — deferred sleep.",
-                            initiator: ChangeInitiator.System,
-                            nowUtc: nowUtc);
+                        LogDecisionEvent("note", nowUtc, $"Pre-sleep check deferred sleep ({names})");
                         return;
                     }
                 }
@@ -1836,6 +1980,7 @@ public sealed class SleepControlCoordinator : IDisposable
             var useS0ixCooperativeSleep = policy.Mode == StandbyMode.ModernStandbyS0ix
                 && effectiveAction == PowerCompletionAction.Sleep
                 && !eval.IsEmergencyHibernateActive;
+            CloseOpenViolationsForPowerAction(effectiveAction, nowUtc);
             var res = useS0ixCooperativeSleep
                 ? _powerController.TurnOffDisplays()
                 : _powerController.ExecutePowerAction(effectiveAction);
@@ -1948,6 +2093,7 @@ public sealed class SleepControlCoordinator : IDisposable
 
         try { FlushSettingChanges(DateTimeOffset.UtcNow, force: true); } catch { }
         _disposed = true;
+        try { _store.CloseAllOpenViolations(DateTimeOffset.UtcNow, ViolationEndReason.AppShutdown); } catch { }
         try { TeardownTemporarySystemMitigationsSync(DateTimeOffset.UtcNow, ChangeInitiator.System, "Application shutdown"); } catch { }
         try { _configStore.SaveHeuristicBaseline(_baselineTracker.State, DateTimeOffset.UtcNow); } catch { }
         try { _configStore.SaveHeuristicMitigations(_heuristicEvaluator.Mitigations, DateTimeOffset.UtcNow); } catch { }
@@ -1997,7 +2143,9 @@ public sealed class SleepControlCoordinator : IDisposable
         {
             var m = list[i];
             var isSystemMitigation = m.Kind.IsSystemChange();
-            var isOverdue = nowUtc >= m.ExpiresUtc;
+            var isOverdue = nowUtc >= m.ExpiresUtc
+                || m.ProbeDeferredOvernight
+                || (m.State == MitigationState.Probing && m.ProbeEndsUtc is { } probeEnd && nowUtc >= probeEnd);
             var modeNotHeuristic = Settings.Mode != SleepControlMode.Heuristic;
 
             if ((isSystemMitigation && (modeNotHeuristic || isOverdue)) || isOverdue)
@@ -2027,18 +2175,42 @@ public sealed class SleepControlCoordinator : IDisposable
         if (changed)
         {
             _configStore.SaveHeuristicMitigations(_heuristicEvaluator.Mitigations, nowUtc);
+            _onMitigationsChanged?.Invoke();
+        }
+    }
+
+    private void CloseOpenViolationsForPowerAction(PowerCompletionAction action, DateTimeOffset nowUtc)
+    {
+        ViolationEndReason? reason = action switch
+        {
+            PowerCompletionAction.Sleep or PowerCompletionAction.Hibernate => ViolationEndReason.SystemSuspend,
+            PowerCompletionAction.ShutDown or PowerCompletionAction.Restart or PowerCompletionAction.LogOff => ViolationEndReason.AppShutdown,
+            _ => null
+        };
+        if (reason is { } r)
+        {
+            try
+            {
+                _store.CloseAllOpenViolations(nowUtc, r);
+            }
+            catch
+            {
+                // Never block power action execution on SQLite close failure
+            }
         }
     }
 
     private void TeardownTemporarySystemMitigationsSync(DateTimeOffset nowUtc, ChangeInitiator initiator, string reason)
     {
         var list = _heuristicEvaluator.Mitigations.ActiveMitigations;
+        var revertedAny = false;
         for (var i = list.Count - 1; i >= 0; i--)
         {
             var m = list[i];
             if (m.Kind.IsSystemChange())
             {
                 var cmdRes = RevertSystemMitigationAsync(m).GetAwaiter().GetResult();
+                revertedAny = true;
                 if (!ShouldDropAfterRevert(m, cmdRes))
                 {
                     // Kept (and saved) so startup reconciliation retries the revert
@@ -2058,6 +2230,11 @@ public sealed class SleepControlCoordinator : IDisposable
                     initiator: initiator,
                     nowUtc: nowUtc);
             }
+        }
+
+        if (revertedAny && !_disposed)
+        {
+            _onMitigationsChanged?.Invoke();
         }
     }
 
@@ -2307,4 +2484,62 @@ public sealed class SleepControlCoordinator : IDisposable
 
         return Task.FromResult<PowerCommandResult?>(null);
     }
+
+    private sealed record SharedPolicySnapshot(
+        PowerCompletionAction SleepAction,
+        int PreSleepWarningSeconds,
+        int MouseJitterTolerancePx,
+        bool EnableGameDetection,
+        int UnattendedGameFallbackMinutes,
+        int GameAltTabGraceSeconds,
+        bool RespectActiveRdpSession,
+        int RdpIdleFallbackMinutes,
+        int StreamIdleFallbackMinutes,
+        int StreamEndedGraceMinutes,
+        int StreamClientIdleMinutes);
+
+    private static SharedPolicySnapshot CaptureSharedPolicy(SleepControlSettings s)
+    {
+        var p = s.PresenceAndMedia ?? new PresenceAndMediaPolicy();
+        return new SharedPolicySnapshot(
+            p.SleepAction,
+            p.PreSleepWarningSeconds,
+            p.MouseJitterTolerancePx,
+            p.EnableGameDetection,
+            p.UnattendedGameFallbackMinutes,
+            p.GameAltTabGraceSeconds,
+            p.RespectActiveRdpSession,
+            p.RdpIdleFallbackMinutes,
+            p.StreamIdleFallbackMinutes,
+            p.StreamEndedGraceMinutes,
+            p.StreamClientIdleMinutes);
+    }
+
+    private static SharedPolicySnapshot CaptureSharedPolicy(HeuristicConfig h) =>
+        new(
+            h.SleepAction,
+            h.PreSleepWarningSeconds,
+            h.MouseJitterTolerancePx,
+            h.EnableGameDetection,
+            h.UnattendedGameFallbackMinutes,
+            h.GameAltTabGraceSeconds,
+            h.RespectActiveRdpSession,
+            h.RdpIdleFallbackMinutes,
+            h.StreamIdleFallbackMinutes,
+            h.StreamEndedGraceMinutes,
+            h.StreamClientIdleMinutes);
+
+    private static SharedPolicySnapshot CaptureSharedPolicy(AutoSleepConfig a) =>
+        new(
+            a.SleepAction,
+            a.PreSleepWarningSeconds,
+            a.MouseJitterTolerancePx,
+            a.EnableGameDetection,
+            a.UnattendedGameFallbackMinutes,
+            a.GameAltTabGraceSeconds,
+            a.RespectActiveRdpSession,
+            a.RdpIdleFallbackMinutes,
+            a.StreamIdleFallbackMinutes,
+            a.StreamEndedGraceMinutes,
+            a.StreamClientIdleMinutes);
 }

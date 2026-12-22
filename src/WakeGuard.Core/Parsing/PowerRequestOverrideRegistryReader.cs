@@ -44,33 +44,51 @@ public sealed class WindowsOverrideRegistryReader : IOverrideRegistryReader
 
     public IReadOnlyList<ParsedPowerOverride> ReadOverrides()
     {
+        if (!OperatingSystem.IsWindows())
+        {
+            return [];
+        }
+
         var list = new List<ParsedPowerOverride>();
         using var hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
 
         foreach (var (subKeyName, callerType) in SubKeys)
         {
-            using var subKey = hklm.OpenSubKey($@"{BaseRegistryPath}\{subKeyName}", writable: false);
-            if (subKey is null)
+            try
             {
-                continue;
-            }
-
-            foreach (var valueName in subKey.GetValueNames())
-            {
-                if (string.IsNullOrWhiteSpace(valueName))
+                using var subKey = hklm.OpenSubKey($@"{BaseRegistryPath}\{subKeyName}", writable: false);
+                if (subKey is null)
                 {
                     continue;
                 }
 
-                var rawValue = subKey.GetValue(valueName);
-                if (rawValue is int dword)
+                foreach (var valueName in subKey.GetValueNames())
                 {
-                    var flags = DecodeRegistryBitmask(dword);
-                    if (flags != PowerRequestTypeFlags.None)
+                    if (string.IsNullOrWhiteSpace(valueName))
                     {
-                        list.Add(new ParsedPowerOverride(callerType, valueName, flags));
+                        continue;
+                    }
+
+                    var rawValue = subKey.GetValue(valueName);
+                    int? mask = rawValue switch
+                    {
+                        int dword => dword,
+                        long qword => unchecked((int)qword),
+                        _ => null
+                    };
+                    if (mask is { } bits)
+                    {
+                        var flags = DecodeRegistryBitmask(bits);
+                        if (flags != PowerRequestTypeFlags.None)
+                        {
+                            list.Add(new ParsedPowerOverride(callerType, valueName, flags));
+                        }
                     }
                 }
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or System.Security.SecurityException or IOException)
+            {
+                // Restricted or corrupt subkey: degrade gracefully and keep scanning remaining categories
             }
         }
 

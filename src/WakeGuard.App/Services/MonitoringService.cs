@@ -44,11 +44,13 @@ public sealed class MonitoringService : IDisposable
     private readonly ILastWakeSourceProvider _lastWakeProvider;
     private readonly PollEvaluator _evaluator;
     private readonly PowerBroadcastListener _powerListener;
+    private readonly IOverrideRegistryReader? _overrideRegistryReader;
 
     private readonly SemaphoreSlim _pollLock = new(1, 1);
     private readonly CancellationTokenSource _cts = new();
     private readonly HashSet<string> _ignoreOnceKeys = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _toastedInEpisodeKeys = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Timer _planSwitchDebounceTimer;
 
     private PeriodicTimer? _loopTimer;
     private int _pollIntervalSeconds = 30;
@@ -69,6 +71,7 @@ public sealed class MonitoringService : IDisposable
     private bool _isPaused;
     private DateTimeOffset? _pauseUntilUtc;
     private Func<bool>? _isSelfKeepAwakeActiveProvider;
+    private Func<IReadOnlyList<TemporaryMitigationRecord>>? _activeMitigationsProvider;
     private bool _disposed;
 
     public MonitoringService(
@@ -80,7 +83,8 @@ public sealed class MonitoringService : IDisposable
         IIdleTimeProvider idleProvider,
         ILastWakeSourceProvider lastWakeProvider,
         PollEvaluator evaluator,
-        PowerBroadcastListener powerListener)
+        PowerBroadcastListener powerListener,
+        IOverrideRegistryReader? overrideRegistryReader = null)
     {
         _store = store;
         _runner = runner;
@@ -91,9 +95,38 @@ public sealed class MonitoringService : IDisposable
         _lastWakeProvider = lastWakeProvider;
         _evaluator = evaluator;
         _powerListener = powerListener;
+        _overrideRegistryReader = overrideRegistryReader;
 
-        _powerListener.ActivePowerSchemeChanged += (_, _) => _ = TriggerRefreshAsync(forceOverrideRefresh: false);
+        _planSwitchDebounceTimer = new Timer(_ =>
+        {
+            if (!_disposed)
+            {
+                _ = TriggerRefreshAsync(forceOverrideRefresh: false);
+            }
+        }, null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+
+        _powerListener.ActivePowerSchemeChanged += (_, _) =>
+        {
+            if (!_disposed)
+            {
+                try
+                {
+                    _planSwitchDebounceTimer.Change(TimeSpan.FromSeconds(3), Timeout.InfiniteTimeSpan);
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
+        };
         _powerListener.DisplayStateChanged += (_, _) => _ = TriggerRefreshAsync(forceOverrideRefresh: false);
+        _powerListener.SystemSuspending += (_, _) =>
+        {
+            try { _store.CloseAllOpenViolations(DateTimeOffset.UtcNow, ViolationEndReason.SystemSuspend); } catch { }
+        };
+        _powerListener.SessionEnding += (_, _) =>
+        {
+            try { _store.CloseAllOpenViolations(DateTimeOffset.UtcNow, ViolationEndReason.AppShutdown); } catch { }
+        };
         _powerListener.SystemResumed += (_, _) =>
         {
             _pendingJustResumed = true;
@@ -103,6 +136,9 @@ public sealed class MonitoringService : IDisposable
 
         ReloadRuntimeSettings();
     }
+
+    public void SetActiveMitigationsProvider(Func<IReadOnlyList<TemporaryMitigationRecord>> provider) =>
+        _activeMitigationsProvider = provider;
 
     public void ReloadRuntimeSettings()
     {
@@ -128,7 +164,8 @@ public sealed class MonitoringService : IDisposable
         {
             GraceBufferSeconds = graceSec,
             SnapshotIdleThresholdSeconds = 300,
-            SnapshotRetentionDays = retentionDays
+            SnapshotRetentionDays = retentionDays,
+            PollIntervalSeconds = pollSec
         });
     }
 
@@ -371,7 +408,13 @@ public sealed class MonitoringService : IDisposable
         }
     }
 
-    /// <summary>Timed scans thin out to every two minutes while you're at the PC (see TickCadence).</summary>
+    private int _consecutiveRequestsExit1;
+    private DateTimeOffset _requestsUnprivilegedRetryAfterUtc = DateTimeOffset.MinValue;
+    private static readonly TimeSpan RequestsUnprivilegedBackoff = TimeSpan.FromMinutes(15);
+    private const string RequestsUnprivilegedNotice =
+        "Running without administrator rights — live power request scanning is paused (retries every 15 min or on manual refresh).";
+
+    /// <summary>Coarsened wakelock scan cadence: 60s present/hidden, 20-30s idle, 15s during active violation.</summary>
     private bool ShouldRunTimedPoll()
     {
         var now = DateTimeOffset.UtcNow;
@@ -384,7 +427,22 @@ public sealed class MonitoringService : IDisposable
         {
             return true;
         }
-        return TickCadence.ShouldScanWakelocks(inputIdle, _liveUiActive, now - _lastPollUtc);
+        var hasActiveViolation = LatestSnapshot?.Evaluation is { IsDisplayViolating: true } or { IsSleepViolating: true };
+        if (_loopTimer is { } timer)
+        {
+            var desiredPeriod = TimeSpan.FromSeconds(hasActiveViolation ? Math.Min(15, _pollIntervalSeconds) : _pollIntervalSeconds);
+            try
+            {
+                if (timer.Period != desiredPeriod)
+                {
+                    timer.Period = desiredPeriod;
+                }
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+        return TickCadence.ShouldScanWakelocks(inputIdle, _liveUiActive, now - _lastPollUtc, hasActiveViolation, _pollIntervalSeconds);
     }
 
     /// <summary>
@@ -468,41 +526,82 @@ public sealed class MonitoringService : IDisposable
 
             if (forceOverrideRefresh || (now - _lastOverridesRefreshUtc) >= TimeSpan.FromMinutes(2))
             {
-                try
+                var readFromRegistry = false;
+                if (_overrideRegistryReader is not null)
                 {
-                    var ovRes = await _runner.RunAsync(CommandBuilder.BuildQueryOverrides(), ct).ConfigureAwait(false);
-                    if (ovRes.IsSuccess)
+                    try
                     {
-                        _cachedOverrides = _overridesParser.Parse(ovRes.StandardOutput);
+                        _cachedOverrides = _overrideRegistryReader.ReadOverrides();
                         _lastOverridesRefreshUtc = now;
+                        readFromRegistry = true;
                     }
-                    else
+                    catch
                     {
-                        pollError ??= $"powercfg /requestsoverride failed (exit {ovRes.ExitCode}): {ovRes.StandardError.Trim()}";
+                        readFromRegistry = false;
                     }
                 }
-                catch (Exception ex)
+
+                if (!readFromRegistry)
                 {
-                    pollError ??= $"Override query failed: {ex.Message}";
+                    try
+                    {
+                        var ovRes = await _runner.RunAsync(CommandBuilder.BuildQueryOverrides(), ct).ConfigureAwait(false);
+                        if (ovRes.IsSuccess)
+                        {
+                            _cachedOverrides = _overridesParser.Parse(ovRes.StandardOutput);
+                            _lastOverridesRefreshUtc = now;
+                        }
+                        else
+                        {
+                            pollError ??= $"powercfg /requestsoverride failed (exit {ovRes.ExitCode}): {ovRes.StandardError.Trim()}";
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        pollError ??= $"Override query failed: {ex.Message}";
+                    }
                 }
             }
 
             IReadOnlyList<ParsedPowerRequest> activeRequests = [];
-            try
+            if (!forceOverrideRefresh && now < _requestsUnprivilegedRetryAfterUtc)
             {
-                var reqRes = await _runner.RunAsync(CommandBuilder.BuildQueryRequests(), ct).ConfigureAwait(false);
-                if (reqRes.IsSuccess)
-                {
-                    activeRequests = _requestsParser.Parse(reqRes.StandardOutput);
-                }
-                else
-                {
-                    pollError ??= $"powercfg /requests failed (exit {reqRes.ExitCode}): {reqRes.StandardError.Trim()}";
-                }
+                pollError ??= RequestsUnprivilegedNotice;
             }
-            catch (Exception ex)
+            else
             {
-                pollError ??= $"powercfg /requests failed: {ex.Message}";
+                try
+                {
+                    var reqRes = await _runner.RunAsync(CommandBuilder.BuildQueryRequests(), ct).ConfigureAwait(false);
+                    if (reqRes.IsSuccess)
+                    {
+                        _consecutiveRequestsExit1 = 0;
+                        _requestsUnprivilegedRetryAfterUtc = DateTimeOffset.MinValue;
+                        activeRequests = _requestsParser.Parse(reqRes.StandardOutput);
+                    }
+                    else if (reqRes.ExitCode == 1)
+                    {
+                        _consecutiveRequestsExit1++;
+                        if (_consecutiveRequestsExit1 >= 2)
+                        {
+                            _requestsUnprivilegedRetryAfterUtc = now + RequestsUnprivilegedBackoff;
+                            pollError ??= RequestsUnprivilegedNotice;
+                        }
+                        else
+                        {
+                            pollError ??= $"powercfg /requests failed (exit {reqRes.ExitCode}): {reqRes.StandardError.Trim()}";
+                        }
+                    }
+                    else
+                    {
+                        _consecutiveRequestsExit1 = 0;
+                        pollError ??= $"powercfg /requests failed (exit {reqRes.ExitCode}): {reqRes.StandardError.Trim()}";
+                    }
+                }
+                catch (Exception ex)
+                {
+                    pollError ??= $"powercfg /requests failed: {ex.Message}";
+                }
             }
 
             ActivePowerPlanInfo plan;
@@ -521,6 +620,25 @@ public sealed class MonitoringService : IDisposable
             var justResumed = _pendingJustResumed;
             _pendingJustResumed = false;
 
+            var activeMitigations = _activeMitigationsProvider?.Invoke();
+            HashSet<string>? activeMitigatedKeys = null;
+            if (activeMitigations is { Count: > 0 })
+            {
+                activeMitigatedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var m in activeMitigations)
+                {
+                    if (m.State != MitigationState.Active
+                        || m.Kind is not (MitigationKind.TemporaryRequestOverride or MitigationKind.SoftStuckRequest))
+                    {
+                        continue;
+                    }
+                    if (!string.IsNullOrWhiteSpace(m.CanonicalKey)) activeMitigatedKeys.Add(m.CanonicalKey);
+                    if (!string.IsNullOrWhiteSpace(m.TargetName)) activeMitigatedKeys.Add(m.TargetName);
+                    if (!string.IsNullOrWhiteSpace(m.RawTargetName)) activeMitigatedKeys.Add(m.RawTargetName);
+                }
+            }
+
+            var systemBootUtc = now - TimeSpan.FromMilliseconds(Environment.TickCount64);
             var eval = _evaluator.EvaluateTick(
                 plan,
                 idle,
@@ -529,7 +647,9 @@ public sealed class MonitoringService : IDisposable
                 _cachedOverrides,
                 now,
                 justResumed,
-                _isSelfKeepAwakeActiveProvider?.Invoke() ?? false);
+                _isSelfKeepAwakeActiveProvider?.Invoke() ?? false,
+                systemBootUtc,
+                activeMitigatedKeys);
 
             if (++_pruneCounter >= 120) // roughly hourly
             {
@@ -634,7 +754,10 @@ public sealed class MonitoringService : IDisposable
         }
     }
 
-    private static (TrayStatusColor Color, string Line) ComputeBannerStatus(PollEvaluationResult eval)
+    private const PowerRequestTypeFlags SystemSleepHoldMask =
+        PowerRequestTypeFlags.System | PowerRequestTypeFlags.AwayMode | PowerRequestTypeFlags.Execution;
+
+    internal static (TrayStatusColor Color, string Line) ComputeBannerStatus(PollEvaluationResult eval)
     {
         var blocking = eval.EvaluatedRequests
             .Where(r => r.Classification == RequestClassification.Blocking)
@@ -642,30 +765,45 @@ public sealed class MonitoringService : IDisposable
 
         if (blocking.Count > 0)
         {
-            var first = blocking[0];
-            var flags = eval.EvaluatedRequests
-                .Where(r => r.Classification == RequestClassification.Blocking
-                            && string.Equals(r.Identity.CanonicalKey, first.Identity.CanonicalKey, StringComparison.OrdinalIgnoreCase))
+            var sleepHoldingKeys = blocking
+                .Where(r => (PowerRequestTypeHelper.ToFlag(r.Request.Category) & SystemSleepHoldMask) != 0)
+                .Select(r => r.Identity.CanonicalKey)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+            var sleepHolders = blocking
+                .Where(r => sleepHoldingKeys.Contains(r.Identity.CanonicalKey))
+                .ToList();
+            var targetList = sleepHolders.Count > 0 ? sleepHolders : blocking;
+            var first = targetList[0];
+            var flags = targetList
+                .Where(r => string.Equals(r.Identity.CanonicalKey, first.Identity.CanonicalKey, StringComparison.OrdinalIgnoreCase))
                 .Aggregate(PowerRequestTypeFlags.None, (acc, r) => acc | PowerRequestTypeHelper.ToFlag(r.Request.Category));
 
-            var screenOnly = eval.IsDisplayViolating && !eval.IsSleepViolating && flags == PowerRequestTypeFlags.Display;
             var name = first.Identity.CallerType == CallerType.Process
                 ? HeuristicAutoSleepEvaluator.FriendlyAppName(first.Identity.CanonicalName)
                 : HeuristicAutoSleepEvaluator.FriendlyRequestName(new ExternalRequestInfo(
                     first.Identity.CanonicalName, flags, false, first.Identity.CallerType, first.Identity.CanonicalKey,
                     first.Request.RawCallerName, first.Request.Reason));
 
-            var extra = blocking.Select(b => b.Identity.CanonicalKey).Distinct(StringComparer.OrdinalIgnoreCase).Count() - 1;
+            var extra = targetList.Select(b => b.Identity.CanonicalKey).Distinct(StringComparer.OrdinalIgnoreCase).Count() - 1;
             var suffix = extra > 0 ? $" (+{extra} more)" : string.Empty;
-            return (TrayStatusColor.Red, screenOnly
-                ? $"Screen kept on by {name}{suffix}"
-                : $"Sleep blocked by {name}{suffix}");
+
+            if (sleepHolders.Count > 0)
+            {
+                return (TrayStatusColor.Red, $"Holding sleep: {name}{suffix}");
+            }
+
+            if (eval.IsDisplayViolating)
+            {
+                return (TrayStatusColor.Amber, $"Screen held past timeout: {name}{suffix}");
+            }
+
+            return (TrayStatusColor.Green, $"Ready to sleep · screen kept on by {name}{suffix}");
         }
 
-        var count = eval.EvaluatedRequests.Count(r => r.Classification == RequestClassification.Ignored);
-        if (count > 0)
+        if (eval.IsSleepViolating || eval.IsDisplayViolating)
         {
-            return (TrayStatusColor.Amber, $"Ignored: {count} request{(count == 1 ? string.Empty : "s")}");
+            return (TrayStatusColor.Amber, "Idle timeout exceeded");
         }
 
         if (eval.EvaluatedRequests.Any(r => r.Classification == RequestClassification.WakeGuardHold))
@@ -673,7 +811,14 @@ public sealed class MonitoringService : IDisposable
             return (TrayStatusColor.Green, "Kept awake by WakeGuard");
         }
 
-        return (TrayStatusColor.Green, "Can sleep");
+        var overriddenCount = eval.EvaluatedRequests.Count(r =>
+            r.Classification is RequestClassification.Ignored or RequestClassification.TemporarilyOverridden);
+        if (overriddenCount > 0)
+        {
+            return (TrayStatusColor.Green, $"Ready to sleep · {overriddenCount} overridden");
+        }
+
+        return (TrayStatusColor.Green, "Ready to sleep");
     }
 
     private static string FormatPausedLine(DateTimeOffset? untilUtc) =>
@@ -689,6 +834,8 @@ public sealed class MonitoringService : IDisposable
         }
 
         _disposed = true;
+        try { _store.CloseAllOpenViolations(DateTimeOffset.UtcNow, ViolationEndReason.AppShutdown); } catch { }
+        _planSwitchDebounceTimer.Dispose();
         _cts.Cancel();
         try { _loopTask?.Wait(TimeSpan.FromSeconds(2)); } catch { }
         _cts.Dispose();

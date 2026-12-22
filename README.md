@@ -96,7 +96,7 @@ Full visibility into why your PC woke up, which device armed it, and what Window
 ## Tray and Interface
 
 - **Native Windows 11 appearance:** Crisp dark and light themes rendered on a Windows 11 Mica backdrop (`System`, `Light`, or `Dark` mode) inside fixed-size windows with scrollable tables that never jump around.
-- **Minimal idle footprint:** Built on Avalonia UI with `Win32CompositionMode.RedirectionSurface`, event-driven audio/webcam watches, adaptive tick cadence (`30 s` while active, `5 s` while away), single-snapshot process reads, and suspended UI timers while hidden in the tray.
+- **Minimal idle footprint:** Built on Avalonia UI with `Win32CompositionMode.RedirectionSurface`, event-driven audio/webcam watches, adaptive tick cadence (`1 s` while visible, `3 s`–`10 s` in the tray), single-snapshot process reads, and suspended UI timers while hidden in the tray.
 - **Start with Windows (`--tray`) & single-instance:** Registers an elevated Task Scheduler logon task starting silently in the tray; launching again activates the running window cleanly.
 - **Automatic in-app updates:** Checks GitHub Releases on your chosen schedule (`Daily`, `Weekly`, `Every two weeks`, or manual only), shows release notes, verifies SHA-256 checksums, swaps the executable or runs the silent installer in place, and restarts seamlessly.
 
@@ -145,7 +145,7 @@ dotnet test WakeGuard.sln -c Release --no-build
 To publish a standalone single-file executable:
 
 ```powershell
-dotnet publish src/WakeGuard.App/WakeGuard.App.csproj -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -p:Version=1.1.0 -o publish/win-x64
+dotnet publish src/WakeGuard.App/WakeGuard.App.csproj -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -p:Version=1.2.0 -o publish/win-x64
 ```
 
 Outputs a standalone `WakeGuard.App.exe` to `publish/win-x64/`.
@@ -154,7 +154,7 @@ Outputs a standalone `WakeGuard.App.exe` to `publish/win-x64/`.
 
 ## Privacy
 
-WakeGuard collects no personal data, has no analytics, and runs with zero telemetry. Settings, blocker history, and the audit Change Log stay locally in `%ProgramData%\WakeGuard\wakeguard.db`, per-user learned profiles stay in `%LocalAppData%\WakeGuard\Profiles\<SID>\learned-profile.json`, and the optional decision log (off by default) stays locally in `%ProgramData%\WakeGuard\decision-log`.
+WakeGuard collects no personal data, has no analytics, and runs with zero telemetry. Settings, blocker history, and the audit Change Log stay locally in `%ProgramData%\WakeGuard\wakeguard.db`, per-user learned profiles stay in `%ProgramData%\WakeGuard\Profiles\<SID>\learned-profile.json` (with automatic `%LocalAppData%` fallback when `%ProgramData%` is read-only), and the optional decision log (off by default) stays locally in `%ProgramData%\WakeGuard\decision-log`.
 
 Network requests are made **only** for optional GitHub update checks and downloads (weekly by default; set to **Never** under **Settings › Updates** to run 100% offline):
 

@@ -62,7 +62,7 @@ internal sealed partial class StreamingHostSampler
         }
         if (nowUtc >= _nextScanUtc || nowUtc <= _rescanUntilUtc)
         {
-            ScanForHosts();
+            ScanForHosts(nowUtc);
             _nextScanUtc = nowUtc + ScanEvery;
         }
 
@@ -101,45 +101,72 @@ internal sealed partial class StreamingHostSampler
         _activeHost = _detector.Update(rates, nowUtc, connected);
     }
 
-    private void ScanForHosts()
+    private void ScanForHosts(DateTimeOffset nowUtc)
     {
-        foreach (var p in Process.GetProcesses())
+        IEnumerable<(int Pid, string Name)> candidates;
+        List<Process>? ownedProcesses = null;
+        if (ProcessSnapshot.TryReadCached(nowUtc, out var cached, out _))
         {
-            try
+            candidates = cached
+                .Where(kv => kv.Key > 4 && !string.IsNullOrWhiteSpace(kv.Value.Name))
+                .Select(kv => (kv.Key, kv.Value.Name));
+        }
+        else
+        {
+            ownedProcesses = Process.GetProcesses().ToList();
+            var list = new List<(int Pid, string Name)>(ownedProcesses.Count);
+            foreach (var p in ownedProcesses)
             {
-                var name = p.ProcessName;
-                if (_hosts.ContainsKey(p.Id) || !StreamingHostDetector.KnownHosts.TryGetValue(name, out var display))
-                {
-                    continue;
-                }
-                var handle = OpenProcess(ProcessQueryLimitedInformation, false, (uint)p.Id);
-                if (handle.IsInvalid)
-                {
-                    handle.Dispose();
-                    continue;
-                }
-                // Holding the handle pins the process id; make sure it's still the host found by name
-                var exePath = ImagePathOf(handle);
-                if (exePath is null || !string.Equals(Path.GetFileNameWithoutExtension(exePath), name, StringComparison.OrdinalIgnoreCase))
-                {
-                    handle.Dispose();
-                    continue;
-                }
-                var format = StreamingHostLogMonitor.LogFormatOf(display);
-                _hosts[p.Id] = new HostProcess(p.Id, display, handle)
-                {
-                    ExePath = exePath,
-                    StartedUtc = StartTimeOf(handle),
-                    Log = format is { } f ? new StreamingHostLogMonitor(f) : null
-                };
+                try { list.Add((p.Id, p.ProcessName)); } catch { }
             }
-            catch
+            candidates = list;
+        }
+
+        try
+        {
+            foreach (var (pid, name) in candidates)
             {
-                // Exited or protected
+                try
+                {
+                    if (_hosts.ContainsKey(pid) || !StreamingHostDetector.KnownHosts.TryGetValue(name, out var display))
+                    {
+                        continue;
+                    }
+                    var handle = OpenProcess(ProcessQueryLimitedInformation, false, (uint)pid);
+                    if (handle.IsInvalid)
+                    {
+                        handle.Dispose();
+                        continue;
+                    }
+                    // Holding the handle pins the process id; make sure it's still the host found by name
+                    var exePath = ImagePathOf(handle);
+                    if (exePath is null || !string.Equals(Path.GetFileNameWithoutExtension(exePath), name, StringComparison.OrdinalIgnoreCase))
+                    {
+                        handle.Dispose();
+                        continue;
+                    }
+                    var format = StreamingHostLogMonitor.LogFormatOf(display);
+                    _hosts[pid] = new HostProcess(pid, display, handle)
+                    {
+                        ExePath = exePath,
+                        StartedUtc = StartTimeOf(handle),
+                        Log = format is { } f ? new StreamingHostLogMonitor(f) : null
+                    };
+                }
+                catch
+                {
+                    // Exited or protected
+                }
             }
-            finally
+        }
+        finally
+        {
+            if (ownedProcesses is not null)
             {
-                p.Dispose();
+                foreach (var p in ownedProcesses)
+                {
+                    try { p.Dispose(); } catch { }
+                }
             }
         }
     }

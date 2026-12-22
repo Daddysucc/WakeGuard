@@ -571,6 +571,31 @@ public sealed class OverrideManagementService
             .ToList();
     }
 
+    public static string ResolveTargetRawName(CallerType callerType, string canonicalName, string? rawCallerName)
+    {
+        if (callerType == CallerType.Driver)
+        {
+            return !string.IsNullOrWhiteSpace(rawCallerName)
+                ? rawCallerName.Trim()
+                : (canonicalName ?? string.Empty).Trim();
+        }
+
+        if (callerType == CallerType.Process)
+        {
+            var candidate = !string.IsNullOrWhiteSpace(canonicalName) ? canonicalName.Trim() : (rawCallerName?.Trim() ?? string.Empty);
+            var fileName = Path.GetFileName(candidate);
+            if (!string.IsNullOrWhiteSpace(fileName))
+            {
+                return fileName;
+            }
+            return !string.IsNullOrWhiteSpace(rawCallerName) ? Path.GetFileName(rawCallerName.Trim()) : string.Empty;
+        }
+
+        return !string.IsNullOrWhiteSpace(canonicalName)
+            ? canonicalName.Trim()
+            : (rawCallerName?.Trim() ?? string.Empty);
+    }
+
     private static string ResolveTargetRawName(RequestEntity entity, string? specificDriverRawName)
     {
         if (entity.CallerType != CallerType.Driver)

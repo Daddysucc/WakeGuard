@@ -56,7 +56,7 @@ internal sealed partial class RequestOwnerActivitySampler(IoAttribution attribut
             }
             else
             {
-                pidsByImage ??= SnapshotPidsByImageName();
+                pidsByImage ??= SnapshotPidsByImageName(nowUtc);
                 pids = pidsByImage.TryGetValue(owner.ImageName!, out var found) ? found : [];
             }
 
@@ -122,9 +122,26 @@ internal sealed partial class RequestOwnerActivitySampler(IoAttribution attribut
         return result;
     }
 
-    private static Dictionary<string, List<int>> SnapshotPidsByImageName()
+    private static Dictionary<string, List<int>> SnapshotPidsByImageName(DateTimeOffset nowUtc)
     {
         var map = new Dictionary<string, List<int>>(StringComparer.OrdinalIgnoreCase);
+        if (ProcessSnapshot.TryReadCached(nowUtc, out var cached, out _))
+        {
+            foreach (var (pid, counters) in cached)
+            {
+                if (pid <= 4 || string.IsNullOrWhiteSpace(counters.Name))
+                {
+                    continue;
+                }
+                if (!map.TryGetValue(counters.Name, out var list))
+                {
+                    map[counters.Name] = list = [];
+                }
+                list.Add(pid);
+            }
+            return map;
+        }
+
         foreach (var p in Process.GetProcesses())
         {
             try

@@ -34,6 +34,7 @@ public sealed class DayTimelineService
 
         var snapshots = _store.GetPollSnapshotsInRange(startUtc, endUtc);
         var violations = _store.GetViolationsInRange(startUtc, endUtc);
+        var powerActions = _store.GetChangeLogInRange(startUtc.AddHours(-24), endUtc, ChangeActionType.PowerActionExecuted);
 
         IReadOnlyList<NormalizedSystemEvent> events = [];
         string? eventLogWarning = null;
@@ -50,7 +51,7 @@ public sealed class DayTimelineService
             eventLogWarning = $"Windows Event Log query failed (showing SQLite history only): {ex.Message}";
         }
 
-        return BuildTimeline(localDate, tz, snapshots, violations, events, DateTimeOffset.UtcNow, eventLogWarning);
+        return BuildTimeline(localDate, tz, snapshots, violations, events, DateTimeOffset.UtcNow, eventLogWarning, powerActions);
     }
 
     public static (DateTimeOffset StartUtc, DateTimeOffset EndUtc) GetLocalDayUtcBounds(DateOnly localDate, TimeZoneInfo tz)
@@ -58,9 +59,33 @@ public sealed class DayTimelineService
         var localStart = localDate.ToDateTime(TimeOnly.MinValue, DateTimeKind.Unspecified);
         var localEnd = localDate.AddDays(1).ToDateTime(TimeOnly.MinValue, DateTimeKind.Unspecified);
 
-        var startUtc = new DateTimeOffset(TimeZoneInfo.ConvertTimeToUtc(localStart, tz), TimeSpan.Zero);
-        var endUtc = new DateTimeOffset(TimeZoneInfo.ConvertTimeToUtc(localEnd, tz), TimeSpan.Zero);
-        return (startUtc, endUtc);
+        return (ConvertLocalWallTimeToUtc(localStart, tz), ConvertLocalWallTimeToUtc(localEnd, tz));
+    }
+
+    private static DateTimeOffset ConvertLocalWallTimeToUtc(DateTime localUnspecified, TimeZoneInfo tz)
+    {
+        var unspecified = DateTime.SpecifyKind(localUnspecified, DateTimeKind.Unspecified);
+        if (tz.IsInvalidTime(unspecified))
+        {
+            var probe = unspecified;
+            for (var step = 0; step < 16 && tz.IsInvalidTime(probe); step++)
+            {
+                probe = probe.AddMinutes(15);
+            }
+            if (!tz.IsInvalidTime(probe))
+            {
+                return new DateTimeOffset(TimeZoneInfo.ConvertTimeToUtc(probe, tz), TimeSpan.Zero);
+            }
+            return new DateTimeOffset(unspecified, tz.GetUtcOffset(unspecified)).ToUniversalTime();
+        }
+
+        if (tz.IsAmbiguousTime(unspecified))
+        {
+            var earlierOffset = tz.GetAmbiguousTimeOffsets(unspecified).Max();
+            return new DateTimeOffset(unspecified, earlierOffset).ToUniversalTime();
+        }
+
+        return new DateTimeOffset(TimeZoneInfo.ConvertTimeToUtc(unspecified, tz), TimeSpan.Zero);
     }
 
     public static DayTimelineResult BuildTimeline(
@@ -70,112 +95,16 @@ public sealed class DayTimelineService
         IReadOnlyList<SleepViolation> violations,
         IReadOnlyList<NormalizedSystemEvent> events,
         DateTimeOffset nowUtc,
-        string? eventLogWarning = null)
+        string? eventLogWarning = null,
+        IReadOnlyList<ChangeLogEntry>? powerActions = null)
     {
         var (dayStartUtc, dayEndUtc) = GetLocalDayUtcBounds(localDate, tz);
         var plainEntries = new List<TimelineEntry>();
         var rawEntries = new List<TimelineEntry>();
         var barSegments = new List<TimelineBarSegment>();
 
-        // 1. Violations (shared by Plain View and Technical View)
-        var collapsedViolations = CollapseContiguousViolations(violations, nowUtc);
-        var violIdx = 0;
-        foreach (var span in collapsedViolations)
-        {
-            violIdx++;
-            var key = $"viol:{violIdx}:{span.StartedUtc.UtcTicks}";
-            var category = span.ViolationType is ViolationType.DisplayBlocked or ViolationType.DisplayFailedNoRequest
-                ? TimelineCategory.DisplayBlocked
-                : TimelineCategory.SleepBlocked;
-
-            var effectiveEnd = span.EndedUtc ?? (nowUtc < dayEndUtc ? nowUtc : dayEndUtc);
-            var clampedStart = span.StartedUtc < dayStartUtc ? dayStartUtc : span.StartedUtc;
-            var clampedEnd = effectiveEnd > dayEndUtc ? dayEndUtc : effectiveEnd;
-            var duration = clampedEnd > clampedStart ? clampedEnd - clampedStart : span.Duration;
-
-            var startLocal = TimeZoneInfo.ConvertTime(clampedStart, tz);
-            var endLocal = TimeZoneInfo.ConvertTime(clampedEnd, tz);
-            var durLabel = FormatCompactDuration(duration);
-
-            var primaryCulprit = span.Culprits.FirstOrDefault();
-            var culpritNames = string.Join(", ", span.Culprits
-                .Select(c => c.CanonicalName)
-                .Where(n => !string.IsNullOrWhiteSpace(n))
-                .Distinct(StringComparer.OrdinalIgnoreCase));
-            var requestTypes = primaryCulprit is not null
-                ? PowerRequestTypeHelper.FormatFlags(span.Culprits
-                    .Aggregate(PowerRequestTypeFlags.None, (acc, c) => acc | c.RequestTypes))
-                    .Replace(",", ", ")
-                : null;
-            var audioSummary = span.Culprits
-                .Select(c => c.AudioSessionsSummary)
-                .FirstOrDefault(s => !string.IsNullOrWhiteSpace(s));
-            var reasonText = span.Culprits
-                .Select(c => c.Reason)
-                .FirstOrDefault(r => !string.IsNullOrWhiteSpace(r));
-
-            var (title, headline) = BuildViolationHeadline(
-                span.ViolationType,
-                startLocal,
-                endLocal,
-                durLabel,
-                culpritNames,
-                requestTypes,
-                audioSummary,
-                span.EndedUtc is null);
-
-            var detailsParts = new List<string>
-            {
-                $"Plan: {span.ActivePlanName} (timeout {span.ConfiguredTimeoutSec / 60}m)",
-                $"Max idle: {FormatCompactDuration(TimeSpan.FromSeconds(span.MaxIdleSec))}"
-            };
-            if (!string.IsNullOrWhiteSpace(reasonText))
-            {
-                detailsParts.Add($"Reason: {reasonText}");
-            }
-            if (span.EndReason is { } endReason)
-            {
-                detailsParts.Add($"Ended: {endReason}");
-            }
-
-            var techDetails = BuildViolationTechnicalDetails(span, clampedStart, clampedEnd, tz);
-            var entry = new TimelineEntry(
-                clampedStart,
-                clampedEnd,
-                category,
-                title,
-                headline,
-                string.Join(" · ", detailsParts),
-                duration,
-                primaryCulprit?.EntityId,
-                string.IsNullOrWhiteSpace(culpritNames) ? null : culpritNames,
-                requestTypes,
-                audioSummary,
-                "WakeGuard Violation",
-                EventId: null,
-                TechnicalDetails: techDetails,
-                EntryKey: key);
-
-            plainEntries.Add(entry);
-            rawEntries.Add(entry);
-
-            if (clampedEnd > clampedStart)
-            {
-                barSegments.Add(new TimelineBarSegment(
-                    ToDayHour(clampedStart, dayStartUtc, dayEndUtc),
-                    ToDayHour(clampedEnd, dayStartUtc, dayEndUtc),
-                    IsMarker: false,
-                    category,
-                    category == TimelineCategory.DisplayBlocked ? "DisplayBlocked" : "SleepBlocked",
-                    headline,
-                    LinkedEntryKey: key));
-            }
-        }
-
-        // 2. Display-off spans and state transitions from poll_snapshots
-        BuildSnapshotTransitions(snapshots, dayStartUtc, dayEndUtc, tz, plainEntries, rawEntries, barSegments);
-
-        // 3. Raw Event Log entries for Technical View + authoritative S3 / Powered-Off / Plan-Flap processing
+        // 1. Raw Event Log entries for Technical View + authoritative S3 / S0ix / PowerAction / Powered-Off spans first
+        //    so violations and DisplayOff spans can be cleanly clipped against sleep and powered-off boundaries.
         var orderedEvents = events.OrderBy(e => e.TimestampUtc).ToList();
         for (var i = 0; i < orderedEvents.Count; i++)
         {
@@ -199,7 +128,118 @@ public sealed class DayTimelineService
                 EntryKey: rawKey));
         }
 
-        BuildPlainEventEntriesAndBar(orderedEvents, dayStartUtc, dayEndUtc, nowUtc, tz, plainEntries, barSegments);
+        var offlineOrSleepSpans = BuildPlainEventEntriesAndBar(
+            orderedEvents,
+            powerActions ?? [],
+            dayStartUtc,
+            dayEndUtc,
+            nowUtc,
+            tz,
+            plainEntries,
+            barSegments);
+
+        // 2. Violations (shared by Plain View and Technical View), clipped against sleep / powered-off spans
+        var collapsedViolations = CollapseContiguousViolations(violations, nowUtc);
+        var violIdx = 0;
+        foreach (var span in collapsedViolations)
+        {
+            var category = span.ViolationType is ViolationType.DisplayBlocked or ViolationType.DisplayFailedNoRequest
+                ? TimelineCategory.DisplayBlocked
+                : TimelineCategory.SleepBlocked;
+
+            var effectiveEnd = span.EndedUtc ?? (nowUtc < dayEndUtc ? nowUtc : dayEndUtc);
+            var outerStart = span.StartedUtc < dayStartUtc ? dayStartUtc : span.StartedUtc;
+            var outerEnd = effectiveEnd > dayEndUtc ? dayEndUtc : effectiveEnd;
+            var clippedSpans = outerEnd > outerStart
+                ? SubtractIntervals(outerStart, outerEnd, offlineOrSleepSpans)
+                : [];
+
+            var primaryCulprit = span.Culprits.FirstOrDefault();
+            var culpritNames = string.Join(", ", span.Culprits
+                .Select(c => c.CanonicalName)
+                .Where(n => !string.IsNullOrWhiteSpace(n))
+                .Distinct(StringComparer.OrdinalIgnoreCase));
+            var requestTypes = primaryCulprit is not null
+                ? PowerRequestTypeHelper.FormatFlags(span.Culprits
+                    .Aggregate(PowerRequestTypeFlags.None, (acc, c) => acc | c.RequestTypes))
+                    .Replace(",", ", ")
+                : null;
+            var audioSummary = span.Culprits
+                .Select(c => c.AudioSessionsSummary)
+                .FirstOrDefault(s => !string.IsNullOrWhiteSpace(s));
+            var reasonText = span.Culprits
+                .Select(c => c.Reason)
+                .FirstOrDefault(r => !string.IsNullOrWhiteSpace(r));
+
+            foreach (var (clampedStart, clampedEnd) in clippedSpans)
+            {
+                violIdx++;
+                var key = $"viol:{violIdx}:{clampedStart.UtcTicks}";
+                var duration = clampedEnd - clampedStart;
+
+                var startLocal = TimeZoneInfo.ConvertTime(clampedStart, tz);
+                var endLocal = TimeZoneInfo.ConvertTime(clampedEnd, tz);
+                var durLabel = FormatCompactDuration(duration);
+
+                var isStillOngoing = span.EndedUtc is null && clampedEnd == outerEnd;
+                var (title, headline) = BuildViolationHeadline(
+                    span.ViolationType,
+                    startLocal,
+                    endLocal,
+                    durLabel,
+                    culpritNames,
+                    requestTypes,
+                    audioSummary,
+                    isStillOngoing);
+
+                var detailsParts = new List<string>
+                {
+                    $"Plan: {span.ActivePlanName} (timeout {span.ConfiguredTimeoutSec / 60}m)",
+                    $"Max idle: {FormatCompactDuration(TimeSpan.FromSeconds(span.MaxIdleSec))}"
+                };
+                if (!string.IsNullOrWhiteSpace(reasonText))
+                {
+                    detailsParts.Add($"Reason: {reasonText}");
+                }
+                if (span.EndReason is { } endReason)
+                {
+                    detailsParts.Add($"Ended: {FormatEndReason(endReason)}");
+                }
+
+                var techDetails = BuildViolationTechnicalDetails(span, clampedStart, clampedEnd, tz);
+                var entry = new TimelineEntry(
+                    clampedStart,
+                    clampedEnd,
+                    category,
+                    title,
+                    headline,
+                    string.Join(" · ", detailsParts),
+                    duration,
+                    primaryCulprit?.EntityId,
+                    string.IsNullOrWhiteSpace(culpritNames) ? null : culpritNames,
+                    requestTypes,
+                    audioSummary,
+                    "WakeGuard Violation",
+                    EventId: null,
+                    TechnicalDetails: techDetails,
+                    EntryKey: key);
+
+                plainEntries.Add(entry);
+                rawEntries.Add(entry);
+
+                barSegments.Add(new TimelineBarSegment(
+                    ToDayHour(clampedStart, dayStartUtc, dayEndUtc),
+                    ToDayHour(clampedEnd, dayStartUtc, dayEndUtc),
+                    IsMarker: false,
+                    category,
+                    category == TimelineCategory.DisplayBlocked ? "DisplayBlocked" : "SleepBlocked",
+                    headline,
+                    LinkedEntryKey: key));
+            }
+        }
+
+        // 3. Display-off spans and state transitions from poll_snapshots, clipped against sleep / powered-off spans
+        BuildSnapshotTransitions(snapshots, dayStartUtc, dayEndUtc, tz, offlineOrSleepSpans, plainEntries, rawEntries, barSegments);
 
         var sortedPlain = plainEntries.OrderBy(e => e.StartUtc).ThenBy(e => e.Category).ToList();
         var sortedRaw = rawEntries.OrderBy(e => e.StartUtc).ThenBy(e => e.Category).ToList();
@@ -207,8 +247,9 @@ public sealed class DayTimelineService
         return new DayTimelineResult(localDate, sortedPlain, barSegments, eventLogWarning, sortedRaw);
     }
 
-    private static void BuildPlainEventEntriesAndBar(
+    private static List<(DateTimeOffset StartUtc, DateTimeOffset EndUtc)> BuildPlainEventEntriesAndBar(
         IReadOnlyList<NormalizedSystemEvent> orderedEvents,
+        IReadOnlyList<ChangeLogEntry> powerActions,
         DateTimeOffset dayStartUtc,
         DateTimeOffset dayEndUtc,
         DateTimeOffset nowUtc,
@@ -217,6 +258,7 @@ public sealed class DayTimelineService
         List<TimelineBarSegment> barSegments)
     {
         var consumedIndices = new HashSet<int>();
+        var offlineOrSleepSpans = new List<(DateTimeOffset StartUtc, DateTimeOffset EndUtc)>();
 
         // A. Match Power-Troubleshooter 1 (authoritative S3 SleepTime -> WakeTime) with KP 42 and KP 107
         var sleepMergeIdx = 0;
@@ -297,9 +339,80 @@ public sealed class DayTimelineService
                 "Sleep",
                 tooltip,
                 LinkedEntryKey: key));
+            offlineOrSleepSpans.Add((clampedStart, clampedEnd));
         }
 
-        // Fallback: unpaired KP 42 -> KP 107 where PT 1 was absent and KP 107 is genuinely later (> 10s)
+        // A2. Modern Standby (S0ix): KP 506 -> KP 507
+        for (var i = 0; i < orderedEvents.Count; i++)
+        {
+            if (consumedIndices.Contains(i)) continue;
+            var ev = orderedEvents[i];
+            if (ev.ProviderName != SystemEventParser.ProviderKernelPower || ev.EventId != 506) continue;
+
+            for (var j = i + 1; j < orderedEvents.Count; j++)
+            {
+                if (consumedIndices.Contains(j)) continue;
+                var next = orderedEvents[j];
+                if (next.ProviderName == SystemEventParser.ProviderKernelGeneral && next.EventId is 12 or 13)
+                {
+                    break;
+                }
+                if (next.ProviderName == SystemEventParser.ProviderKernelPower && next.EventId == 506)
+                {
+                    break;
+                }
+                if (next.ProviderName == SystemEventParser.ProviderKernelPower
+                    && next.EventId == 507
+                    && (next.TimestampUtc - ev.TimestampUtc) > TimeSpan.FromSeconds(5))
+                {
+                    consumedIndices.Add(i);
+                    consumedIndices.Add(j);
+
+                    var clampedStart = ev.TimestampUtc < dayStartUtc ? dayStartUtc : ev.TimestampUtc;
+                    var clampedEnd = next.TimestampUtc > dayEndUtc ? dayEndUtc : next.TimestampUtc;
+                    if (clampedEnd <= clampedStart)
+                    {
+                        break;
+                    }
+
+                    sleepMergeIdx++;
+                    var key = $"s0ix:{sleepMergeIdx}:{clampedStart.UtcTicks}";
+                    var dur = next.TimestampUtc - ev.TimestampUtc;
+                    var durLabel = FormatCompactDuration(dur);
+                    var wakeReason = next.WakeSource ?? "Modern Standby wake";
+                    var startLocal = TimeZoneInfo.ConvertTime(clampedStart, tz);
+                    var endLocal = TimeZoneInfo.ConvertTime(clampedEnd, tz);
+                    var tooltip = $"Modern Standby {startLocal:HH:mm} → {endLocal:HH:mm} ({durLabel}) · {wakeReason}";
+
+                    plainEntries.Add(new TimelineEntry(
+                        clampedStart,
+                        clampedEnd,
+                        TimelineCategory.SleepResume,
+                        $"Slept {durLabel}",
+                        $"Slept {durLabel}",
+                        $"Modern Standby (S0ix) · Woken by {wakeReason}",
+                        dur,
+                        null, null, null, null,
+                        "Modern Standby",
+                        506,
+                        TechnicalDetails: FormatGroupedEventsTechnicalDetails("Modern Standby (S0ix) Span (KP 506 → KP 507)", [ev, next], tz),
+                        EntryKey: key));
+
+                    barSegments.Add(new TimelineBarSegment(
+                        ToDayHour(clampedStart, dayStartUtc, dayEndUtc),
+                        ToDayHour(clampedEnd, dayStartUtc, dayEndUtc),
+                        IsMarker: false,
+                        TimelineCategory.SleepResume,
+                        "Sleep",
+                        tooltip,
+                        LinkedEntryKey: key));
+                    offlineOrSleepSpans.Add((clampedStart, clampedEnd));
+                    break;
+                }
+            }
+        }
+
+        // A3. Fallback: unpaired KP 42 -> KP 107 where PT 1 was absent and KP 107 is genuinely later (> 10s)
         for (var i = 0; i < orderedEvents.Count; i++)
         {
             if (consumedIndices.Contains(i)) continue;
@@ -344,13 +457,129 @@ public sealed class DayTimelineService
                         "Sleep",
                         $"Asleep {TimeZoneInfo.ConvertTime(ev.TimestampUtc, tz):HH:mm} → {TimeZoneInfo.ConvertTime(next.TimestampUtc, tz):HH:mm} ({durLabel})",
                         LinkedEntryKey: key));
+                    var cs = ev.TimestampUtc < dayStartUtc ? dayStartUtc : ev.TimestampUtc;
+                    var ce = next.TimestampUtc > dayEndUtc ? dayEndUtc : next.TimestampUtc;
+                    if (ce > cs) offlineOrSleepSpans.Add((cs, ce));
                     break;
                 }
             }
         }
 
+        // A4. Pair WakeGuard PowerActionExecuted (Sleep/Hibernate) and unconsumed KP 42/506 with cold boot (KG 12) or wake.
+        var sleepPowerActions = powerActions
+            .Where(IsSleepOrHibernateAction)
+            .OrderBy(a => a.TimestampUtc)
+            .ToList();
+
+        foreach (var act in sleepPowerActions)
+        {
+            if (IsCoveredBySpan(offlineOrSleepSpans, act.TimestampUtc, TimeSpan.FromMinutes(2)))
+            {
+                continue;
+            }
+
+            var wakeIdx = FindNextWakeOrBootIndex(orderedEvents, act.TimestampUtc);
+            if (wakeIdx < 0)
+            {
+                continue;
+            }
+
+            var wakeEv = orderedEvents[wakeIdx];
+            var clampedStart = act.TimestampUtc < dayStartUtc ? dayStartUtc : act.TimestampUtc;
+            var clampedEnd = wakeEv.TimestampUtc > dayEndUtc ? dayEndUtc : wakeEv.TimestampUtc;
+            if (clampedEnd <= clampedStart)
+            {
+                continue;
+            }
+
+            sleepMergeIdx++;
+            var key = $"sleep-act:{sleepMergeIdx}:{clampedStart.UtcTicks}";
+            var dur = wakeEv.TimestampUtc - act.TimestampUtc;
+            var durLabel = FormatCompactDuration(dur);
+            var isColdBoot = wakeEv.ProviderName == SystemEventParser.ProviderKernelGeneral && wakeEv.EventId == 12;
+            var endDesc = isColdBoot ? "Cold boot" : "Resumed";
+            var startLocal = TimeZoneInfo.ConvertTime(clampedStart, tz);
+            var endLocal = TimeZoneInfo.ConvertTime(clampedEnd, tz);
+            var tooltip = $"Asleep/Off {startLocal:HH:mm} → {endLocal:HH:mm} ({durLabel}) · {act.TargetDescription} → {endDesc}";
+
+            plainEntries.Add(new TimelineEntry(
+                clampedStart,
+                clampedEnd,
+                TimelineCategory.SleepResume,
+                $"Slept {durLabel}",
+                $"Slept {durLabel}",
+                $"{act.TargetDescription} · {endDesc}",
+                dur,
+                null, null, null, null,
+                "WakeGuard Action",
+                EventId: null,
+                TechnicalDetails: $"Action: {act.TargetDescription} ({act.NewValue})\nStart (UTC): {act.TimestampUtc.ToUniversalTime():O}\nEnd Event: {ShortProvider(wakeEv.ProviderName)} {wakeEv.EventId}\nEnd (UTC): {wakeEv.TimestampUtc.ToUniversalTime():O}",
+                EntryKey: key));
+
+            barSegments.Add(new TimelineBarSegment(
+                ToDayHour(clampedStart, dayStartUtc, dayEndUtc),
+                ToDayHour(clampedEnd, dayStartUtc, dayEndUtc),
+                IsMarker: false,
+                TimelineCategory.SleepResume,
+                "Sleep",
+                tooltip,
+                LinkedEntryKey: key));
+            offlineOrSleepSpans.Add((clampedStart, clampedEnd));
+        }
+
+        for (var i = 0; i < orderedEvents.Count; i++)
+        {
+            if (consumedIndices.Contains(i)) continue;
+            var ev = orderedEvents[i];
+            if (ev.ProviderName != SystemEventParser.ProviderKernelPower || ev.EventId is not (42 or 506)) continue;
+            if (IsCoveredBySpan(offlineOrSleepSpans, ev.TimestampUtc, TimeSpan.FromMinutes(2))) continue;
+
+            var wakeIdx = FindNextWakeOrBootIndex(orderedEvents, ev.TimestampUtc);
+            if (wakeIdx < 0) continue;
+            var wakeEv = orderedEvents[wakeIdx];
+            if ((wakeEv.TimestampUtc - ev.TimestampUtc) <= TimeSpan.FromSeconds(10)) continue;
+
+            consumedIndices.Add(i);
+            var clampedStart = ev.TimestampUtc < dayStartUtc ? dayStartUtc : ev.TimestampUtc;
+            var clampedEnd = wakeEv.TimestampUtc > dayEndUtc ? dayEndUtc : wakeEv.TimestampUtc;
+            if (clampedEnd <= clampedStart) continue;
+
+            sleepMergeIdx++;
+            var key = $"sleep-boot:{sleepMergeIdx}:{clampedStart.UtcTicks}";
+            var dur = wakeEv.TimestampUtc - ev.TimestampUtc;
+            var durLabel = FormatCompactDuration(dur);
+            var isColdBoot = wakeEv.ProviderName == SystemEventParser.ProviderKernelGeneral && wakeEv.EventId == 12;
+            var endDesc = isColdBoot ? "Cold boot" : "Resumed";
+            var startLocal = TimeZoneInfo.ConvertTime(clampedStart, tz);
+            var endLocal = TimeZoneInfo.ConvertTime(clampedEnd, tz);
+
+            plainEntries.Add(new TimelineEntry(
+                clampedStart,
+                clampedEnd,
+                TimelineCategory.SleepResume,
+                $"Slept {durLabel}",
+                $"Slept {durLabel}",
+                $"{ev.Summary} · {endDesc}",
+                dur,
+                null, null, null, null,
+                ShortProvider(ev.ProviderName),
+                ev.EventId,
+                TechnicalDetails: FormatGroupedEventsTechnicalDetails($"Sleep/Standby to {endDesc}", [ev, wakeEv], tz),
+                EntryKey: key));
+
+            barSegments.Add(new TimelineBarSegment(
+                ToDayHour(clampedStart, dayStartUtc, dayEndUtc),
+                ToDayHour(clampedEnd, dayStartUtc, dayEndUtc),
+                IsMarker: false,
+                TimelineCategory.SleepResume,
+                "Sleep",
+                $"Asleep {startLocal:HH:mm} → {endLocal:HH:mm} ({durLabel}) · {endDesc}",
+                LinkedEntryKey: key));
+            offlineOrSleepSpans.Add((clampedStart, clampedEnd));
+        }
+
         // B. Powered Off spans: Kernel-General 13 (shutdown) -> Kernel-General 12 (boot)
-        BuildPoweredOffBarSegments(orderedEvents, dayStartUtc, dayEndUtc, nowUtc, tz, barSegments);
+        BuildPoweredOffBarSegments(orderedEvents, dayStartUtc, dayEndUtc, nowUtc, tz, barSegments, offlineOrSleepSpans);
 
         // C. Group rapid UserModePowerService 12 plan switches (3+ switches within <= 2m gaps)
         var planFlapGroups = DetectPlanFlappingGroups(orderedEvents, consumedIndices);
@@ -453,6 +682,122 @@ public sealed class DayTimelineService
                     LinkedEntryKey: key));
             }
         }
+        return offlineOrSleepSpans;
+    }
+
+    private static bool IsSleepOrHibernateAction(ChangeLogEntry entry)
+    {
+        if (!entry.Succeeded || entry.ActionType != ChangeActionType.PowerActionExecuted)
+        {
+            return false;
+        }
+
+        var val = entry.NewValue ?? string.Empty;
+        return string.Equals(val, nameof(PowerCompletionAction.Sleep), StringComparison.OrdinalIgnoreCase)
+               || string.Equals(val, nameof(PowerCompletionAction.Hibernate), StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static int FindNextWakeOrBootIndex(IReadOnlyList<NormalizedSystemEvent> orderedEvents, DateTimeOffset afterUtc)
+    {
+        for (var i = 0; i < orderedEvents.Count; i++)
+        {
+            var ev = orderedEvents[i];
+            if (ev.TimestampUtc <= afterUtc)
+            {
+                continue;
+            }
+            if (ev.ProviderName == SystemEventParser.ProviderKernelGeneral && ev.EventId == 13)
+            {
+                return -1;
+            }
+            if ((ev.ProviderName == SystemEventParser.ProviderKernelGeneral && ev.EventId == 12)
+                || (ev.ProviderName == SystemEventParser.ProviderKernelPower && ev.EventId is 107 or 507)
+                || (ev.ProviderName == SystemEventParser.ProviderPowerTroubleshooter && ev.EventId == 1))
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+
+    private static bool IsCoveredBySpan(
+        IReadOnlyList<(DateTimeOffset StartUtc, DateTimeOffset EndUtc)> spans,
+        DateTimeOffset ts,
+        TimeSpan tolerance)
+    {
+        foreach (var (s, e) in spans)
+        {
+            if (ts >= s - tolerance && ts <= e + tolerance)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool HasOverlap(
+        IReadOnlyList<(DateTimeOffset StartUtc, DateTimeOffset EndUtc)> spans,
+        DateTimeOffset startUtc,
+        DateTimeOffset endUtc)
+    {
+        foreach (var (s, e) in spans)
+        {
+            if (s < endUtc && e > startUtc)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static List<(DateTimeOffset StartUtc, DateTimeOffset EndUtc)> SubtractIntervals(
+        DateTimeOffset startUtc,
+        DateTimeOffset endUtc,
+        IReadOnlyList<(DateTimeOffset StartUtc, DateTimeOffset EndUtc)> exclusions)
+    {
+        if (endUtc <= startUtc)
+        {
+            return [];
+        }
+
+        var relevant = exclusions
+            .Where(x => x.EndUtc > startUtc && x.StartUtc < endUtc)
+            .OrderBy(x => x.StartUtc)
+            .ToList();
+        if (relevant.Count == 0)
+        {
+            return [(startUtc, endUtc)];
+        }
+
+        var result = new List<(DateTimeOffset, DateTimeOffset)>();
+        var cursor = startUtc;
+        foreach (var (exStart, exEnd) in relevant)
+        {
+            if (exStart > cursor)
+            {
+                var pieceEnd = exStart < endUtc ? exStart : endUtc;
+                if ((pieceEnd - cursor) >= TimeSpan.FromSeconds(5))
+                {
+                    result.Add((cursor, pieceEnd));
+                }
+            }
+            if (exEnd > cursor)
+            {
+                cursor = exEnd;
+            }
+            if (cursor >= endUtc)
+            {
+                break;
+            }
+        }
+
+        if (cursor < endUtc && (endUtc - cursor) >= TimeSpan.FromSeconds(5))
+        {
+            result.Add((cursor, endUtc));
+        }
+
+        return result;
     }
 
     private static void BuildPoweredOffBarSegments(
@@ -461,7 +806,8 @@ public sealed class DayTimelineService
         DateTimeOffset dayEndUtc,
         DateTimeOffset nowUtc,
         TimeZoneInfo tz,
-        List<TimelineBarSegment> barSegments)
+        List<TimelineBarSegment> barSegments,
+        List<(DateTimeOffset StartUtc, DateTimeOffset EndUtc)> offlineOrSleepSpans)
     {
         var bootShutdownEvents = orderedEvents
             .Select((ev, idx) => (ev, idx))
@@ -476,10 +822,13 @@ public sealed class DayTimelineService
         DateTimeOffset? offStart = null;
         string? offStartKey = null;
 
-        // If the very first KG 12/13 event of the day is a boot (KG 12) and no earlier events preceded it,
-        // the PC was powered off from 00:00 until boot.
+        // If the very first KG 12/13 event of the day is a boot (KG 12) and no substantive events preceded it
+        // (ignoring early-boot bursts logged within 60s before KG 12), the PC was powered off from 00:00 until boot.
         var first = bootShutdownEvents[0];
-        if (first.ev.EventId == 12 && !orderedEvents.Any(e => e.TimestampUtc < first.ev.TimestampUtc))
+        var earlyBootFloor = first.ev.TimestampUtc - TimeSpan.FromSeconds(60);
+        if (first.ev.EventId == 12
+            && !orderedEvents.Any(e => e.TimestampUtc < earlyBootFloor)
+            && !HasOverlap(offlineOrSleepSpans, dayStartUtc, first.ev.TimestampUtc))
         {
             var dur = first.ev.TimestampUtc - dayStartUtc;
             if (dur > TimeSpan.FromMinutes(1))
@@ -494,6 +843,7 @@ public sealed class DayTimelineService
                     "PoweredOff",
                     $"Powered off {sLocal:HH:mm} → {eLocal:HH:mm} ({FormatCompactDuration(dur)})",
                     LinkedEntryKey: $"plain-ev:{first.idx}:{first.ev.TimestampUtc.UtcTicks}"));
+                offlineOrSleepSpans.Add((dayStartUtc, first.ev.TimestampUtc));
             }
         }
 
@@ -519,6 +869,7 @@ public sealed class DayTimelineService
                         "PoweredOff",
                         $"Powered off {sLocal:HH:mm} → {eLocal:HH:mm} ({FormatCompactDuration(dur)})",
                         LinkedEntryKey: offStartKey));
+                    offlineOrSleepSpans.Add((start, ev.TimestampUtc));
                 }
                 offStart = null;
                 offStartKey = null;
@@ -541,6 +892,7 @@ public sealed class DayTimelineService
                     "PoweredOff",
                     $"Powered off {sLocal:HH:mm} → {eLocal:HH:mm} ({FormatCompactDuration(dur)})",
                     LinkedEntryKey: offStartKey));
+                offlineOrSleepSpans.Add((trailingOff, end));
             }
         }
     }
@@ -671,6 +1023,7 @@ public sealed class DayTimelineService
         DateTimeOffset dayStartUtc,
         DateTimeOffset dayEndUtc,
         TimeZoneInfo tz,
+        IReadOnlyList<(DateTimeOffset StartUtc, DateTimeOffset EndUtc)> offlineOrSleepSpans,
         List<TimelineEntry> plainEntries,
         List<TimelineEntry> rawEntries,
         List<TimelineBarSegment> barSegments)
@@ -693,7 +1046,10 @@ public sealed class DayTimelineService
                 }
                 else if (prevState == DisplayState.Off && displayOffStart is { } offStart)
                 {
-                    AddDisplayOffSpan(offStart, snap.CapturedUtc, dayStartUtc, dayEndUtc, tz, plainEntries, rawEntries, barSegments);
+                    foreach (var (cs, ce) in SubtractIntervals(offStart, snap.CapturedUtc, offlineOrSleepSpans))
+                    {
+                        AddDisplayOffSpan(cs, ce, dayStartUtc, dayEndUtc, tz, plainEntries, rawEntries, barSegments);
+                    }
                     displayOffStart = null;
                 }
 
@@ -737,7 +1093,10 @@ public sealed class DayTimelineService
             var lastSnapTs = snapshots.Max(s => s.CapturedUtc);
             if (lastSnapTs > openOff)
             {
-                AddDisplayOffSpan(openOff, lastSnapTs, dayStartUtc, dayEndUtc, tz, plainEntries, rawEntries, barSegments);
+                foreach (var (cs, ce) in SubtractIntervals(openOff, lastSnapTs, offlineOrSleepSpans))
+                {
+                    AddDisplayOffSpan(cs, ce, dayStartUtc, dayEndUtc, tz, plainEntries, rawEntries, barSegments);
+                }
             }
         }
     }
@@ -929,7 +1288,7 @@ public sealed class DayTimelineService
         sb.AppendLine($"End (UTC):     {endUtc.ToUniversalTime():O}");
         sb.AppendLine($"Active Plan:   {span.ActivePlanName} ({span.ActivePlanGuid:D})");
         sb.AppendLine($"Timeout:       {span.ConfiguredTimeoutSec}s · Max Idle: {span.MaxIdleSec}s");
-        if (span.EndReason is { } er) sb.AppendLine($"End Reason:    {er}");
+        if (span.EndReason is { } er) sb.AppendLine($"End Reason:    {FormatEndReason(er)}");
         foreach (var c in span.Culprits)
         {
             sb.AppendLine($"Culprit:       {c.CallerType}: {c.CanonicalName} (Entity #{c.EntityId}, {PowerRequestTypeHelper.FormatFlags(c.RequestTypes)})");
@@ -1053,6 +1412,13 @@ public sealed class DayTimelineService
         return Math.Clamp(fraction * 24.0, 0.0, 24.0);
     }
 
+    private static string FormatEndReason(ViolationEndReason reason) =>
+        reason switch
+        {
+            ViolationEndReason.SystemOffline => "System offline / rebooted",
+            _ => reason.ToString()
+        };
+
     private static string ShortProvider(string provider) =>
         provider switch
         {
@@ -1060,6 +1426,7 @@ public sealed class DayTimelineService
             SystemEventParser.ProviderPowerTroubleshooter => "Power-Troubleshooter",
             SystemEventParser.ProviderUserModePowerService => "UserModePowerService",
             SystemEventParser.ProviderKernelGeneral => "Kernel-General",
+            SystemEventParser.ProviderEventLog => "EventLog",
             _ => provider
         };
 }

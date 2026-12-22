@@ -301,6 +301,7 @@ public static class MachineArchetypeSeeder
                 : MachineArchetype.DesktopGamingWorkstation)
             : archetype;
 
+        settings.PresenceAndMedia ??= new PresenceAndMediaPolicy();
         settings.Heuristic ??= new HeuristicConfig();
         baseline.Archetype = resolved;
 
@@ -310,8 +311,8 @@ public static class MachineArchetypeSeeder
                 settings.Heuristic.Sensitivity = HeuristicSensitivity.Conservative;
                 settings.Heuristic.TurnOffDisplaysBeforeSleep = true;
                 settings.Heuristic.AllowDisplayOffDuringBackgroundWork = true;
-                settings.Heuristic.EnableGameDetection = true;
-                settings.Heuristic.UnattendedGameFallbackMinutes = 60;
+                settings.PresenceAndMedia.EnableGameDetection = true;
+                settings.PresenceAndMedia.UnattendedGameFallbackMinutes = 60;
                 settings.Heuristic.EnableLidClosedHotBagGuard = false;
                 settings.Heuristic.AdaptiveHibernate = false;
                 break;
@@ -323,22 +324,25 @@ public static class MachineArchetypeSeeder
                 settings.Heuristic.AdaptiveHibernate = true;
                 settings.Heuristic.TurnOffDisplaysBeforeSleep = true;
                 settings.Heuristic.AllowDisplayOffDuringBackgroundWork = true;
-                settings.Heuristic.EnableGameDetection = true;
-                settings.Heuristic.UnattendedGameFallbackMinutes = 45;
+                settings.PresenceAndMedia.EnableGameDetection = true;
+                settings.PresenceAndMedia.UnattendedGameFallbackMinutes = 45;
                 break;
 
             case MachineArchetype.HtpcHomeServer:
                 settings.Heuristic.Sensitivity = HeuristicSensitivity.Conservative;
                 settings.Heuristic.TurnOffDisplaysBeforeSleep = true;
                 settings.Heuristic.AllowDisplayOffDuringBackgroundWork = true;
-                settings.Heuristic.RespectActiveRdpSession = true;
-                settings.Heuristic.RdpIdleFallbackMinutes = 0;
-                settings.Heuristic.StreamIdleFallbackMinutes = 0;
+                settings.PresenceAndMedia.RespectActiveRdpSession = true;
+                settings.PresenceAndMedia.RdpIdleFallbackMinutes = 0;
+                settings.PresenceAndMedia.StreamIdleFallbackMinutes = 0;
                 settings.Heuristic.EndMediaLeftPlaying = true;
                 settings.Heuristic.MediaLeftPlayingMinutes = 240;
                 settings.Heuristic.EnableLidClosedHotBagGuard = false;
                 settings.Heuristic.AdaptiveHibernate = false;
                 break;
         }
+
+        settings.ClampPresenceAndMedia();
+        settings.SyncSharedPolicyToModes();
     }
 }

@@ -936,10 +936,10 @@ public sealed partial class PowerSettingsViewModel : ObservableObject
         var parts = setting.ScopeId.Split('|', 2);
         if (parts.Length != 2) return null;
 
-        var res = await _runner.RunAsync(CommandBuilder.BuildQueryNicWakeProperties(), ct).ConfigureAwait(false);
-        if (!res.IsSuccess) return null;
-
-        var items = WindowsPowerSettingsInspector.ParseNicWakePropertiesJson(res.StandardOutput);
+        var items = await WindowsPowerSettingsInspector
+            .QueryNicWakePropertiesWithFallbackAsync(_runner, ct)
+            .ConfigureAwait(false);
+        if (items is null) return null;
         var match = items.FirstOrDefault(n =>
             string.Equals(n.RegistryKeyword.Trim(), parts[1].Trim(), StringComparison.OrdinalIgnoreCase)
             && (string.Equals(n.AdapterName, parts[0], StringComparison.OrdinalIgnoreCase)

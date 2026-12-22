@@ -32,11 +32,12 @@ public sealed class WindowsEventLogReader : IEventLogReader
 
         return $"*[System[" +
                $"TimeCreated[@SystemTime>='{startIso}' and @SystemTime<'{endIso}'] and (" +
-               $"(Provider[@Name='{SystemEventParser.ProviderKernelPower}'] and (EventID=42 or EventID=59 or EventID=107 or EventID=187 or EventID=566)) or " +
+               $"(Provider[@Name='{SystemEventParser.ProviderKernelPower}'] and (EventID=41 or EventID=42 or EventID=59 or EventID=107 or EventID=187 or EventID=506 or EventID=507 or EventID=566)) or " +
                $"(Provider[@Name='{SystemEventParser.ProviderPowerTroubleshooter}'] and EventID=1) or " +
                $"(Provider[@Name='{SystemEventParser.ProviderUserModePowerService}'] and EventID=12) or " +
                $"(Provider[@Name='{SystemEventParser.ProviderKernelGeneral}'] and (EventID=12 or EventID=13)) or " +
-               $"(Provider[@Name='{SystemEventParser.ProviderUser32}'] and EventID=1074)" +
+               $"(Provider[@Name='{SystemEventParser.ProviderUser32}'] and EventID=1074) or " +
+               $"(Provider[@Name='{SystemEventParser.ProviderEventLog}'] and EventID=6008)" +
                $")]]";
     }
 

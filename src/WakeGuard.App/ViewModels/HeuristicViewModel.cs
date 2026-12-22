@@ -205,17 +205,20 @@ public sealed partial class HeuristicViewModel : ObservableObject
     private readonly SleepControlService _sleepControl;
     private readonly DialogService _dialogService;
     private readonly Action<string?, bool> _showFeedback;
+    private readonly Action? _openGeneralSettings;
     private bool _isLoadingFromService;
-    private bool _isUiActive = true;
+    private volatile bool _isUiActive = true;
 
     public HeuristicViewModel(
         SleepControlService sleepControl,
         DialogService dialogService,
-        Action<string?, bool> showFeedback)
+        Action<string?, bool> showFeedback,
+        Action? openGeneralSettings = null)
     {
         _sleepControl = sleepControl;
         _dialogService = dialogService;
         _showFeedback = showFeedback;
+        _openGeneralSettings = openGeneralSettings;
 
         SensitivityChoices =
         [
@@ -235,6 +238,8 @@ public sealed partial class HeuristicViewModel : ObservableObject
         LoadFromSettings(_sleepControl.Settings);
 
         _sleepControl.StateChanged += (_, live) =>
+        {
+            if (!_isUiActive) return;
             Dispatcher.UIThread.Post(() =>
             {
                 if (_isUiActive)
@@ -242,6 +247,7 @@ public sealed partial class HeuristicViewModel : ObservableObject
                     ApplyLiveState(live);
                 }
             });
+        };
 
         if (_sleepControl.LatestState is { } initial)
         {
@@ -251,10 +257,37 @@ public sealed partial class HeuristicViewModel : ObservableObject
 
     public void SetUiActive(bool isActive)
     {
-        _isUiActive = isActive;
-        if (isActive && _sleepControl.LatestState is { } latest)
+        if (_isUiActive == isActive)
         {
-            ApplyLiveState(latest);
+            return;
+        }
+
+        _isUiActive = isActive;
+        if (!isActive)
+        {
+            return;
+        }
+
+        void Hydrate()
+        {
+            if (!_isUiActive)
+            {
+                return;
+            }
+            LoadFromSettings(_sleepControl.Settings);
+            if (_sleepControl.LatestState is { } latest)
+            {
+                ApplyLiveState(latest);
+            }
+        }
+
+        if (Dispatcher.UIThread.CheckAccess())
+        {
+            Hydrate();
+        }
+        else
+        {
+            Dispatcher.UIThread.Post(Hydrate);
         }
     }
 
@@ -348,6 +381,7 @@ public sealed partial class HeuristicViewModel : ObservableObject
     [ObservableProperty] private string _hibernateWarningBannerText = string.Empty;
     [ObservableProperty] private string _liveGameSummaryText = "No active game detected";
     [ObservableProperty] private string _liveRdpSummaryText = "Local console / No active RDP session";
+    [ObservableProperty] private string _sharedPolicySummaryText = "Action: Sleep · Warning: 30s · Jitter: 12px · Games: On · Remote: On";
     [ObservableProperty] private bool _hasActiveMitigations;
     [ObservableProperty] private bool _hasRecentGhostWakes;
 
@@ -453,6 +487,9 @@ public sealed partial class HeuristicViewModel : ObservableObject
     private void CloseDetails() => IsDetailPanelVisible = false;
 
     [RelayCommand]
+    private void OpenGeneralSettings() => _openGeneralSettings?.Invoke();
+
+    [RelayCommand]
     private void Delay15Min()
     {
         _sleepControl.DelayHeuristic(15);
@@ -536,23 +573,26 @@ public sealed partial class HeuristicViewModel : ObservableObject
         _showFeedback($"Updated game filter lists (Allowlist: {allow.Count}, Ignore List: {ignore.Count}).", false);
     }
 
+    public void ReloadFromSettings() => LoadFromSettings(_sleepControl.Settings);
+
     private void LoadFromSettings(SleepControlSettings s)
     {
         _isLoadingFromService = true;
         try
         {
             var h = s.Heuristic;
+            var p = s.PresenceAndMedia ?? new PresenceAndMediaPolicy();
             CurrentMode = s.Mode;
             Sensitivity = h.Sensitivity;
-            SleepAction = h.SleepAction;
-            PreSleepWarningSeconds = Math.Clamp(h.PreSleepWarningSeconds, 0, 120);
+            SleepAction = p.SleepAction;
+            PreSleepWarningSeconds = Math.Clamp(p.PreSleepWarningSeconds, 0, 120);
             FollowWindowsTimers = h.FollowWindowsTimers;
             CustomQuietMinutesAc = Math.Clamp(h.CustomQuietMinutesAc, 0, 240);
             CustomQuietMinutesBattery = Math.Clamp(h.CustomQuietMinutesBattery, 0, 240);
             LowBatteryForceSleepPercent = h.LowBatteryForceSleepPercent <= 0 ? 0 : Math.Clamp(h.LowBatteryForceSleepPercent, 5, 40);
             AllowDisplayOffDuringBackgroundWork = h.AllowDisplayOffDuringBackgroundWork;
             TurnOffDisplaysBeforeSleep = h.TurnOffDisplaysBeforeSleep;
-            MouseJitterTolerancePx = Math.Clamp(h.MouseJitterTolerancePx, 0, 50);
+            MouseJitterTolerancePx = Math.Clamp(p.MouseJitterTolerancePx, 0, 50);
             DownWeightStuckNonAllowedRequests = h.DownWeightStuckNonAllowedRequests;
             StuckRequestThresholdMinutes = Math.Clamp(h.StuckRequestThresholdMinutes, 5, 240);
             StuckDisplayRequestThresholdMinutes = Math.Clamp(h.StuckDisplayRequestThresholdMinutes, 15, 240);
@@ -564,22 +604,23 @@ public sealed partial class HeuristicViewModel : ObservableObject
             EnableGpuSignal = h.EnableGpuSignal;
             EnableDiskIoSignal = h.EnableDiskIoSignal;
             EnableAdaptiveRoutineLearning = h.EnableAdaptiveRoutineLearning;
-            EnableGameDetection = h.EnableGameDetection;
-            UnattendedGameFallbackMinutes = Math.Clamp(h.UnattendedGameFallbackMinutes, 0, 480);
+            EnableGameDetection = p.EnableGameDetection;
+            UnattendedGameFallbackMinutes = Math.Clamp(p.UnattendedGameFallbackMinutes, 0, 480);
             EndMediaLeftPlaying = h.EndMediaLeftPlaying;
             AdaptiveHibernate = h.AdaptiveHibernate;
             KeepDecisionLog = h.KeepDecisionLog;
             MediaLeftPlayingMinutes = Math.Clamp(h.MediaLeftPlayingMinutes, 30, 480);
-            GameAltTabGraceSeconds = Math.Clamp(h.GameAltTabGraceSeconds, 0, 300);
-            RespectActiveRdpSession = h.RespectActiveRdpSession;
-            RdpIdleFallbackMinutes = Math.Clamp(h.RdpIdleFallbackMinutes, 0, 480);
-            StreamEndedGraceMinutes = Math.Clamp(h.StreamEndedGraceMinutes, 0, 60);
-            StreamClientIdleMinutes = Math.Clamp(h.StreamClientIdleMinutes, 0, 480);
-            StreamIdleFallbackMinutes = Math.Clamp(h.StreamIdleFallbackMinutes, 0, 480);
+            GameAltTabGraceSeconds = Math.Clamp(p.GameAltTabGraceSeconds, 0, 300);
+            RespectActiveRdpSession = p.RespectActiveRdpSession;
+            RdpIdleFallbackMinutes = Math.Clamp(p.RdpIdleFallbackMinutes, 0, 480);
+            StreamEndedGraceMinutes = Math.Clamp(p.StreamEndedGraceMinutes, 0, 60);
+            StreamClientIdleMinutes = Math.Clamp(p.StreamClientIdleMinutes, 0, 480);
+            StreamIdleFallbackMinutes = Math.Clamp(p.StreamIdleFallbackMinutes, 0, 480);
+            SharedPolicySummaryText = FormatSharedPolicySummary(p);
             GameAllowlistText = string.Join(", ", s.GameFilters?.Allowlist ?? []);
             GameIgnoreListText = string.Join(", ", s.GameFilters?.IgnoreList ?? []);
             _lastSavedFilterSignature = BuildFilterSignature(s.GameFilters);
-            RestoreHeuristicOnStartup = s.KeepAwake.StartupMode == StartupKeepAwakeMode.RestoreHeuristic;
+            RestoreHeuristicOnStartup = s.StartupBehavior == StartupBehavior.StartHeuristic;
             UpdateHibernateWarningBanner();
         }
         finally
@@ -599,15 +640,12 @@ public sealed partial class HeuristicViewModel : ObservableObject
         {
             var h = s.Heuristic;
             h.Sensitivity = Sensitivity;
-            h.SleepAction = SleepAction;
-            h.PreSleepWarningSeconds = Math.Clamp(PreSleepWarningSeconds, 0, 120);
             h.FollowWindowsTimers = FollowWindowsTimers;
             h.CustomQuietMinutesAc = Math.Clamp(CustomQuietMinutesAc, 0, 240);
             h.CustomQuietMinutesBattery = Math.Clamp(CustomQuietMinutesBattery, 0, 240);
             h.LowBatteryForceSleepPercent = LowBatteryForceSleepPercent <= 0 ? 0 : Math.Clamp(LowBatteryForceSleepPercent, 5, 40);
             h.AllowDisplayOffDuringBackgroundWork = AllowDisplayOffDuringBackgroundWork;
             h.TurnOffDisplaysBeforeSleep = TurnOffDisplaysBeforeSleep;
-            h.MouseJitterTolerancePx = Math.Clamp(MouseJitterTolerancePx, 0, 50);
             h.DownWeightStuckNonAllowedRequests = DownWeightStuckNonAllowedRequests;
             h.StuckRequestThresholdMinutes = Math.Clamp(StuckRequestThresholdMinutes, 5, 240);
             h.StuckDisplayRequestThresholdMinutes = Math.Clamp(StuckDisplayRequestThresholdMinutes, 15, 240);
@@ -619,20 +657,16 @@ public sealed partial class HeuristicViewModel : ObservableObject
             h.EnableGpuSignal = EnableGpuSignal;
             h.EnableDiskIoSignal = EnableDiskIoSignal;
             h.EnableAdaptiveRoutineLearning = EnableAdaptiveRoutineLearning;
-            h.EnableGameDetection = EnableGameDetection;
-            h.UnattendedGameFallbackMinutes = Math.Clamp(UnattendedGameFallbackMinutes, 0, 480);
             h.EndMediaLeftPlaying = EndMediaLeftPlaying;
             h.AdaptiveHibernate = AdaptiveHibernate;
             h.KeepDecisionLog = KeepDecisionLog;
             h.MediaLeftPlayingMinutes = Math.Clamp(MediaLeftPlayingMinutes, 30, 480);
-            h.GameAltTabGraceSeconds = Math.Clamp(GameAltTabGraceSeconds, 0, 300);
-            h.RespectActiveRdpSession = RespectActiveRdpSession;
-            h.RdpIdleFallbackMinutes = Math.Clamp(RdpIdleFallbackMinutes, 0, 480);
-            h.StreamEndedGraceMinutes = Math.Clamp(StreamEndedGraceMinutes, 0, 60);
-            h.StreamClientIdleMinutes = Math.Clamp(StreamClientIdleMinutes, 0, 480);
-            h.StreamIdleFallbackMinutes = Math.Clamp(StreamIdleFallbackMinutes, 0, 480);
         });
     }
+
+    private static string FormatSharedPolicySummary(PresenceAndMediaPolicy p) =>
+        $"Action: {p.SleepAction} · Warning: {p.PreSleepWarningSeconds}s · Jitter: {p.MouseJitterTolerancePx}px · " +
+        $"Games: {(p.EnableGameDetection ? "On" : "Off")} · Host RDP: {(p.RespectActiveRdpSession ? "On" : "Off")}";
 
     private void ApplyLiveState(SleepControlLiveState live)
     {
@@ -645,7 +679,29 @@ public sealed partial class HeuristicViewModel : ObservableObject
             OnPropertyChanged(nameof(IsHeuristicSelected));
         }
 
-        var expectedRestore = live.Settings.KeepAwake.StartupMode == StartupKeepAwakeMode.RestoreHeuristic;
+        var shared = live.Settings.PresenceAndMedia ?? new PresenceAndMediaPolicy();
+        var summary = FormatSharedPolicySummary(shared);
+        if (!string.Equals(SharedPolicySummaryText, summary, StringComparison.Ordinal))
+        {
+            SharedPolicySummaryText = summary;
+        }
+        if (SleepAction != shared.SleepAction || EnableGameDetection != shared.EnableGameDetection || RespectActiveRdpSession != shared.RespectActiveRdpSession)
+        {
+            _isLoadingFromService = true;
+            try
+            {
+                SleepAction = shared.SleepAction;
+                EnableGameDetection = shared.EnableGameDetection;
+                RespectActiveRdpSession = shared.RespectActiveRdpSession;
+                UpdateHibernateWarningBanner();
+            }
+            finally
+            {
+                _isLoadingFromService = false;
+            }
+        }
+
+        var expectedRestore = live.Settings.StartupBehavior == StartupBehavior.StartHeuristic;
         if (RestoreHeuristicOnStartup != expectedRestore)
         {
             _isLoadingFromService = true;

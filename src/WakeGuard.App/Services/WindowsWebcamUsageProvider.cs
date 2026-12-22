@@ -190,6 +190,18 @@ public sealed partial class WindowsWebcamUsageProvider : IWebcamUsageProvider
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         try
         {
+            if (ProcessSnapshot.TryReadCached(DateTimeOffset.UtcNow, out var cached, out _))
+            {
+                foreach (var c in cached.Values)
+                {
+                    if (!string.IsNullOrWhiteSpace(c.Name))
+                    {
+                        names.Add(c.Name);
+                    }
+                }
+                return names;
+            }
+
             foreach (var proc in Process.GetProcesses())
             {
                 using (proc)

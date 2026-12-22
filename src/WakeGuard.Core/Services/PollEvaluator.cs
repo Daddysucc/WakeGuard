@@ -9,6 +9,7 @@ public sealed record PollEvaluatorOptions
     public int GraceBufferSeconds { get; init; } = 60;
     public int SnapshotIdleThresholdSeconds { get; init; } = 300;
     public int SnapshotRetentionDays { get; init; } = 14;
+    public int PollIntervalSeconds { get; init; } = 30;
 }
 
 public sealed record PollEvaluationResult(
@@ -55,6 +56,14 @@ public sealed class PollEvaluator
     private bool _hasPreviousState;
     private DisplayState _previousDisplayState;
     private Guid _previousPlanGuid;
+    private DateTimeOffset _firstTickUtc = DateTimeOffset.MinValue;
+    private DateTimeOffset? _lastTickUtc;
+    private DateTimeOffset _lastWrittenSnapshotUtc = DateTimeOffset.MinValue;
+    private string? _lastWrittenSnapshotSignature;
+    private readonly Dictionary<string, DateTimeOffset> _lastSeenWrittenUtc = new(StringComparer.OrdinalIgnoreCase);
+
+    private static readonly TimeSpan LastSeenThrottleInterval = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan SnapshotHeartbeatInterval = TimeSpan.FromMinutes(15);
 
     public PollEvaluator(
         WakeGuardStore store,
@@ -78,7 +87,9 @@ public sealed class PollEvaluator
         IReadOnlyList<ParsedPowerOverride> liveOverrides,
         DateTimeOffset nowUtc,
         bool justResumed = false,
-        bool isSelfKeepAwakeActive = false)
+        bool isSelfKeepAwakeActive = false,
+        DateTimeOffset? systemBootUtc = null,
+        IReadOnlySet<string>? activeMitigatedKeys = null)
     {
         var evaluated = _crossReferencer.Evaluate(activeRequests, liveOverrides);
         if (isSelfKeepAwakeActive)
@@ -89,12 +100,78 @@ public sealed class PollEvaluator
                     : r)
                 .ToList();
         }
+        if (activeMitigatedKeys is { Count: > 0 })
+        {
+            evaluated = evaluated
+                .Select(r => r.Classification == RequestClassification.Blocking && IsMitigated(r, activeMitigatedKeys)
+                    ? r with { Classification = RequestClassification.TemporarilyOverridden }
+                    : r)
+                .ToList();
+        }
         var audioAttributions = _audioAttribution?.AttributeAudioDrivers(evaluated)
                                 ?? new Dictionary<string, AudioDriverAttribution>(StringComparer.OrdinalIgnoreCase);
 
-        // 1. Sync existing managed/blocked entities against live overrides (drift detection)
-        //    and register any unmanaged external overrides found in Windows.
+        // 1. Sync existing managed/blocked entities against live overrides (drift detection),
+        //    register unmanaged external overrides, and throttle live LastSeenUtc updates.
         var driverDrifts = SyncOverridesAndDrift(evaluated, liveOverrides, nowUtc);
+
+        // 1b. Close any stale open violations left behind across a reboot, power loss, or offline poll gap.
+        var offlineGapThreshold = TimeSpan.FromSeconds(Math.Max(90, _options.PollIntervalSeconds * 3));
+        var openViolations = _store.GetOpenViolations();
+        var closedStaleAny = false;
+        PollSnapshot? cachedLatestSnap = null;
+        var loadedLatestSnap = false;
+        foreach (var v in openViolations)
+        {
+            var crossedBoot = systemBootUtc is { } boot && v.StartedUtc < boot;
+            var crossedOfflineGap = _lastTickUtc is { } prev
+                                    && (nowUtc - prev) > offlineGapThreshold
+                                    && v.StartedUtc <= prev;
+            if (!crossedBoot && !crossedOfflineGap && _lastTickUtc is null)
+            {
+                if (!loadedLatestSnap)
+                {
+                    cachedLatestSnap = _store.GetLatestPollSnapshotBefore(nowUtc);
+                    loadedLatestSnap = true;
+                }
+                if (cachedLatestSnap is not null
+                    && (nowUtc - cachedLatestSnap.CapturedUtc) > offlineGapThreshold
+                    && v.StartedUtc <= cachedLatestSnap.CapturedUtc)
+                {
+                    crossedOfflineGap = true;
+                }
+            }
+
+            if (crossedBoot || crossedOfflineGap)
+            {
+                var anchorSnap = systemBootUtc is { } b
+                    ? _store.GetLatestPollSnapshotBefore(b)
+                    : (loadedLatestSnap ? cachedLatestSnap : _store.GetLatestPollSnapshotBefore(nowUtc));
+                var clampedEnd = anchorSnap?.CapturedUtc
+                                 ?? _lastTickUtc
+                                 ?? v.StartedUtc.AddSeconds(Math.Max(0, v.DurationOverTimeoutSec));
+                if (systemBootUtc is { } bootBound && clampedEnd > bootBound)
+                {
+                    clampedEnd = bootBound;
+                }
+                if (clampedEnd < v.StartedUtc)
+                {
+                    clampedEnd = v.StartedUtc;
+                }
+                if (clampedEnd > nowUtc)
+                {
+                    clampedEnd = nowUtc;
+                }
+
+                _store.CloseViolation(v.Id, clampedEnd, ViolationEndReason.SystemOffline);
+                closedStaleAny = true;
+            }
+        }
+
+        if (closedStaleAny)
+        {
+            openViolations = _store.GetOpenViolations();
+        }
 
         // 2. Check display-off and sleep violation conditions
         var effectiveIdleSec = (int)Math.Floor(idle.EffectiveIdleTime.TotalSeconds);
@@ -108,7 +185,6 @@ public sealed class PollEvaluator
         var planChanged = _hasPreviousState && _previousPlanGuid != activePlan.SchemeGuid;
         var displayStateChanged = _hasPreviousState && _previousDisplayState != displayState;
 
-        var openViolations = _store.GetOpenViolations();
         var openDisplay = openViolations.FirstOrDefault(v =>
             v.ViolationType is ViolationType.DisplayBlocked or ViolationType.DisplayFailedNoRequest);
         var openSleep = openViolations.FirstOrDefault(v =>
@@ -182,7 +258,7 @@ public sealed class PollEvaluator
             _store.CloseViolation(openSleep.Id, nowUtc, endReason);
         }
 
-        // 3. Lean poll_snapshots: only record on >5 min idle, active violation, or state transition
+        // 3. Lean poll_snapshots: coalesce unchanged state writes + 15-minute offline-boundary heartbeat
         var triggerReason = DetermineSnapshotTrigger(
             effectiveIdleSec,
             isDisplayViolating,
@@ -191,8 +267,38 @@ public sealed class PollEvaluator
             displayStateChanged,
             planChanged);
 
-        var wroteSnapshot = false;
+        var currentSignature = BuildSnapshotSignature(displayState, activePlan.SchemeGuid, isDisplayViolating, isSleepViolating, evaluated);
+        var shouldWriteSnapshot = false;
         if (triggerReason is not null)
+        {
+            var isMandatoryTransition = _lastWrittenSnapshotUtc == DateTimeOffset.MinValue
+                                        || triggerReason is "Resume" or "PlanChanged" or "DisplayStateChanged";
+            var heartbeatDue = (nowUtc - _lastWrittenSnapshotUtc) >= SnapshotHeartbeatInterval;
+            var signatureChanged = !string.Equals(currentSignature, _lastWrittenSnapshotSignature, StringComparison.Ordinal);
+
+            if (isMandatoryTransition || signatureChanged || heartbeatDue)
+            {
+                shouldWriteSnapshot = true;
+            }
+            else
+            {
+                triggerReason = null;
+            }
+        }
+        else if (_hasPreviousState)
+        {
+            var anchor = _lastWrittenSnapshotUtc != DateTimeOffset.MinValue
+                ? _lastWrittenSnapshotUtc
+                : _firstTickUtc;
+            if (anchor != DateTimeOffset.MinValue && (nowUtc - anchor) >= SnapshotHeartbeatInterval)
+            {
+                triggerReason = "Heartbeat";
+                shouldWriteSnapshot = true;
+            }
+        }
+
+        var wroteSnapshot = false;
+        if (shouldWriteSnapshot && triggerReason is not null)
         {
             var activeJson = JsonSerializer.Serialize(evaluated.Select(e => new
             {
@@ -220,8 +326,15 @@ public sealed class PollEvaluator
                 TriggerReason = triggerReason
             });
             wroteSnapshot = true;
+            _lastWrittenSnapshotUtc = nowUtc;
+            _lastWrittenSnapshotSignature = currentSignature;
         }
 
+        if (_firstTickUtc == DateTimeOffset.MinValue)
+        {
+            _firstTickUtc = nowUtc;
+        }
+        _lastTickUtc = nowUtc;
         _hasPreviousState = true;
         _previousDisplayState = displayState;
         _previousPlanGuid = activePlan.SchemeGuid;
@@ -489,8 +602,51 @@ public sealed class PollEvaluator
             }
         }
 
+        // Throttled live LastSeenUtc updates for already-tracked entities currently present in activeRequests.
+        foreach (var canonicalKey in evaluated
+                     .Select(e => e.Identity.CanonicalKey)
+                     .Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            if (!byCanonicalKey.TryGetValue(canonicalKey, out var tracked) || nowUtc <= tracked.LastSeenUtc)
+            {
+                continue;
+            }
+
+            if (_lastSeenWrittenUtc.TryGetValue(canonicalKey, out var lastWritten)
+                && (nowUtc - lastWritten) < LastSeenThrottleInterval)
+            {
+                continue;
+            }
+
+            _store.UpdateEntityLastSeen(tracked.Id, nowUtc);
+            tracked.LastSeenUtc = nowUtc;
+            _lastSeenWrittenUtc[canonicalKey] = nowUtc;
+        }
+
         return drifts;
     }
+
+    private static string BuildSnapshotSignature(
+        DisplayState displayState,
+        Guid schemeGuid,
+        bool isDisplayViolating,
+        bool isSleepViolating,
+        IReadOnlyList<EvaluatedPowerRequest> evaluated)
+    {
+        var reqPart = evaluated.Count == 0
+            ? string.Empty
+            : string.Join(
+                ";",
+                evaluated
+                    .Select(e => $"{e.Identity.CanonicalKey}|{e.Request.Category}|{e.Classification}")
+                    .OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
+        return $"{displayState}|{schemeGuid:D}|{isDisplayViolating}|{isSleepViolating}|{reqPart}";
+    }
+
+    private static bool IsMitigated(EvaluatedPowerRequest request, IReadOnlySet<string> activeMitigatedKeys) =>
+        activeMitigatedKeys.Contains(request.Identity.CanonicalKey)
+        || activeMitigatedKeys.Contains(request.Identity.CanonicalName)
+        || activeMitigatedKeys.Contains(request.Request.RawCallerName);
 
     private static ViolationEndReason ResolveEndReason(
         bool planChanged,

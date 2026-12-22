@@ -17,6 +17,8 @@ public sealed partial class PowerPlanNameResolver : IPowerPlanNameResolver
 {
     private readonly IProcessRunner _runner;
     private readonly ConcurrentDictionary<Guid, string> _cache = new();
+    private readonly ConcurrentDictionary<Guid, byte> _unresolved = new();
+    private bool _powerEnumerateLoaded;
     private bool _powerCfgListLoaded;
 
     public PowerPlanNameResolver(IProcessRunner runner)
@@ -44,8 +46,32 @@ public sealed partial class PowerPlanNameResolver : IPowerPlanNameResolver
         var win32Name = Win32PowerSchemeReader.TryReadFriendlyName(schemeGuid);
         if (!string.IsNullOrWhiteSpace(win32Name))
         {
+            _unresolved.TryRemove(schemeGuid, out _);
             _cache[schemeGuid] = win32Name;
             return win32Name;
+        }
+
+        if (_unresolved.ContainsKey(schemeGuid))
+        {
+            return null;
+        }
+
+        // Next try locale-independent PowerEnumerate once before falling back to powercfg /l
+        if (!_powerEnumerateLoaded)
+        {
+            _powerEnumerateLoaded = true;
+            foreach (var (guid, name, _) in Win32PowerSchemeReader.TryEnumeratePowerSchemes())
+            {
+                if (!string.IsNullOrWhiteSpace(name))
+                {
+                    _unresolved.TryRemove(guid, out _);
+                    _cache[guid] = name;
+                }
+            }
+        }
+        if (_cache.TryGetValue(schemeGuid, out var enumResolved))
+        {
+            return enumResolved;
         }
 
         // Fallback once to powercfg /l
@@ -60,6 +86,7 @@ public sealed partial class PowerPlanNameResolver : IPowerPlanNameResolver
                 {
                     foreach (var kvp in ParsePowerCfgListOutput(res.StandardOutput))
                     {
+                        _unresolved.TryRemove(kvp.Key, out _);
                         _cache[kvp.Key] = kvp.Value;
                     }
                 }
@@ -70,7 +97,13 @@ public sealed partial class PowerPlanNameResolver : IPowerPlanNameResolver
             }
         }
 
-        return _cache.TryGetValue(schemeGuid, out var resolved) ? resolved : null;
+        if (_cache.TryGetValue(schemeGuid, out var resolved))
+        {
+            return resolved;
+        }
+
+        _unresolved.TryAdd(schemeGuid, 0);
+        return null;
     }
 
     public static IReadOnlyDictionary<Guid, string> ParsePowerCfgListOutput(string? stdout)
@@ -97,6 +130,6 @@ public sealed partial class PowerPlanNameResolver : IPowerPlanNameResolver
         return map;
     }
 
-    [GeneratedRegex(@"Power Scheme GUID:\s*(?<guid>[0-9a-fA-F\-]{36})\s+\((?<name>[^)]+)\)", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@":\s*(?<guid>[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12})\s+\((?<name>[^)]+)\)", RegexOptions.IgnoreCase)]
     private static partial Regex PowerCfgListLineRegex();
 }

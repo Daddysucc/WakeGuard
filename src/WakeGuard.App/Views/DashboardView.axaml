@@ -280,17 +280,19 @@
                                     <Border
                                         Grid.Column="3"
                                         Classes="status-chip"
-                                        Classes.bad="{Binding IsBlocking}"
-                                        Classes.warn="{Binding IsIgnored}"
-                                        Classes.accent="{Binding IsWakeGuardHold}"
+                                        Classes.bad="{Binding IsSleepHolding}"
+                                        Classes.warn="{Binding IsScreenViolating}"
+                                        Classes.accent="{Binding IsNeutralHighlight}"
+                                        Classes.ok="{Binding IsOverridden}"
                                         VerticalAlignment="Center"
                                         ToolTip.Tip="{Binding StatusToolTip}">
                                         <StackPanel Orientation="Horizontal" Spacing="6">
                                             <Ellipse
                                                 Classes="status-dot"
-                                                Classes.bad="{Binding IsBlocking}"
-                                                Classes.warn="{Binding IsIgnored}"
-                                                Classes.accent="{Binding IsWakeGuardHold}" />
+                                                Classes.bad="{Binding IsSleepHolding}"
+                                                Classes.warn="{Binding IsScreenViolating}"
+                                                Classes.accent="{Binding IsNeutralHighlight}"
+                                                Classes.ok="{Binding IsOverridden}" />
                                             <TextBlock
                                                 Text="{Binding StatusText}"
                                                 FontSize="11.5"

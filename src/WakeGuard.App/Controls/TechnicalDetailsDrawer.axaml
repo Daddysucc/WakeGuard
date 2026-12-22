@@ -46,7 +46,7 @@
                     Text="{Binding #Root.DetailsText, Mode=OneWay}"
                     Padding="10,8,16,8"
                     MinHeight="200"
-                    MaxHeight="380"
+                    VerticalAlignment="Stretch"
                     IsVisible="{Binding #Root.HasSelection}" />
             </Grid>
         </Grid>

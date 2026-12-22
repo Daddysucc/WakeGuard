@@ -399,7 +399,9 @@ public sealed record LearningConfidenceInfo(
     int LocalBreakCount,
     int TargetBreakCount,
     string Label,
-    string Detail);
+    string Detail,
+    int TotalLearnedBreakCount = 0,
+    int BaselineMaturityPercent = 0);
 
 public sealed class HeuristicBaselineState
 {
@@ -536,6 +538,10 @@ public sealed class HeuristicBaselineState
         Signals = EnsureIgnoreCaseDictionary(Signals);
         BatterySignals = EnsureIgnoreCaseDictionary(BatterySignals);
         ContextSignals = EnsureIgnoreCaseDictionary(ContextSignals);
+        SanitizeSignalDictionary(Signals);
+        SanitizeSignalDictionary(BatterySignals);
+        SanitizeSignalDictionary(ContextSignals);
+        FoldLegacyInternalContextSignals();
         AppCare = EnsureIgnoreCaseDictionary(AppCare);
         LearnedAppKinds = EnsureIgnoreCaseDictionary(LearnedAppKinds);
         ActivityAwayHabits = EnsureIgnoreCaseDictionary(ActivityAwayHabits);
@@ -563,6 +569,15 @@ public sealed class HeuristicBaselineState
         LearnedAdjustments.RemoveAll(a => a is null);
         RecentDailyOutcomes ??= [];
         RecentDailyOutcomes.RemoveAll(b => b is null || string.IsNullOrWhiteSpace(b.DayKey));
+        foreach (var outcome in RecentDailyOutcomes)
+        {
+            if (outcome.Sleeps < 0) outcome.Sleeps = 0;
+            if (outcome.PrematureSleeps < 0) outcome.PrematureSleeps = 0;
+            if (!double.IsFinite(outcome.AwakeWhileAwayMinutes) || outcome.AwakeWhileAwayMinutes < 0)
+            {
+                outcome.AwakeWhileAwayMinutes = 0.0;
+            }
+        }
         RecentDayOfWeekRoutines ??= [];
         while (RecentDayOfWeekRoutines.Count < 7)
         {
@@ -614,6 +629,89 @@ public sealed class HeuristicBaselineState
             DayOfWeekRoutines[i].MemoryDays = 42.0;
         }
         IsNormalized = true;
+    }
+
+    private void FoldLegacyInternalContextSignals()
+    {
+        if (ContextSignals.Count == 0)
+        {
+            return;
+        }
+
+        foreach (var (ctxKey, ctxRec) in ContextSignals)
+        {
+            if (ctxRec is null || !double.IsFinite(ctxRec.QuietSampleMinutes) || ctxRec.QuietSampleMinutes <= 0.001)
+            {
+                continue;
+            }
+
+            Dictionary<string, SignalBaselineRecord>? target = null;
+            string? signalKey = null;
+            if (ctxKey.StartsWith("Ac:Internal:", StringComparison.OrdinalIgnoreCase))
+            {
+                target = Signals;
+                signalKey = ctxKey["Ac:Internal:".Length..];
+            }
+            else if (ctxKey.StartsWith("Battery:Internal:", StringComparison.OrdinalIgnoreCase))
+            {
+                target = BatterySignals;
+                signalKey = ctxKey["Battery:Internal:".Length..];
+            }
+
+            if (target is null || string.IsNullOrWhiteSpace(signalKey))
+            {
+                continue;
+            }
+
+            if (!target.TryGetValue(signalKey, out var existing)
+                || existing is null
+                || existing.QuietSampleMinutes < ctxRec.QuietSampleMinutes)
+            {
+                target[signalKey] = new SignalBaselineRecord
+                {
+                    SignalKey = string.IsNullOrWhiteSpace(ctxRec.SignalKey) ? signalKey : ctxRec.SignalKey,
+                    MedianP50 = ctxRec.MedianP50,
+                    UpperP85 = ctxRec.UpperP85,
+                    MadSpread = ctxRec.MadSpread,
+                    QuietSampleMinutes = ctxRec.QuietSampleMinutes,
+                    WorkP50 = ctxRec.WorkP50,
+                    WorkP85 = ctxRec.WorkP85,
+                    WorkSampleMinutes = ctxRec.WorkSampleMinutes,
+                    AttendedWorkP50 = ctxRec.AttendedWorkP50,
+                    AttendedWorkSampleMinutes = ctxRec.AttendedWorkSampleMinutes,
+                    ReliabilityWeight = ctxRec.ReliabilityWeight,
+                    FeedbackMultiplier = ctxRec.FeedbackMultiplier,
+                    LastFeedbackUtc = ctxRec.LastFeedbackUtc,
+                    ConsecutiveNoisyQuietMinutes = ctxRec.ConsecutiveNoisyQuietMinutes,
+                    ConsecutiveCalmQuietMinutes = ctxRec.ConsecutiveCalmQuietMinutes,
+                    IsPruned = ctxRec.IsPruned,
+                    PrunedNoiseReference = ctxRec.PrunedNoiseReference,
+                    LastUpdatedUtc = ctxRec.LastUpdatedUtc
+                };
+            }
+        }
+    }
+
+    private static void SanitizeSignalDictionary(Dictionary<string, SignalBaselineRecord> dict)
+    {
+        foreach (var rec in dict.Values)
+        {
+            if (rec is null) continue;
+            if (!double.IsFinite(rec.MedianP50) || rec.MedianP50 < 0) rec.MedianP50 = 0;
+            if (!double.IsFinite(rec.UpperP85) || rec.UpperP85 < 0) rec.UpperP85 = rec.MedianP50;
+            if (!double.IsFinite(rec.MadSpread) || rec.MadSpread < 0) rec.MadSpread = 0;
+            if (!double.IsFinite(rec.QuietSampleMinutes) || rec.QuietSampleMinutes < 0) rec.QuietSampleMinutes = 0;
+            if (!double.IsFinite(rec.WorkP50) || rec.WorkP50 < 0) rec.WorkP50 = 0;
+            if (!double.IsFinite(rec.WorkP85) || rec.WorkP85 < 0) rec.WorkP85 = rec.WorkP50;
+            if (!double.IsFinite(rec.WorkSampleMinutes) || rec.WorkSampleMinutes < 0) rec.WorkSampleMinutes = 0;
+            if (!double.IsFinite(rec.AttendedWorkP50) || rec.AttendedWorkP50 < 0) rec.AttendedWorkP50 = 0;
+            if (!double.IsFinite(rec.AttendedWorkSampleMinutes) || rec.AttendedWorkSampleMinutes < 0) rec.AttendedWorkSampleMinutes = 0;
+            if (!double.IsFinite(rec.ReliabilityWeight) || rec.ReliabilityWeight <= 0) rec.ReliabilityWeight = 1.0;
+            if (!double.IsFinite(rec.FeedbackMultiplier) || rec.FeedbackMultiplier <= 0) rec.FeedbackMultiplier = 1.0;
+            if (!double.IsFinite(rec.ConsecutiveNoisyQuietMinutes) || rec.ConsecutiveNoisyQuietMinutes < 0) rec.ConsecutiveNoisyQuietMinutes = 0;
+            if (!double.IsFinite(rec.ConsecutiveCalmQuietMinutes) || rec.ConsecutiveCalmQuietMinutes < 0) rec.ConsecutiveCalmQuietMinutes = 0;
+            if (!double.IsFinite(rec.PrunedNoiseReference) || rec.PrunedNoiseReference < 0) rec.PrunedNoiseReference = 0;
+        }
     }
 
     private static Dictionary<string, T> EnsureIgnoreCaseDictionary<T>(Dictionary<string, T>? dict)
@@ -739,6 +837,12 @@ public sealed class HeuristicBaselineTracker
     /// </summary>
     public const double ChatterAmplitudeCeilingMultiplier = 3.0;
 
+    /// <summary>
+    /// Fixed policy-invariant margin multiplier used strictly during quiet baseline learning and dynamic
+    /// noise pruning so switching <see cref="HeuristicSensitivity"/> never alters or prunes learned state.
+    /// </summary>
+    public const double IntrinsicQuietLearningMargin = 2.5;
+
     private HeuristicBaselineState _state;
 
     public HeuristicBaselineTracker(HeuristicBaselineState? initialState = null, DateTimeOffset? nowUtc = null)
@@ -760,12 +864,8 @@ public sealed class HeuristicBaselineTracker
         out string lookupKey)
     {
         _state.EnsureRoutinesNormalized();
-        if (display == PhysicalDisplayContext.InternalPanelOnly)
-        {
-            var pfx = power == BaselinePowerContext.Battery ? "Battery:Internal:" : "Ac:Internal:";
-            lookupKey = pfx + signalKey;
-            return _state.ContextSignals;
-        }
+        // Topology-invariant 2-way power-source store (AC vs Battery): prevents monitor sleep hotplugs
+        // or docking/undocking from switching into an unlearned internal-panel baseline dictionary.
         lookupKey = signalKey;
         return power == BaselinePowerContext.Battery ? _state.BatterySignals : _state.Signals;
     }
@@ -860,7 +960,8 @@ public sealed class HeuristicBaselineTracker
 
     /// <summary>
     /// Updates rolling quiet floor only during gated quiet samples (below heavy-work ceilings).
-    /// Also performs dynamic noise pruning and shadow recovery without losing baseline bounds.
+    /// Uses <see cref="IntrinsicQuietLearningMargin"/> instead of the active sensitivity profile's
+    /// multiplier so changing policy settings never mutates, prunes, or resets learned baselines.
     /// </summary>
     public void ObserveQuietSample(
         string signalKey,
@@ -873,6 +974,7 @@ public sealed class HeuristicBaselineTracker
         BaselinePowerContext power = BaselinePowerContext.Ac,
         PhysicalDisplayContext display = PhysicalDisplayContext.ExternalMonitorConnected)
     {
+        _ = quietFloorMarginMultiplier;
         if (!BoundsByKey.TryGetValue(signalKey, out var bounds))
         {
             return;
@@ -888,7 +990,7 @@ public sealed class HeuristicBaselineTracker
         var dt = Math.Clamp(elapsedMinutes, 0.001, 5.0);
         var nominal = bounds.NominalWeight;
 
-        var effectiveThreshold = ComputeEffectiveThreshold(signalKey, quietFloorMarginMultiplier, power, display);
+        var effectiveThreshold = ComputeEffectiveThreshold(signalKey, IntrinsicQuietLearningMargin, power, display);
         var effectiveEdge = GetEffectiveEdge(signalKey, power, display);
         var calmCeiling = Math.Max(effectiveEdge * 1.1, effectiveThreshold * 0.72);
         // Early on the floor may still sit below this PC's true idle level, so readings a little above the threshold
@@ -4437,11 +4539,11 @@ public sealed class HeuristicBaselineTracker
         bucket.AwakeWhileAwayMinutes += minutes;
     }
 
-    /// <summary>Pure read-only 7-day outcome rollup (PrematureSleeps vs AwakeWhileAwayMinutes).</summary>
+    /// <summary>Pure read-only 7-day outcome rollup (PrematureSleeps vs AwakeWhileAwayMinutes) by local calendar date.</summary>
     public OutcomeWindowSummary GetSevenDayOutcomeSummary(DateTimeOffset nowUtc)
     {
         _state.EnsureRoutinesNormalized();
-        var cutoffDate = nowUtc.UtcDateTime.Date.AddDays(-6);
+        var cutoffDate = nowUtc.ToLocalTime().Date.AddDays(-6);
         var sleeps = 0;
         var premature = 0;
         var awakeAway = 0.0;
@@ -4463,7 +4565,7 @@ public sealed class HeuristicBaselineTracker
 
     /// <summary>
     /// Pure read-only learning confidence indicator over true decayed local activity breaks
-    /// (never weekend-pooled counts).
+    /// paired with global learned break count and quiet baseline maturity.
     /// </summary>
     public LearningConfidenceInfo GetLearningConfidence(ActivityFlags activeActivities, DateTimeOffset nowUtc)
     {
@@ -4486,25 +4588,56 @@ public sealed class HeuristicBaselineTracker
 
         var priorN0 = ActivityPriors.Get(dominantFlag, _state.Archetype).PriorStrengthN0;
         var target = Math.Max(1, (int)Math.Round(priorN0));
+        var buf = new double[AwayBuckets.Count];
         var localN = 0.0;
         if (_state.ActivityAwayHabits.TryGetValue(FlagKey(dominantFlag), out var actRec) && actRec is not null)
         {
-            var buf = new double[AwayBuckets.Count];
             localN = ReadDecayedDistribution(actRec.AwayCounts, actRec.LastUpdatedUtc, nowUtc, ActivityAwayMemoryDays, buf);
         }
+
+        var totalDecayedN = 0.0;
+        foreach (var rec in _state.ActivityAwayHabits.Values)
+        {
+            if (rec is null) continue;
+            Array.Clear(buf);
+            totalDecayedN += ReadDecayedDistribution(rec.AwayCounts, rec.LastUpdatedUtc, nowUtc, ActivityAwayMemoryDays, buf);
+        }
+
         var localBreaks = Math.Max(0, (int)Math.Round(localN));
-        var stillLearning = localBreaks < target;
-        var label = stillLearning
-            ? $"Still learning ({localBreaks}/{target} local breaks)"
-            : $"Personalized ({localBreaks} local breaks)";
-        var detail = $"{dominantFlag} breaks (prior n0={target})";
-        return new LearningConfidenceInfo(stillLearning, localBreaks, target, label, detail);
+        var totalBreaks = Math.Max(localBreaks, (int)Math.Round(totalDecayedN));
+        var maturityPct = GetBaselineMaturityPercent();
+
+        bool stillLearning;
+        string label;
+        string detail;
+        if (localBreaks >= target)
+        {
+            stillLearning = false;
+            label = $"Personalized ({localBreaks} local breaks)";
+            detail = $"{dominantFlag} breaks (prior n0={target})";
+        }
+        else if (totalBreaks > localBreaks)
+        {
+            stillLearning = maturityPct < 100 && totalBreaks < target;
+            label = maturityPct >= 100
+                ? $"Tuned ({totalBreaks} total breaks · {localBreaks}/{target} {dominantFlag})"
+                : $"Learning {dominantFlag} ({localBreaks}/{target} · {totalBreaks} total breaks)";
+            detail = $"{dominantFlag} breaks (prior n0={target}) · {maturityPct}% quiet baseline";
+        }
+        else
+        {
+            stillLearning = true;
+            label = $"Still learning ({localBreaks}/{target} local breaks)";
+            detail = $"{dominantFlag} breaks (prior n0={target})";
+        }
+
+        return new LearningConfidenceInfo(stillLearning, localBreaks, target, label, detail, totalBreaks, maturityPct);
     }
 
     private DailyOutcomeBucket GetOrCreateOutcomeBucket(DateTimeOffset nowUtc)
     {
         _state.EnsureRoutinesNormalized();
-        var dayDate = nowUtc.UtcDateTime.Date;
+        var dayDate = nowUtc.ToLocalTime().Date;
         var cutoff = dayDate.AddDays(-6);
         _state.RecentDailyOutcomes.RemoveAll(b =>
             !DateTime.TryParseExact(b.DayKey, "yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out var d)

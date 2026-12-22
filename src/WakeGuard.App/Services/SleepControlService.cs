@@ -40,7 +40,8 @@ public sealed class SleepControlService : IDisposable
         ISystemMitigationController? mitigationController = null,
         Func<LastWakeInfo?>? lastWakeProvider = null,
         Func<CancellationToken, Task<IReadOnlyList<ExternalRequestInfo>>>? freshExternalRequestsRefresher = null,
-        IHardwareProfileProvider? hardwareProfileProvider = null)
+        IHardwareProfileProvider? hardwareProfileProvider = null,
+        Action? onMitigationsChanged = null)
     {
         _telemetry = telemetry;
         _coordinator = new SleepControlCoordinator(
@@ -57,7 +58,8 @@ public sealed class SleepControlService : IDisposable
             lastWakeProvider: lastWakeProvider,
             freshExternalRequestsRefresher: freshExternalRequestsRefresher,
             decisionLog: new DecisionLog(DecisionLog.DefaultDirectory()),
-            hardwareProfileProvider: hardwareProfileProvider);
+            hardwareProfileProvider: hardwareProfileProvider,
+            onMitigationsChanged: onMitigationsChanged);
 
         _coordinator.StateChanged += (_, s) => StateChanged?.Invoke(this, s);
     }
@@ -67,6 +69,7 @@ public sealed class SleepControlService : IDisposable
     public bool IsKeepAwakeActive => _coordinator.IsKeepAwakeActive;
     public bool IsHoldingWakeLock => _coordinator.IsHoldingWakeLock;
     public bool IsWakelockWorthAlerting(string canonicalKey) => _coordinator.IsWakelockWorthAlerting(canonicalKey);
+    public IReadOnlyList<TemporaryMitigationRecord> GetActiveRequestMitigations() => _coordinator.GetActiveRequestMitigations();
     public bool IsHibernateAvailable => _coordinator.IsHibernateAvailable;
     public bool IsModernStandbyS0ix => _coordinator.IsModernStandbyS0ix;
     public MachineArchetype DetectedArchetype => _coordinator.DetectedArchetype;
@@ -323,6 +326,12 @@ public sealed class SleepControlService : IDisposable
         var result = await _coordinator.ImportLearnedProfileJsonAsync(json).ConfigureAwait(false);
         ScheduleImmediateTick();
         return result;
+    }
+
+    public async Task ReloadFromStoreAsync()
+    {
+        await _coordinator.ReloadFromStoreAsync().ConfigureAwait(false);
+        ScheduleImmediateTick();
     }
 
     public bool RemoveAlwaysAllowedKey(string? canonicalKey, string? canonicalName)

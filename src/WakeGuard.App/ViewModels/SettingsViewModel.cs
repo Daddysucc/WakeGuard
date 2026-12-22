@@ -219,11 +219,52 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             new(MachineArchetype.ModernStandbyLaptop, "Modern Standby Laptop"),
             new(MachineArchetype.HtpcHomeServer, "HTPC / Home Server")
         ];
-        _selectedArchetypeOverride = _sleepControl.Settings.ArchetypeOverride;
+
+        StartupBehaviorChoices =
+        [
+            new(StartupBehavior.ResumeLastMode, "Resume last active mode (Recommended)"),
+            new(StartupBehavior.StartHeuristic, "Start in Heuristic Auto-Sleep"),
+            new(StartupBehavior.StartKeepAwakePreset, "Start in Keep Awake (for preset duration)"),
+            new(StartupBehavior.StartMonitorOnly, "Start in Monitor Only")
+        ];
+
+        PresetDurationChoices =
+        [
+            new(0, "Indefinite (no timer)"),
+            new(15, "15 minutes"),
+            new(30, "30 minutes"),
+            new(60, "1 hour"),
+            new(120, "2 hours"),
+            new(240, "4 hours"),
+            new(480, "8 hours")
+        ];
+
+        SleepActionChoices =
+        [
+            new(PowerCompletionAction.Sleep, "Put PC to Sleep"),
+            new(PowerCompletionAction.Hibernate, "Hibernate PC"),
+            new(PowerCompletionAction.TurnOffDisplays, "Turn Off Displays Only"),
+            new(PowerCompletionAction.LockPc, "Lock PC"),
+            new(PowerCompletionAction.ShutDown, "Shut Down PC")
+        ];
+
+        _isSuppressingSettingSaves = true;
+        try
+        {
+            _selectedArchetypeOverride = _sleepControl.Settings.ArchetypeOverride;
+            HydrateSharedPolicyFromSettings(_sleepControl.Settings);
+        }
+        finally
+        {
+            _isSuppressingSettingSaves = false;
+        }
     }
 
     public IReadOnlyList<EnumChoice<AppThemePreference>> ThemeChoices { get; }
     public IReadOnlyList<EnumChoice<MachineArchetype>> ArchetypeChoices { get; }
+    public IReadOnlyList<EnumChoice<StartupBehavior>> StartupBehaviorChoices { get; }
+    public IReadOnlyList<DurationPresetChoice> PresetDurationChoices { get; }
+    public IReadOnlyList<EnumChoice<PowerCompletionAction>> SleepActionChoices { get; }
     public ObservableCollection<ChangeLogRowViewModel> ChangeLogEntries { get; } = [];
 
     [ObservableProperty] private ChangeLogRowViewModel? _selectedChangeLogEntry;
@@ -243,6 +284,26 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     [ObservableProperty] private AppThemePreference _selectedTheme = AppThemePreference.System;
     [ObservableProperty] private MachineArchetype _selectedArchetypeOverride = MachineArchetype.Auto;
     [ObservableProperty] private string _gameAllowlistText = string.Empty;
+
+    // Unified Launch Startup Behavior (AP-5)
+    [ObservableProperty] private StartupBehavior _selectedStartupBehavior = StartupBehavior.ResumeLastMode;
+    [ObservableProperty] private int _keepAwakeStartupDurationMinutes = 60;
+    public bool IsKeepAwakeStartupPresetSelected => SelectedStartupBehavior == StartupBehavior.StartKeepAwakePreset;
+
+    // Shared Presence, Games & Remote Streaming Policy (AP-5)
+    [ObservableProperty] private PowerCompletionAction _sharedSleepAction = PowerCompletionAction.Sleep;
+    [ObservableProperty] private int _preSleepWarningSeconds = 30;
+    [ObservableProperty] private int _mouseJitterTolerancePx = 12;
+    [ObservableProperty] private bool _enableGameDetection = true;
+    [ObservableProperty] private int _unattendedGameFallbackMinutes = 60;
+    [ObservableProperty] private int _gameAltTabGraceSeconds = 75;
+    [ObservableProperty] private bool _respectActiveRdpSession = true;
+    [ObservableProperty] private int _rdpIdleFallbackMinutes;
+    [ObservableProperty] private int _streamIdleFallbackMinutes = 120;
+    [ObservableProperty] private int _streamEndedGraceMinutes = 5;
+    [ObservableProperty] private int _streamClientIdleMinutes = 60;
+    public bool IsHibernateUnavailableWarningVisible =>
+        SharedSleepAction == PowerCompletionAction.Hibernate && !_sleepControl.IsHibernateAvailable;
 
     public string DetectedArchetypeDescription
     {
@@ -541,6 +602,76 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         _showFeedback($"Machine profile set to {MachineArchetypeDetector.FormatLabel(value)}.", false);
     }
 
+    partial void OnSelectedStartupBehaviorChanged(StartupBehavior value)
+    {
+        OnPropertyChanged(nameof(IsKeepAwakeStartupPresetSelected));
+        if (_isSuppressingSettingSaves) return;
+        PersistSharedPolicy();
+    }
+
+    partial void OnKeepAwakeStartupDurationMinutesChanged(int value) => PersistSharedPolicy();
+
+    partial void OnSharedSleepActionChanged(PowerCompletionAction value)
+    {
+        OnPropertyChanged(nameof(IsHibernateUnavailableWarningVisible));
+        PersistSharedPolicy();
+    }
+
+    partial void OnPreSleepWarningSecondsChanged(int value) => PersistSharedPolicy();
+    partial void OnMouseJitterTolerancePxChanged(int value) => PersistSharedPolicy();
+    partial void OnEnableGameDetectionChanged(bool value) => PersistSharedPolicy();
+    partial void OnUnattendedGameFallbackMinutesChanged(int value) => PersistSharedPolicy();
+    partial void OnGameAltTabGraceSecondsChanged(int value) => PersistSharedPolicy();
+    partial void OnRespectActiveRdpSessionChanged(bool value) => PersistSharedPolicy();
+    partial void OnRdpIdleFallbackMinutesChanged(int value) => PersistSharedPolicy();
+    partial void OnStreamIdleFallbackMinutesChanged(int value) => PersistSharedPolicy();
+    partial void OnStreamEndedGraceMinutesChanged(int value) => PersistSharedPolicy();
+    partial void OnStreamClientIdleMinutesChanged(int value) => PersistSharedPolicy();
+
+    private void HydrateSharedPolicyFromSettings(SleepControlSettings s)
+    {
+        SelectedStartupBehavior = s.StartupBehavior;
+        KeepAwakeStartupDurationMinutes = Math.Max(0, s.KeepAwake.StartupDurationMinutes);
+        OnPropertyChanged(nameof(IsKeepAwakeStartupPresetSelected));
+
+        var p = s.PresenceAndMedia ?? new PresenceAndMediaPolicy();
+        SharedSleepAction = p.SleepAction;
+        PreSleepWarningSeconds = Math.Clamp(p.PreSleepWarningSeconds, 0, 120);
+        MouseJitterTolerancePx = Math.Clamp(p.MouseJitterTolerancePx, 0, 50);
+        EnableGameDetection = p.EnableGameDetection;
+        UnattendedGameFallbackMinutes = Math.Clamp(p.UnattendedGameFallbackMinutes, 0, 480);
+        GameAltTabGraceSeconds = Math.Clamp(p.GameAltTabGraceSeconds, 0, 300);
+        RespectActiveRdpSession = p.RespectActiveRdpSession;
+        RdpIdleFallbackMinutes = Math.Clamp(p.RdpIdleFallbackMinutes, 0, 480);
+        StreamIdleFallbackMinutes = Math.Clamp(p.StreamIdleFallbackMinutes, 0, 480);
+        StreamEndedGraceMinutes = Math.Clamp(p.StreamEndedGraceMinutes, 0, 60);
+        StreamClientIdleMinutes = Math.Clamp(p.StreamClientIdleMinutes, 0, 480);
+        OnPropertyChanged(nameof(IsHibernateUnavailableWarningVisible));
+    }
+
+    private void PersistSharedPolicy()
+    {
+        if (_isSuppressingSettingSaves) return;
+        _sleepControl.UpdateSettings(s =>
+        {
+            s.StartupBehavior = SelectedStartupBehavior;
+            s.KeepAwake.StartupDurationMinutes = Math.Max(0, KeepAwakeStartupDurationMinutes);
+            s.PresenceAndMedia ??= new PresenceAndMediaPolicy();
+            var p = s.PresenceAndMedia;
+            p.SleepAction = SharedSleepAction;
+            p.PreSleepWarningSeconds = Math.Clamp(PreSleepWarningSeconds, 0, 120);
+            p.MouseJitterTolerancePx = Math.Clamp(MouseJitterTolerancePx, 0, 50);
+            p.EnableGameDetection = EnableGameDetection;
+            p.UnattendedGameFallbackMinutes = Math.Clamp(UnattendedGameFallbackMinutes, 0, 480);
+            p.GameAltTabGraceSeconds = Math.Clamp(GameAltTabGraceSeconds, 0, 300);
+            p.RespectActiveRdpSession = RespectActiveRdpSession;
+            p.RdpIdleFallbackMinutes = Math.Clamp(RdpIdleFallbackMinutes, 0, 480);
+            p.StreamIdleFallbackMinutes = Math.Clamp(StreamIdleFallbackMinutes, 0, 480);
+            p.StreamEndedGraceMinutes = Math.Clamp(StreamEndedGraceMinutes, 0, 60);
+            p.StreamClientIdleMinutes = Math.Clamp(StreamClientIdleMinutes, 0, 480);
+        });
+    }
+
     [RelayCommand]
     private void ApplyGameLists()
     {
@@ -643,6 +774,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             SkipBlockUnblockConfirmation = string.Equals(_store.GetAppSetting(DialogService.SkipBlockUnblockConfirmKey), "true", StringComparison.OrdinalIgnoreCase);
             SelectedTheme = _configStore.LoadThemePreference();
             SelectedArchetypeOverride = _sleepControl.Settings.ArchetypeOverride;
+            HydrateSharedPolicyFromSettings(_sleepControl.Settings);
             OnPropertyChanged(nameof(DetectedArchetypeDescription));
             GameAllowlistText = string.Join(", ", _sleepControl.Settings.GameFilters?.Allowlist ?? []);
             GameIgnoreListText = string.Join(", ", _sleepControl.Settings.GameFilters?.IgnoreList ?? []);
@@ -871,9 +1003,10 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
                 if (setting is null) return (true, step.NewValue);
                 var parts = setting.ScopeId.Split('|', 2);
                 if (parts.Length != 2) return (true, step.NewValue);
-                var res = await _runner.RunAsync(CommandBuilder.BuildQueryNicWakeProperties(), ct).ConfigureAwait(false);
-                if (!res.IsSuccess) return (false, "Get-NetAdapterAdvancedProperty failed");
-                var nics = WindowsPowerSettingsInspector.ParseNicWakePropertiesJson(res.StandardOutput);
+                var nics = await WindowsPowerSettingsInspector
+                    .QueryNicWakePropertiesWithFallbackAsync(_runner, ct)
+                    .ConfigureAwait(false);
+                if (nics is null) return (false, "NIC wake property query failed");
                 var match = nics.FirstOrDefault(n =>
                     string.Equals(n.RegistryKeyword.Trim(), parts[1].Trim(), StringComparison.OrdinalIgnoreCase)
                     && (string.Equals(n.AdapterName, parts[0], StringComparison.OrdinalIgnoreCase)
@@ -926,11 +1059,13 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         {
             var json = await File.ReadAllTextAsync(path);
             var res = _stateExportService.ImportFromJson(json, DateTimeOffset.UtcNow);
+            await _sleepControl.ReloadFromStoreAsync().ConfigureAwait(true);
             ReloadChangeLogAndSettingsFromStore();
             _monitoring.ReloadRuntimeSettings();
             _onStateMutated();
             _showFeedback(
-                $"Imported {res.EntitiesImported} entity(ies), {res.ManagedSettingsImported} setting(s), {res.ExternalNotesImported} note(s).",
+                $"Imported {res.EntitiesImported} entity(ies), {res.ManagedSettingsImported} setting(s), {res.ExternalNotesImported} note(s)" +
+                (res.LearnedProfileImported ? ", and learned profile." : "."),
                 false);
         }
         catch (Exception ex)

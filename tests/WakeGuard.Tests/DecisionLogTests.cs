@@ -175,19 +175,17 @@ public sealed class DecisionLogTests(ITestOutputHelper output) : IDisposable
     {
         var present = Snap(TimeSpan.FromSeconds(20));
         var away = Snap(TimeSpan.FromMinutes(3));
+        var displayOff = away with { DisplayPowerState = DisplayState.Off };
 
         // A window showing live readouts refreshes every second, whatever the mode
         Assert.Equal(TickCadence.LiveUi, TickCadence.Next(SleepControlMode.MonitorOnly, present, liveUi: true));
 
         foreach (var mode in new[] { SleepControlMode.Heuristic, SleepControlMode.AutoSleep })
         {
-            Assert.Equal(TickCadence.Present, TickCadence.Next(mode, present, liveUi: false));
+            Assert.Equal(TickCadence.Away, TickCadence.Next(mode, present, liveUi: false));
             Assert.Equal(TickCadence.Away, TickCadence.Next(mode, away, liveUi: false));
+            Assert.Equal(TickCadence.DisplayOff, TickCadence.Next(mode, displayOff, liveUi: false));
         }
-
-        // A controller in use is someone at the PC, though the keyboard and mouse are idle
-        var gaming = away with { HasConnectedController = true, ControllerIdle = TimeSpan.FromSeconds(4) };
-        Assert.Equal(TickCadence.Present, TickCadence.Next(SleepControlMode.Heuristic, gaming, liveUi: false));
 
         // Modes that decide nothing from moment to moment
         Assert.Equal(TickCadence.Present, TickCadence.Next(SleepControlMode.KeepAwake, away, liveUi: false));
@@ -195,7 +193,11 @@ public sealed class DecisionLogTests(ITestOutputHelper output) : IDisposable
 
         // Before the first tick: assume it matters
         Assert.Equal(TickCadence.Away, TickCadence.Next(null, null, liveUi: false));
-        Assert.True(TickCadence.LiveUi < TickCadence.Away && TickCadence.Away < TickCadence.Present);
+        Assert.Equal(TimeSpan.FromSeconds(1), TickCadence.LiveUi);
+        Assert.Equal(TimeSpan.FromSeconds(3), TickCadence.Away);
+        Assert.Equal(TimeSpan.FromSeconds(5), TickCadence.DisplayOff);
+        Assert.Equal(TimeSpan.FromSeconds(10), TickCadence.Present);
+        Assert.True(TickCadence.LiveUi < TickCadence.Away && TickCadence.Away < TickCadence.DisplayOff && TickCadence.DisplayOff < TickCadence.Present);
     }
 
     [Fact]
@@ -213,6 +215,8 @@ public sealed class DecisionLogTests(ITestOutputHelper output) : IDisposable
         Assert.True(TickCadence.ShouldScanWakelocks(here, liveUi: true, justScanned));
         // Just walked away: the next timed scan runs
         Assert.True(TickCadence.ShouldScanWakelocks(TickCadence.PresentWithin, liveUi: false, justScanned));
+        // Active violations poll at 15s (not 5s)
+        Assert.Equal(TimeSpan.FromSeconds(15), TickCadence.WakelockScanInterval(here, liveUi: false, hasActiveViolation: true));
     }
 
     /// <summary>

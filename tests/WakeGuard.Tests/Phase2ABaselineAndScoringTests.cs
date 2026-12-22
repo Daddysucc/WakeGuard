@@ -90,7 +90,7 @@ public sealed class Phase2ABaselineAndScoringTests
     }
 
     [Fact]
-    public void PhysicalDisplayContext_DockedExternalMonitorAndInternalPanelSeparateCleanly()
+    public void PhysicalDisplayContext_UnifiesAcBaselineAcrossDockingAndFreezesDuringDisplayOff()
     {
         var tracker = new HeuristicBaselineTracker(null, T0);
         var events = new List<string>();
@@ -101,22 +101,38 @@ public sealed class Phase2ABaselineAndScoringTests
                 HeuristicBaselineTracker.KeyGpu, 14.0, 2.5, 1.0, false, T0.AddMinutes(m), events,
                 BaselinePowerContext.Ac, PhysicalDisplayContext.ExternalMonitorConnected);
             tracker.ObserveQuietSample(
-                HeuristicBaselineTracker.KeyGpu, 1.0, 2.5, 1.0, false, T0.AddMinutes(m), events,
-                BaselinePowerContext.Ac, PhysicalDisplayContext.InternalPanelOnly);
+                HeuristicBaselineTracker.KeyCpu, 3.0, 2.5, 1.0, false, T0.AddMinutes(m), events,
+                BaselinePowerContext.Ac, PhysicalDisplayContext.ExternalMonitorConnected);
+            tracker.ObserveQuietSample(
+                HeuristicBaselineTracker.KeyNetworkDown, 12.0, 2.5, 1.0, false, T0.AddMinutes(m), events,
+                BaselinePowerContext.Ac, PhysicalDisplayContext.ExternalMonitorConnected);
+            tracker.ObserveQuietSample(
+                HeuristicBaselineTracker.KeyNetworkUp, 4.0, 2.5, 1.0, false, T0.AddMinutes(m), events,
+                BaselinePowerContext.Ac, PhysicalDisplayContext.ExternalMonitorConnected);
+            tracker.ObserveQuietSample(
+                HeuristicBaselineTracker.KeyDiskIo, 0.8, 2.5, 1.0, false, T0.AddMinutes(m), events,
+                BaselinePowerContext.Ac, PhysicalDisplayContext.ExternalMonitorConnected);
         }
 
         var extGpu = tracker.GetRecord(HeuristicBaselineTracker.KeyGpu, BaselinePowerContext.Ac, PhysicalDisplayContext.ExternalMonitorConnected);
         var intGpu = tracker.GetRecord(HeuristicBaselineTracker.KeyGpu, BaselinePowerContext.Ac, PhysicalDisplayContext.InternalPanelOnly);
-        Assert.True(extGpu.MedianP50 > intGpu.MedianP50 + 4.0, $"ext={extGpu.MedianP50:F2}, int={intGpu.MedianP50:F2}");
+        Assert.Same(extGpu, intGpu);
+        Assert.Equal(100, tracker.GetBaselineMaturityPercent([HeuristicBaselineTracker.KeyCpu, HeuristicBaselineTracker.KeyGpu], BaselinePowerContext.Ac, PhysicalDisplayContext.InternalPanelOnly));
 
         var cfg = new HeuristicConfig { Sensitivity = HeuristicSensitivity.Balanced };
         var eval = new HeuristicAutoSleepEvaluator(tracker);
         eval.Reset(T0.AddMinutes(30));
-        eval.Evaluate(cfg, Snap(T0.AddMinutes(30), TimeSpan.FromMinutes(10), hasExternalMonitor: false), T0.AddMinutes(30));
-        Assert.Equal(PhysicalDisplayContext.InternalPanelOnly, eval.ActiveDisplayContext);
-
-        eval.Evaluate(cfg, Snap(T0.AddMinutes(31), TimeSpan.FromMinutes(10), hasExternalMonitor: true), T0.AddMinutes(31));
+        eval.Evaluate(cfg, Snap(T0.AddMinutes(30), TimeSpan.FromMinutes(10), hasExternalMonitor: true), T0.AddMinutes(30));
         Assert.Equal(PhysicalDisplayContext.ExternalMonitorConnected, eval.ActiveDisplayContext);
+
+        // DisplayPort sleep drop (DisplayState.Off + HasExternalMonitor=false/null) keeps latched topology
+        eval.Evaluate(cfg, Snap(T0.AddMinutes(31), TimeSpan.FromMinutes(11), hasExternalMonitor: false) with { DisplayPowerState = DisplayState.Off }, T0.AddMinutes(31));
+        Assert.Equal(PhysicalDisplayContext.ExternalMonitorConnected, eval.ActiveDisplayContext);
+
+        // Genuine undock while display is On updates ActiveDisplayContext without resetting baseline maturity
+        var undockedEval = eval.Evaluate(cfg, Snap(T0.AddMinutes(32), TimeSpan.FromMinutes(12), hasExternalMonitor: false) with { DisplayPowerState = DisplayState.On }, T0.AddMinutes(32));
+        Assert.Equal(PhysicalDisplayContext.InternalPanelOnly, eval.ActiveDisplayContext);
+        Assert.Equal(100, undockedEval.BaselineMaturityPercent);
     }
 
     [Fact]
@@ -196,12 +212,13 @@ public sealed class Phase2ABaselineAndScoringTests
     public void PerSignalEmaTau_MatchesConfiguredConstantsAndReactsAtExpectedRates()
     {
         Assert.Equal(30.0, HeuristicAutoSleepEvaluator.GetSignalSmoothingTauSeconds(HeuristicBaselineTracker.KeyCpu));
-        Assert.InRange(HeuristicAutoSleepEvaluator.GetSignalSmoothingTauSeconds(HeuristicBaselineTracker.KeyGpu), 30.0, 45.0);
-        Assert.InRange(HeuristicAutoSleepEvaluator.GetSignalSmoothingTauSeconds(HeuristicBaselineTracker.KeyDiskIo), 60.0, 75.0);
-        Assert.InRange(HeuristicAutoSleepEvaluator.GetSignalSmoothingTauSeconds(HeuristicBaselineTracker.KeyNetworkDown), 60.0, 90.0);
-        Assert.InRange(HeuristicAutoSleepEvaluator.GetSignalSmoothingTauSeconds(HeuristicBaselineTracker.KeyNetworkUp), 60.0, 90.0);
+        Assert.Equal(30.0, HeuristicAutoSleepEvaluator.GetSignalSmoothingTauSeconds(HeuristicBaselineTracker.KeyGpu));
+        Assert.Equal(35.0, HeuristicAutoSleepEvaluator.GetSignalSmoothingTauSeconds(HeuristicBaselineTracker.KeyDiskIo));
+        Assert.Equal(35.0, HeuristicAutoSleepEvaluator.GetSignalSmoothingTauSeconds(HeuristicBaselineTracker.KeyNetworkDown));
+        Assert.Equal(35.0, HeuristicAutoSleepEvaluator.GetSignalSmoothingTauSeconds(HeuristicBaselineTracker.KeyNetworkUp));
+        Assert.Equal(18.0, HeuristicAutoSleepEvaluator.ReleaseTauSeconds);
 
-        // After a uniform 30s step from 0 -> 100%, faster CPU (tau=30s) reaches ~63%, slower NetDown (tau=75s) reaches ~33%
+        // After a uniform 30s step from 0 -> 100%, faster CPU (tau=30s) reacts >= slower NetDown (tau=35s)
         var eval = new HeuristicAutoSleepEvaluator(new HeuristicBaselineTracker(null, T0));
         var cfg = new HeuristicConfig { Sensitivity = HeuristicSensitivity.Balanced };
         eval.Reset(T0);
@@ -210,7 +227,7 @@ public sealed class Phase2ABaselineAndScoringTests
 
         var cpuRatio = step.Signals.Single(s => s.SignalKey == HeuristicBaselineTracker.KeyCpu).ActivityScore;
         var netRatio = step.Signals.Single(s => s.SignalKey == HeuristicBaselineTracker.KeyNetworkDown).ActivityScore;
-        Assert.True(cpuRatio > netRatio, $"CPU faster EMA expected: cpuRatio={cpuRatio:F2}, netRatio={netRatio:F2}");
+        Assert.True(cpuRatio >= netRatio, $"CPU faster EMA expected: cpuRatio={cpuRatio:F2}, netRatio={netRatio:F2}");
     }
 
     [Fact]

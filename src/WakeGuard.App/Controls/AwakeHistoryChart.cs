@@ -186,16 +186,34 @@ public sealed class AwakeHistoryChart : Control
             }
         }
 
-        // Compressed (logarithmic) band above the knee: faint reference lines so its scale is readable
-        var knee = ChartScoreScale.Knee(data.HoldThreshold);
+        // Horizontal reference lines: clean [0.00, 1.00] linear scale for normalized scores, or compressed log band for legacy > 1.0 scores.
+        var isNormalized = ChartScoreScale.IsNormalizedScale(data.HoldThreshold, peakScore);
         var faint = new Pen(new ImmutableSolidColorBrush(BrushColor("ChartGuideBrush", Colors.Gray), 0.35), 1, new DashStyle([1, 4], 0));
-        foreach (var gridScore in ChartScoreScale.GridLines)
+        if (isNormalized)
         {
-            if (gridScore <= knee * 1.15) continue;
-            var gy = Math.Round(Y(gridScore)) + 0.5;
-            ctx.DrawLine(faint, new Point(left, gy), new Point(right, gy));
-            var gl = Text(gridScore.ToString("0.0", CultureInfo.InvariantCulture), 10, textMuted);
-            ctx.DrawText(gl, new Point(left + 2, gy - gl.Height));
+            foreach (var gridScore in ChartScoreScale.NormalizedGridLines)
+            {
+                if (Math.Abs(gridScore - data.HoldThreshold) < 0.06 || Math.Abs(gridScore - data.ReleaseThreshold) < 0.06)
+                {
+                    continue;
+                }
+                var gy = Math.Round(Y(gridScore)) + 0.5;
+                ctx.DrawLine(faint, new Point(left, gy), new Point(right, gy));
+                var gl = Text(gridScore.ToString("0.00", CultureInfo.InvariantCulture), 10, textMuted);
+                ctx.DrawText(gl, new Point(left + 2, gy - gl.Height));
+            }
+        }
+        else
+        {
+            var knee = ChartScoreScale.Knee(data.HoldThreshold);
+            foreach (var gridScore in ChartScoreScale.GridLines)
+            {
+                if (gridScore <= knee * 1.15) continue;
+                var gy = Math.Round(Y(gridScore)) + 0.5;
+                ctx.DrawLine(faint, new Point(left, gy), new Point(right, gy));
+                var gl = Text(gridScore.ToString("0.0", CultureInfo.InvariantCulture), 10, textMuted);
+                ctx.DrawText(gl, new Point(left + 2, gy - gl.Height));
+            }
         }
 
         // Thresholds
@@ -531,6 +549,11 @@ public static class ChartScoreScale
 
     public static IReadOnlyList<double> GridLines { get; } = [1.0, 2.0, 4.0];
 
+    public static IReadOnlyList<double> NormalizedGridLines { get; } = [0.25, 0.50, 0.75, 1.00];
+
+    public static bool IsNormalizedScale(double holdThreshold, double peakScore) =>
+        holdThreshold <= 0.525 && peakScore <= 1.05;
+
     public static double Knee(double holdThreshold) => Math.Max(0.5, holdThreshold * 1.15);
 
     /// <summary>Height fraction (0 = bottom, 1 = top) for <paramref name="score"/>.</summary>
@@ -539,6 +562,11 @@ public static class ChartScoreScale
         if (!(score > 0))
         {
             return 0; // also catches NaN
+        }
+
+        if (IsNormalizedScale(holdThreshold, peakScore))
+        {
+            return Math.Clamp(score, 0.0, 1.0);
         }
 
         var knee = Knee(holdThreshold);

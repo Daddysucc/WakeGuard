@@ -18,6 +18,10 @@ public interface IPowerSchemeReader
 public sealed partial class Win32PowerSchemeReader : IPowerSchemeReader
 {
     private const uint ErrorSuccess = 0;
+    private const uint ErrorNoMoreItems = 259;
+    private const uint AccessScheme = 16;
+
+    private static readonly Lazy<bool> CachedHasRealSystemBattery = new(ProbeHasRealSystemBattery);
 
     public ActivePowerPlanInfo ReadActivePlan()
     {
@@ -74,7 +78,8 @@ public sealed partial class Win32PowerSchemeReader : IPowerSchemeReader
                 return null;
             }
 
-            var name = Encoding.Unicode.GetString(buffer, 0, (int)size).TrimEnd('\0');
+            var byteCount = (int)(Math.Min(size, (uint)buffer.Length) & ~1u);
+            var name = Encoding.Unicode.GetString(buffer, 0, byteCount).TrimEnd('\0');
             return string.IsNullOrWhiteSpace(name) ? null : name;
         }
         catch
@@ -127,17 +132,142 @@ public sealed partial class Win32PowerSchemeReader : IPowerSchemeReader
         return value;
     }
 
-    /// <summary>True only when Windows reports the AC line as offline (desktops and unknown states count as AC).</summary>
+    /// <summary>
+    /// Enumerates all Windows power schemes directly via <c>PowrProf!PowerEnumerate</c>, bypassing
+    /// localized <c>powercfg /l</c> text parsing and child process spawns.
+    /// </summary>
+    public static IReadOnlyList<(Guid PlanGuid, string Name, bool IsActive)> TryEnumeratePowerSchemes()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return [];
+        }
+
+        var results = new List<(Guid PlanGuid, string Name, bool IsActive)>();
+        var activeGuid = Guid.Empty;
+        try
+        {
+            if (PowerGetActiveScheme(IntPtr.Zero, out var activePtr) == ErrorSuccess && activePtr != IntPtr.Zero)
+            {
+                try
+                {
+                    activeGuid = Marshal.PtrToStructure<Guid>(activePtr);
+                }
+                finally
+                {
+                    LocalFree(activePtr);
+                }
+            }
+
+            var buffer = new byte[16];
+            for (uint index = 0; index < 256; index++)
+            {
+                uint size = (uint)buffer.Length;
+                var err = PowerEnumerate(IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, AccessScheme, index, buffer, ref size);
+                if (err == ErrorNoMoreItems)
+                {
+                    break;
+                }
+                if (err != ErrorSuccess || size < 16)
+                {
+                    continue;
+                }
+
+                var guid = new Guid(buffer);
+                var name = TryReadFriendlyName(guid) ?? guid.ToString("D");
+                results.Add((guid, name, guid == activeGuid));
+            }
+        }
+        catch
+        {
+            // Callers fall back to powercfg /l
+        }
+
+        return results;
+    }
+
+    /// <summary>
+    /// True only when Windows reports a genuine non-UPS system battery (<c>SystemBatteriesPresent != 0</c>
+    /// and <c>BatteriesAreShortTerm == 0</c>), matching <c>WindowsSystemPowerController.ProbePowerCapabilities</c>.
+    /// </summary>
+    public static bool HasRealSystemBattery() => CachedHasRealSystemBattery.Value;
+
+    private static bool ProbeHasRealSystemBattery()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return false;
+        }
+
+        try
+        {
+            if (!GetPwrCapabilities(out var caps))
+            {
+                return true;
+            }
+            return caps.SystemBatteriesPresent != 0 && caps.BatteriesAreShortTerm == 0;
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
+    /// <summary>True only when Windows reports the AC line as offline on a real non-UPS battery.</summary>
     private static bool IsRunningOnBattery()
     {
         try
         {
-            return GetSystemPowerStatus(out var status) && status.ACLineStatus == 0;
+            return HasRealSystemBattery() && GetSystemPowerStatus(out var status) && status.ACLineStatus == 0;
         }
         catch
         {
             return false;
         }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SystemPowerCapabilities
+    {
+        public byte PowerButtonPresent;
+        public byte SleepButtonPresent;
+        public byte LidPresent;
+        public byte SystemS1;
+        public byte SystemS2;
+        public byte SystemS3;
+        public byte SystemS4;
+        public byte SystemS5;
+        public byte HiberFilePresent;
+        public byte FullWake;
+        public byte VideoDimPresent;
+        public byte ApmPresent;
+        public byte UpsPresent;
+        public byte ThermalControl;
+        public byte ProcessorThrottle;
+        public byte ProcessorMinThrottle;
+        public byte ProcessorMaxThrottle;
+        public byte FastSystemS4;
+        public byte Hiberboot;
+        public byte WakeAlarmPresent;
+        public byte AoAc;
+        public byte DiskSpinDown;
+        public byte HiberFileType;
+        public byte AoAcConnectivitySupported;
+        public byte Spare3_0;
+        public byte Spare3_1;
+        public byte Spare3_2;
+        public byte Spare3_3;
+        public byte Spare3_4;
+        public byte Spare3_5;
+        public byte SystemBatteriesPresent;
+        public byte BatteriesAreShortTerm;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 24)]
+        public byte[]? BatteryScale;
+        public int AcOnLineWake;
+        public int SoftLidWake;
+        public int RtcWake;
+        public int MinDeviceWakeState;
+        public int DefaultLowLatencyWake;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -150,6 +280,20 @@ public sealed partial class Win32PowerSchemeReader : IPowerSchemeReader
         public int BatteryLifeTime;
         public int BatteryFullLifeTime;
     }
+
+    [DllImport("powrprof.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetPwrCapabilities(out SystemPowerCapabilities lpSystemPowerCapabilities);
+
+    [LibraryImport("powrprof.dll")]
+    private static partial uint PowerEnumerate(
+        IntPtr rootPowerKey,
+        IntPtr schemeGuid,
+        IntPtr subGroupOfPowerSettingsGuid,
+        uint accessFlags,
+        uint index,
+        [Out] byte[] buffer,
+        ref uint bufferSize);
 
     [LibraryImport("kernel32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]

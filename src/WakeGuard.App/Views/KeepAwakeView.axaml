@@ -464,7 +464,7 @@
                 </StackPanel>
             </Border>
 
-            <!-- Bottom Cards: Startup & Wake Behavior + Quick Power Actions -->
+            <!-- Bottom Cards: Wake Behavior + Quick Power Actions -->
             <Grid ColumnDefinitions="*,14,*">
                 <Border
                     Grid.Column="0"
@@ -473,35 +473,7 @@
                     IsEnabled="{Binding AreManualRulesEnabled}"
                     Classes.paused-section="{Binding !AreManualRulesEnabled}">
                     <StackPanel Spacing="10">
-                        <TextBlock Classes="card-title" Text="Startup &amp; Wake Behavior" />
-
-                        <RadioButton
-                            GroupName="StartupKeepAwakeGroup"
-                            IsChecked="{Binding AlwaysMonitorOnlyOnStartup}"
-                            Content="Always start in Monitor Only mode (Recommended)"
-                            ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.StartupModeTooltip}" />
-                        <RadioButton
-                            GroupName="StartupKeepAwakeGroup"
-                            IsChecked="{Binding RestoreHeuristicOnLaunch}"
-                            Content="Restore Heuristic Auto-Sleep on app launch"
-                            ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.ModeHeuristicTooltip}" />
-                        <StackPanel Spacing="6">
-                            <RadioButton
-                                GroupName="StartupKeepAwakeGroup"
-                                IsChecked="{Binding AutoStartOnLaunch}"
-                                Content="Auto-start Keep Awake on app launch"
-                                ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.StartupModeTooltip}" />
-                            <ComboBox
-                                Margin="26,0,0,0"
-                                HorizontalAlignment="Stretch"
-                                IsEnabled="{Binding AutoStartOnLaunch}"
-                                ItemsSource="{Binding PresetDurationChoices}"
-                                SelectedValue="{Binding StartupDurationMinutes}"
-                                SelectedValueBinding="{ReflectionBinding Minutes}"
-                                ToolTip.Tip="Default Keep Awake duration when auto-starting on WakeGuard launch." />
-                        </StackPanel>
-
-                        <Border Classes="divider" />
+                        <TextBlock Classes="card-title" Text="Wake Behavior" />
 
                         <StackPanel Spacing="8">
                             <controls:SettingRowControl
@@ -515,6 +487,22 @@
                                 SelectedValue="{Binding WakeDurationMinutes}"
                                 SelectedValueBinding="{ReflectionBinding Minutes}"
                                 ToolTip.Tip="Duration to hold the PC awake automatically after waking from sleep." />
+                        </StackPanel>
+
+                        <Border Classes="divider" />
+
+                        <StackPanel Spacing="6">
+                            <TextBlock
+                                Text="Launch startup behavior is managed in General &#x2192; On WakeGuard Launch."
+                                FontSize="11.5"
+                                Foreground="{DynamicResource TextMutedBrush}"
+                                TextWrapping="Wrap" />
+                            <Button
+                                Theme="{StaticResource GhostButton}"
+                                HorizontalAlignment="Left"
+                                Content="Configure in General"
+                                Command="{Binding OpenGeneralSettingsCommand}"
+                                ToolTip.Tip="Open General settings to change what mode WakeGuard enters on launch." />
                         </StackPanel>
                     </StackPanel>
                 </Border>
@@ -534,9 +522,12 @@
                                 FontSize="10.5"
                                 FontWeight="SemiBold"
                                 Foreground="{DynamicResource TextMutedBrush}" />
-                            <Grid ColumnDefinitions="1.35*,*,*" ColumnSpacing="8">
+                            <Grid ColumnDefinitions="*,*" RowDefinitions="Auto,Auto" ColumnSpacing="8" RowSpacing="8">
                                 <Button
+                                    x:Name="QuickTurnOffDisplaysButton"
+                                    Grid.Row="0"
                                     Grid.Column="0"
+                                    Grid.ColumnSpan="2"
                                     HorizontalAlignment="Stretch"
                                     Content="Turn Off Displays"
                                     Theme="{StaticResource SecondaryButton}"
@@ -544,7 +535,9 @@
                                     Command="{Binding ExecuteQuickActionCommand}"
                                     CommandParameter="TurnOffDisplays" />
                                 <Button
-                                    Grid.Column="1"
+                                    x:Name="QuickLockPcButton"
+                                    Grid.Row="1"
+                                    Grid.Column="0"
                                     HorizontalAlignment="Stretch"
                                     Content="Lock PC"
                                     Theme="{StaticResource SecondaryButton}"
@@ -552,7 +545,9 @@
                                     Command="{Binding ExecuteQuickActionCommand}"
                                     CommandParameter="LockPc" />
                                 <Button
-                                    Grid.Column="2"
+                                    x:Name="QuickSignOutButton"
+                                    Grid.Row="1"
+                                    Grid.Column="1"
                                     HorizontalAlignment="Stretch"
                                     Content="Sign Out"
                                     Theme="{StaticResource SecondaryButton}"
@@ -572,6 +567,7 @@
                                 Foreground="{DynamicResource TextMutedBrush}" />
                             <Grid ColumnDefinitions="*,*" RowDefinitions="Auto,Auto" ColumnSpacing="8" RowSpacing="8">
                                 <Button
+                                    x:Name="QuickSleepNowButton"
                                     Grid.Row="0"
                                     Grid.Column="0"
                                     HorizontalAlignment="Stretch"
@@ -581,15 +577,19 @@
                                     Command="{Binding ExecuteQuickActionCommand}"
                                     CommandParameter="Sleep" />
                                 <Button
+                                    x:Name="QuickHibernateButton"
                                     Grid.Row="0"
                                     Grid.Column="1"
                                     HorizontalAlignment="Stretch"
                                     Content="Hibernate"
                                     Theme="{StaticResource SecondaryButton}"
-                                    ToolTip.Tip="Release Keep Awake holds and hibernate the PC after a cancelable countdown."
+                                    IsEnabled="{Binding IsHibernateAvailable}"
+                                    ToolTip.ShowOnDisabled="True"
+                                    ToolTip.Tip="{Binding HibernateQuickActionTooltip}"
                                     Command="{Binding ExecuteQuickActionCommand}"
                                     CommandParameter="Hibernate" />
                                 <Button
+                                    x:Name="QuickRestartButton"
                                     Grid.Row="1"
                                     Grid.Column="0"
                                     HorizontalAlignment="Stretch"
@@ -600,6 +600,7 @@
                                     Command="{Binding ExecuteQuickActionCommand}"
                                     CommandParameter="Restart" />
                                 <Button
+                                    x:Name="QuickShutDownButton"
                                     Grid.Row="1"
                                     Grid.Column="1"
                                     HorizontalAlignment="Stretch"

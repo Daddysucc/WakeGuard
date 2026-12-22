@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -5,6 +7,43 @@ using WakeGuard.Core.Models;
 using WakeGuard.Core.Services;
 
 namespace WakeGuard.Core.Storage;
+
+/// <summary>
+/// Shared writability probing for portable non-admin fallback when <c>%ProgramData%</c> is read-only.
+/// </summary>
+public static class StoragePathHelper
+{
+    private static readonly ConcurrentDictionary<string, bool> WritabilityCache = new(StringComparer.OrdinalIgnoreCase);
+
+    public static bool IsDirectoryWritable(string directoryPath)
+    {
+        if (string.IsNullOrWhiteSpace(directoryPath))
+        {
+            return false;
+        }
+
+        var full = Path.GetFullPath(directoryPath);
+        return WritabilityCache.GetOrAdd(full, static path => ProbeDirectoryWritable(path));
+    }
+
+    internal static bool ProbeDirectoryWritable(string directoryPath)
+    {
+        try
+        {
+            Directory.CreateDirectory(directoryPath);
+            var probePath = Path.Combine(directoryPath, $".wg-write-probe-{Guid.NewGuid():N}.tmp");
+            using (var fs = new FileStream(probePath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose))
+            {
+                fs.WriteByte(0);
+            }
+            return true;
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or NotSupportedException or System.Security.SecurityException)
+        {
+            return false;
+        }
+    }
+}
 
 public sealed record LearnedProfileExportDocument(
     int ProfileSchemaVersion,
@@ -109,28 +148,41 @@ public static class LearnedProfileMigrator
 }
 
 /// <summary>
-/// Persists the learned heuristic profile per Windows user SID under <c>%LocalAppData%\WakeGuard\Profiles\&lt;SID&gt;\learned-profile.json</c>
-/// and handles schema-validated, log-free JSON export/import.
+/// Persists the learned heuristic profile per interactive Windows user SID under
+/// <c>%ProgramData%\WakeGuard\Profiles\&lt;InteractiveUserSid&gt;\learned-profile.json</c>
+/// (falling back to <c>%LocalAppData%\WakeGuard\Profiles\&lt;InteractiveUserSid&gt;\learned-profile.json</c>
+/// when <c>%ProgramData%</c> is not writable) and handles schema-validated, log-free JSON export/import.
 /// </summary>
-public sealed class UserLearnedProfileStore
+public sealed partial class UserLearnedProfileStore
 {
+    private const int WtsUserName = 5;
+    private const int WtsDomainName = 7;
+
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         WriteIndented = true,
         PropertyNameCaseInsensitive = true,
+        NumberHandling = JsonNumberHandling.AllowNamedFloatingPointLiterals,
         Converters = { new JsonStringEnumConverter() }
     };
 
-    public UserLearnedProfileStore(string? profileFilePath = null)
+    private readonly bool _usedDefaultPath;
+    private readonly Action<string, Exception?>? _diagnosticLogger;
+
+    public UserLearnedProfileStore(string? profileFilePath = null, Action<string, Exception?>? diagnosticLogger = null)
     {
+        _diagnosticLogger = diagnosticLogger;
         UserSid = ResolveCurrentUserSid();
-        ProfileFilePath = string.IsNullOrWhiteSpace(profileFilePath)
+        _usedDefaultPath = string.IsNullOrWhiteSpace(profileFilePath);
+        ProfileFilePath = _usedDefaultPath
             ? GetDefaultProfilePath(UserSid)
-            : profileFilePath;
+            : profileFilePath!;
     }
 
     public string UserSid { get; }
     public string ProfileFilePath { get; }
+    public string BackupFilePath => $"{ProfileFilePath}.bak";
+    public string CorruptBackupFilePath => $"{ProfileFilePath}.corrupt";
 
     public static string ResolveCurrentUserSid()
     {
@@ -138,6 +190,12 @@ public sealed class UserLearnedProfileStore
         {
             if (OperatingSystem.IsWindows())
             {
+                var interactiveSid = TryResolveInteractiveSessionUserSid();
+                if (!string.IsNullOrWhiteSpace(interactiveSid))
+                {
+                    return interactiveSid;
+                }
+
                 using var identity = WindowsIdentity.GetCurrent();
                 var sid = identity.User?.Value;
                 if (!string.IsNullOrWhiteSpace(sid))
@@ -154,43 +212,274 @@ public sealed class UserLearnedProfileStore
         return string.IsNullOrWhiteSpace(Environment.UserName) ? "default" : Environment.UserName;
     }
 
-    public static string GetDefaultProfilePath(string? userSid = null)
+    private static string? TryResolveProcessTokenSid()
     {
-        var sid = SanitizePathSegment(string.IsNullOrWhiteSpace(userSid) ? ResolveCurrentUserSid() : userSid);
-        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        if (string.IsNullOrWhiteSpace(localAppData))
+        try
         {
-            localAppData = Path.GetTempPath();
+            if (OperatingSystem.IsWindows())
+            {
+                using var identity = WindowsIdentity.GetCurrent();
+                return identity.User?.Value;
+            }
         }
-        return Path.Combine(localAppData, "WakeGuard", "Profiles", sid, "learned-profile.json");
+        catch
+        {
+            // Ignore
+        }
+        return null;
     }
 
-    public HeuristicBaselineState? Load(DateTimeOffset? nowUtc = null)
+    private static string? TryResolveInteractiveSessionUserSid()
     {
-        if (!File.Exists(ProfileFilePath))
+        if (!OperatingSystem.IsWindows())
         {
             return null;
         }
 
         try
         {
-            var raw = File.ReadAllText(ProfileFilePath);
+            if (!ProcessIdToSessionId(Environment.ProcessId, out var sessionId) || sessionId <= 0)
+            {
+                return null;
+            }
+
+            var userName = TryQuerySessionString(sessionId, WtsUserName);
+            if (string.IsNullOrWhiteSpace(userName))
+            {
+                return null;
+            }
+
+            var domain = TryQuerySessionString(sessionId, WtsDomainName);
+            var account = string.IsNullOrWhiteSpace(domain)
+                ? new NTAccount(userName)
+                : new NTAccount(domain, userName);
+            return ((SecurityIdentifier)account.Translate(typeof(SecurityIdentifier))).Value;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static string? TryQuerySessionString(int sessionId, int infoClass)
+    {
+        var buffer = IntPtr.Zero;
+        try
+        {
+            if (WTSQuerySessionInformationW(IntPtr.Zero, sessionId, infoClass, out buffer, out var bytes)
+                && buffer != IntPtr.Zero
+                && bytes > 0)
+            {
+                var value = Marshal.PtrToStringUni(buffer)?.Trim('\0', ' ');
+                return string.IsNullOrWhiteSpace(value) ? null : value;
+            }
+        }
+        catch
+        {
+            // Ignore WTS failures
+        }
+        finally
+        {
+            if (buffer != IntPtr.Zero)
+            {
+                WTSFreeMemory(buffer);
+            }
+        }
+
+        return null;
+    }
+
+    public static string GetDefaultProfilePath(
+        string? userSid = null,
+        string? programDataRoot = null,
+        string? localAppDataRoot = null)
+    {
+        var sid = SanitizePathSegment(string.IsNullOrWhiteSpace(userSid) ? ResolveCurrentUserSid() : userSid);
+        var programData = string.IsNullOrWhiteSpace(programDataRoot)
+            ? Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData)
+            : programDataRoot;
+        var localAppData = string.IsNullOrWhiteSpace(localAppDataRoot)
+            ? Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
+            : localAppDataRoot;
+        if (string.IsNullOrWhiteSpace(localAppData))
+        {
+            localAppData = Path.GetTempPath();
+        }
+
+        if (!string.IsNullOrWhiteSpace(programData))
+        {
+            var primaryDir = Path.Combine(programData, "WakeGuard", "Profiles", sid);
+            if (StoragePathHelper.IsDirectoryWritable(primaryDir))
+            {
+                return Path.Combine(primaryDir, "learned-profile.json");
+            }
+        }
+
+        return Path.Combine(localAppData, "WakeGuard", "Profiles", sid, "learned-profile.json");
+    }
+
+    public HeuristicBaselineState? Load(DateTimeOffset? nowUtc = null)
+    {
+        var effectiveNow = nowUtc ?? DateTimeOffset.UtcNow;
+
+        if (!File.Exists(ProfileFilePath))
+        {
+            var fromBackup = TryLoadAndMigrateFile(BackupFilePath, effectiveNow, out var backupEx);
+            if (fromBackup is not null)
+            {
+                _diagnosticLogger?.Invoke($"Primary learned profile '{ProfileFilePath}' missing; recovered from .bak.", backupEx);
+                TrySaveSilently(fromBackup, effectiveNow);
+                return fromBackup;
+            }
+
+            if (_usedDefaultPath)
+            {
+                var migrated = TryMigrateFromLegacyLocalAppData(effectiveNow);
+                if (migrated is not null)
+                {
+                    return migrated;
+                }
+            }
+
+            return null;
+        }
+
+        var loaded = TryLoadAndMigrateFile(ProfileFilePath, effectiveNow, out var primaryError);
+        if (loaded is not null)
+        {
+            return loaded;
+        }
+
+        _diagnosticLogger?.Invoke(
+            $"Failed to load learned profile '{ProfileFilePath}'; attempting .bak recovery.",
+            primaryError);
+        TryCopyCorruptFile(ProfileFilePath, CorruptBackupFilePath);
+
+        var recovered = TryLoadAndMigrateFile(BackupFilePath, effectiveNow, out var backupError);
+        if (recovered is not null)
+        {
+            _diagnosticLogger?.Invoke(
+                $"Recovered learned profile '{ProfileFilePath}' from backup '{BackupFilePath}'.",
+                null);
+            TrySaveSilently(recovered, effectiveNow);
+            return recovered;
+        }
+
+        if (backupError is not null)
+        {
+            _diagnosticLogger?.Invoke(
+                $"Backup learned profile '{BackupFilePath}' also failed to load.",
+                backupError);
+        }
+
+        return null;
+    }
+
+    private HeuristicBaselineState? TryMigrateFromLegacyLocalAppData(DateTimeOffset nowUtc)
+    {
+        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (string.IsNullOrWhiteSpace(localAppData))
+        {
+            return null;
+        }
+
+        var candidateSids = new List<string> { UserSid };
+        var processSid = TryResolveProcessTokenSid();
+        if (!string.IsNullOrWhiteSpace(processSid) && !string.Equals(processSid, UserSid, StringComparison.OrdinalIgnoreCase))
+        {
+            candidateSids.Add(processSid);
+        }
+
+        foreach (var rawSid in candidateSids)
+        {
+            var sid = SanitizePathSegment(rawSid);
+            var legacyPath = Path.Combine(localAppData, "WakeGuard", "Profiles", sid, "learned-profile.json");
+            if (string.Equals(Path.GetFullPath(legacyPath), Path.GetFullPath(ProfileFilePath), StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            if (!File.Exists(legacyPath))
+            {
+                continue;
+            }
+
+            var migrated = TryLoadAndMigrateFile(legacyPath, nowUtc, out var err);
+            if (migrated is not null)
+            {
+                _diagnosticLogger?.Invoke($"Migrated legacy learned profile from '{legacyPath}' to '{ProfileFilePath}'.", null);
+                TrySaveSilently(migrated, migrated.LastSavedUtc != default ? migrated.LastSavedUtc : nowUtc);
+                return migrated;
+            }
+
+            if (err is not null)
+            {
+                _diagnosticLogger?.Invoke($"Legacy learned profile '{legacyPath}' could not be migrated.", err);
+            }
+        }
+
+        return null;
+    }
+
+    private static HeuristicBaselineState? TryLoadAndMigrateFile(
+        string path,
+        DateTimeOffset nowUtc,
+        out Exception? error)
+    {
+        error = null;
+        if (!File.Exists(path))
+        {
+            return null;
+        }
+
+        try
+        {
+            var raw = File.ReadAllText(path);
             if (string.IsNullOrWhiteSpace(raw))
             {
+                error = new InvalidDataException("Profile file is empty.");
                 return null;
             }
 
             var parsed = JsonSerializer.Deserialize<HeuristicBaselineState>(raw, JsonOptions);
             if (parsed is null || parsed.Signals is null)
             {
+                error = new InvalidDataException("Profile JSON deserialized without a Signals dictionary.");
                 return null;
             }
 
-            return LearnedProfileMigrator.MigrateToCurrent(parsed, nowUtc ?? DateTimeOffset.UtcNow);
+            return LearnedProfileMigrator.MigrateToCurrent(parsed, nowUtc);
+        }
+        catch (Exception ex)
+        {
+            error = ex;
+            return null;
+        }
+    }
+
+    private static void TryCopyCorruptFile(string sourcePath, string corruptPath)
+    {
+        try
+        {
+            if (File.Exists(sourcePath))
+            {
+                File.Copy(sourcePath, corruptPath, overwrite: true);
+            }
         }
         catch
         {
-            return null;
+            // Best-effort forensic copy
+        }
+    }
+
+    private void TrySaveSilently(HeuristicBaselineState baseline, DateTimeOffset nowUtc)
+    {
+        try
+        {
+            Save(baseline, nowUtc);
+        }
+        catch (Exception ex)
+        {
+            _diagnosticLogger?.Invoke($"Failed to persist recovered learned profile '{ProfileFilePath}'.", ex);
         }
     }
 
@@ -211,6 +500,17 @@ public sealed class UserLearnedProfileStore
         try
         {
             File.WriteAllText(tempPath, json);
+            if (File.Exists(ProfileFilePath))
+            {
+                try
+                {
+                    File.Copy(ProfileFilePath, BackupFilePath, overwrite: true);
+                }
+                catch
+                {
+                    // Best-effort rolling backup before atomic replace
+                }
+            }
             File.Move(tempPath, ProfileFilePath, overwrite: true);
         }
         finally
@@ -250,7 +550,8 @@ public sealed class UserLearnedProfileStore
     public static LearnedProfileImportResult ImportFromJson(
         string json,
         DateTimeOffset importedUtc,
-        string? currentHardwareHash = null)
+        string? currentHardwareHash = null,
+        IReadOnlyList<DailyOutcomeBucket>? preserveLocalOutcomes = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(json);
         var doc = JsonSerializer.Deserialize<LearnedProfileExportDocument>(json, JsonOptions)
@@ -279,6 +580,21 @@ public sealed class UserLearnedProfileStore
 
         doc.Baseline.PendingAway = null;
         var migrated = LearnedProfileMigrator.MigrateToCurrent(doc.Baseline, importedUtc);
+        if (preserveLocalOutcomes is not null)
+        {
+            migrated.RecentDailyOutcomes = preserveLocalOutcomes
+                .Where(b => b is not null && !string.IsNullOrWhiteSpace(b.DayKey))
+                .Select(b => new DailyOutcomeBucket
+                {
+                    DayKey = b.DayKey,
+                    Sleeps = Math.Max(0, b.Sleeps),
+                    PrematureSleeps = Math.Max(0, b.PrematureSleeps),
+                    AwakeWhileAwayMinutes = double.IsFinite(b.AwakeWhileAwayMinutes) && b.AwakeWhileAwayMinutes > 0
+                        ? b.AwakeWhileAwayMinutes
+                        : 0.0
+                })
+                .ToList();
+        }
         var tracker = new HeuristicBaselineTracker(migrated, importedUtc);
         var pruned = tracker.PruneUnusedAppEntries(importedUtc);
         var softened = tracker.ApplyHardwareCapabilityHash(currentHardwareHash, importedUtc);
@@ -304,4 +620,18 @@ public sealed class UserLearnedProfileStore
         var chars = value.Trim().Select(c => invalid.Contains(c) ? '_' : c).ToArray();
         return chars.Length == 0 ? "default" : new string(chars);
     }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool ProcessIdToSessionId(int dwProcessId, out int pSessionId);
+
+    [DllImport("wtsapi32.dll", SetLastError = true, CharSet = CharSet.Unicode, EntryPoint = "WTSQuerySessionInformationW")]
+    private static extern bool WTSQuerySessionInformationW(
+        IntPtr hServer,
+        int sessionId,
+        int wtsInfoClass,
+        out IntPtr ppBuffer,
+        out int pBytesReturned);
+
+    [DllImport("wtsapi32.dll")]
+    private static extern void WTSFreeMemory(IntPtr pMemory);
 }

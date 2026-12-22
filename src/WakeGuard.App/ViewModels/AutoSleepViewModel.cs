@@ -4,6 +4,7 @@ using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using WakeGuard.App.Services;
 using WakeGuard.Core.Commands;
+using WakeGuard.Core.Interop;
 using WakeGuard.Core.Models;
 using WakeGuard.Core.Parsing;
 using WakeGuard.Core.Services;
@@ -21,19 +22,22 @@ public sealed partial class AutoSleepViewModel : ObservableObject
     private readonly IProcessRunner _runner;
     private readonly DialogService _dialogService;
     private readonly Action<string?, bool> _showFeedback;
+    private readonly Action? _openGeneralSettings;
     private bool _isLoadingFromService;
-    private bool _isUiActive = true;
+    private volatile bool _isUiActive = true;
 
     public AutoSleepViewModel(
         SleepControlService sleepControl,
         IProcessRunner runner,
         DialogService dialogService,
-        Action<string?, bool> showFeedback)
+        Action<string?, bool> showFeedback,
+        Action? openGeneralSettings = null)
     {
         _sleepControl = sleepControl;
         _runner = runner;
         _dialogService = dialogService;
         _showFeedback = showFeedback;
+        _openGeneralSettings = openGeneralSettings;
 
         InputFilterChoices =
         [
@@ -55,6 +59,8 @@ public sealed partial class AutoSleepViewModel : ObservableObject
         LoadFromSettings(_sleepControl.Settings);
 
         _sleepControl.StateChanged += (_, live) =>
+        {
+            if (!_isUiActive) return;
             Avalonia.Threading.Dispatcher.UIThread.Post(() =>
             {
                 if (_isUiActive)
@@ -62,6 +68,7 @@ public sealed partial class AutoSleepViewModel : ObservableObject
                     ApplyLiveState(live);
                 }
             });
+        };
 
         if (_sleepControl.LatestState is { } initial)
         {
@@ -71,10 +78,37 @@ public sealed partial class AutoSleepViewModel : ObservableObject
 
     public void SetUiActive(bool isActive)
     {
-        _isUiActive = isActive;
-        if (isActive && _sleepControl.LatestState is { } latest)
+        if (_isUiActive == isActive)
         {
-            ApplyLiveState(latest);
+            return;
+        }
+
+        _isUiActive = isActive;
+        if (!isActive)
+        {
+            return;
+        }
+
+        void Hydrate()
+        {
+            if (!_isUiActive)
+            {
+                return;
+            }
+            LoadFromSettings(_sleepControl.Settings);
+            if (_sleepControl.LatestState is { } latest)
+            {
+                ApplyLiveState(latest);
+            }
+        }
+
+        if (Avalonia.Threading.Dispatcher.UIThread.CheckAccess())
+        {
+            Hydrate();
+        }
+        else
+        {
+            Avalonia.Threading.Dispatcher.UIThread.Post(Hydrate);
         }
     }
 
@@ -118,6 +152,7 @@ public sealed partial class AutoSleepViewModel : ObservableObject
     [ObservableProperty] private string _liveInputStatusText = "Keyboard idle: 0s | Mouse idle: 0s";
     [ObservableProperty] private string _liveControllerStatusText = "No XInput controller detected";
     [ObservableProperty] private string _liveGameAndRdpStatusText = "No game or active RDP session detected";
+    [ObservableProperty] private string _sharedPolicySummaryText = "Action: Sleep · Warning: 30s · Jitter: 12px · Games: On · Remote: On";
 
     [ObservableProperty] private bool _autoPowerPlanSwitchEnabled;
     [ObservableProperty] private string _selectedActivePlanGuid = string.Empty;
@@ -185,6 +220,8 @@ public sealed partial class AutoSleepViewModel : ObservableObject
     partial void OnPowerPlanIdleMinutesChanged(int value) => Persist();
     partial void OnRestorePreviousPlanOnDisarmChanged(bool value) => Persist();
 
+    public void ReloadFromSettings() => LoadFromSettings(_sleepControl.Settings);
+
     public async Task EnsureLoadedAsync()
     {
         if (AvailablePowerPlans.Count == 0)
@@ -218,6 +255,9 @@ public sealed partial class AutoSleepViewModel : ObservableObject
     private void CloseDetails() => IsDetailPanelVisible = false;
 
     [RelayCommand]
+    private void OpenGeneralSettings() => _openGeneralSettings?.Invoke();
+
+    [RelayCommand]
     private void Delay15Min()
     {
         _sleepControl.DelayAutoSleep(15);
@@ -241,30 +281,66 @@ public sealed partial class AutoSleepViewModel : ObservableObject
     {
         try
         {
-            var res = await _runner.RunAsync(CommandBuilder.BuildListPowerPlans());
-            if (!res.IsSuccess)
+            IReadOnlyList<(Guid PlanGuid, string Name, bool IsActive)> plans = [];
+            if (_runner is ProcessRunner)
+            {
+                plans = Win32PowerSchemeReader.TryEnumeratePowerSchemes();
+            }
+            if (plans.Count == 0)
+            {
+                var res = await _runner.RunAsync(CommandBuilder.BuildListPowerPlans());
+                if (res.IsSuccess)
+                {
+                    plans = WindowsPowerSettingsInspector.ParsePowerPlanList(res.StandardOutput);
+                }
+            }
+            if (plans.Count == 0 && _runner is not ProcessRunner)
+            {
+                plans = Win32PowerSchemeReader.TryEnumeratePowerSchemes();
+            }
+            if (plans.Count == 0)
             {
                 return;
             }
 
-            var plans = WindowsPowerSettingsInspector.ParsePowerPlanList(res.StandardOutput);
-            AvailablePowerPlans.Clear();
-            foreach (var p in plans)
+            var wasLoading = _isLoadingFromService;
+            _isLoadingFromService = true;
+            try
             {
-                AvailablePowerPlans.Add(new PowerPlanOption(p.PlanGuid.ToString("D"), p.Name));
-            }
+                var prevActive = SelectedActivePlanGuid;
+                var prevIdle = SelectedIdlePlanGuid;
 
-            if (string.IsNullOrWhiteSpace(SelectedActivePlanGuid) && plans.Count > 0)
-            {
-                var firstMatch = plans.FirstOrDefault(p => p.IsActive);
-                var chosen = firstMatch.PlanGuid != Guid.Empty ? firstMatch.PlanGuid : plans[0].PlanGuid;
-                SelectedActivePlanGuid = chosen.ToString("D");
+                AvailablePowerPlans.Clear();
+                foreach (var p in plans)
+                {
+                    AvailablePowerPlans.Add(new PowerPlanOption(p.PlanGuid.ToString("D"), p.Name));
+                }
+
+                if (!string.IsNullOrWhiteSpace(prevActive))
+                {
+                    SelectedActivePlanGuid = prevActive;
+                }
+                else
+                {
+                    var firstMatch = plans.FirstOrDefault(p => p.IsActive);
+                    var chosen = firstMatch.PlanGuid != Guid.Empty ? firstMatch.PlanGuid : plans[0].PlanGuid;
+                    SelectedActivePlanGuid = chosen.ToString("D");
+                }
+
+                if (!string.IsNullOrWhiteSpace(prevIdle))
+                {
+                    SelectedIdlePlanGuid = prevIdle;
+                }
+                else
+                {
+                    var powerSaver = plans.FirstOrDefault(p => p.PlanGuid == PowerBroadcastConstants.SchemePowerSaver);
+                    var chosen = powerSaver.PlanGuid != Guid.Empty ? powerSaver.PlanGuid : plans[^1].PlanGuid;
+                    SelectedIdlePlanGuid = chosen.ToString("D");
+                }
             }
-            if (string.IsNullOrWhiteSpace(SelectedIdlePlanGuid) && plans.Count > 0)
+            finally
             {
-                var powerSaver = plans.FirstOrDefault(p => p.Name.Contains("Power saver", StringComparison.OrdinalIgnoreCase));
-                var chosen = powerSaver.PlanGuid != Guid.Empty ? powerSaver.PlanGuid : plans[^1].PlanGuid;
-                SelectedIdlePlanGuid = chosen.ToString("D");
+                _isLoadingFromService = wasLoading;
             }
         }
         catch (Exception ex)
@@ -305,30 +381,32 @@ public sealed partial class AutoSleepViewModel : ObservableObject
         try
         {
             var a = s.AutoSleep;
+            var p = s.PresenceAndMedia ?? new PresenceAndMediaPolicy();
             CurrentMode = s.Mode;
             DisplayIdleFilter = a.DisplayIdleFilter;
             DisplayIdleMinutes = Math.Clamp(a.DisplayIdleMinutes, 1, 1440);
             SleepIdleFilter = a.SleepIdleFilter;
             SleepIdleMinutes = Math.Clamp(a.SleepIdleMinutes, 1, 1440);
-            SleepAction = a.SleepAction;
-            PreSleepWarningSeconds = Math.Clamp(a.PreSleepWarningSeconds, 0, 120);
+            SleepAction = p.SleepAction;
+            PreSleepWarningSeconds = Math.Clamp(p.PreSleepWarningSeconds, 0, 120);
 
             PauseDuringAudioPlayback = a.PauseDuringAudioPlayback;
             AudioGraceHoldSeconds = Math.Clamp(a.AudioGraceHoldSeconds, 0, 120);
             PauseDuringFullscreenApp = a.PauseDuringFullscreenApp;
             RespectActivePowerRequests = a.RespectActivePowerRequests;
 
-            MouseJitterTolerancePx = Math.Clamp(a.MouseJitterTolerancePx, 0, 50);
+            MouseJitterTolerancePx = Math.Clamp(p.MouseJitterTolerancePx, 0, 50);
             RespectXInputControllers = a.RespectXInputControllers;
-            EnableGameDetection = a.EnableGameDetection;
+            EnableGameDetection = p.EnableGameDetection;
             EnableUnattendedGameFallback = a.EnableUnattendedGameFallback;
-            UnattendedGameFallbackMinutes = Math.Clamp(a.UnattendedGameFallbackMinutes, 0, 480);
-            GameAltTabGraceSeconds = Math.Clamp(a.GameAltTabGraceSeconds, 0, 300);
-            RespectActiveRdpSession = a.RespectActiveRdpSession;
-            RdpIdleFallbackMinutes = Math.Clamp(a.RdpIdleFallbackMinutes, 0, 480);
-            StreamEndedGraceMinutes = Math.Clamp(a.StreamEndedGraceMinutes, 0, 60);
-            StreamClientIdleMinutes = Math.Clamp(a.StreamClientIdleMinutes, 0, 480);
-            StreamIdleFallbackMinutes = Math.Clamp(a.StreamIdleFallbackMinutes, 0, 480);
+            UnattendedGameFallbackMinutes = Math.Clamp(p.UnattendedGameFallbackMinutes, 0, 480);
+            GameAltTabGraceSeconds = Math.Clamp(p.GameAltTabGraceSeconds, 0, 300);
+            RespectActiveRdpSession = p.RespectActiveRdpSession;
+            RdpIdleFallbackMinutes = Math.Clamp(p.RdpIdleFallbackMinutes, 0, 480);
+            StreamEndedGraceMinutes = Math.Clamp(p.StreamEndedGraceMinutes, 0, 60);
+            StreamClientIdleMinutes = Math.Clamp(p.StreamClientIdleMinutes, 0, 480);
+            StreamIdleFallbackMinutes = Math.Clamp(p.StreamIdleFallbackMinutes, 0, 480);
+            SharedPolicySummaryText = FormatSharedPolicySummary(p);
 
             AutoPowerPlanSwitchEnabled = a.AutoPowerPlanSwitchEnabled;
             SelectedActivePlanGuid = a.ActivePowerPlanGuid ?? string.Empty;
@@ -356,23 +434,12 @@ public sealed partial class AutoSleepViewModel : ObservableObject
             a.DisplayIdleMinutes = Math.Clamp(DisplayIdleMinutes, 1, 1440);
             a.SleepIdleFilter = SleepIdleFilter;
             a.SleepIdleMinutes = Math.Clamp(SleepIdleMinutes, 1, 1440);
-            a.SleepAction = SleepAction;
-            a.PreSleepWarningSeconds = Math.Clamp(PreSleepWarningSeconds, 0, 120);
             a.PauseDuringAudioPlayback = PauseDuringAudioPlayback;
             a.AudioGraceHoldSeconds = Math.Clamp(AudioGraceHoldSeconds, 0, 120);
             a.PauseDuringFullscreenApp = PauseDuringFullscreenApp;
             a.RespectActivePowerRequests = RespectActivePowerRequests;
-            a.MouseJitterTolerancePx = Math.Clamp(MouseJitterTolerancePx, 0, 50);
             a.RespectXInputControllers = RespectXInputControllers;
-            a.EnableGameDetection = EnableGameDetection;
             a.EnableUnattendedGameFallback = EnableUnattendedGameFallback;
-            a.UnattendedGameFallbackMinutes = Math.Clamp(UnattendedGameFallbackMinutes, 0, 480);
-            a.GameAltTabGraceSeconds = Math.Clamp(GameAltTabGraceSeconds, 0, 300);
-            a.RespectActiveRdpSession = RespectActiveRdpSession;
-            a.RdpIdleFallbackMinutes = Math.Clamp(RdpIdleFallbackMinutes, 0, 480);
-            a.StreamEndedGraceMinutes = Math.Clamp(StreamEndedGraceMinutes, 0, 60);
-            a.StreamClientIdleMinutes = Math.Clamp(StreamClientIdleMinutes, 0, 480);
-            a.StreamIdleFallbackMinutes = Math.Clamp(StreamIdleFallbackMinutes, 0, 480);
             a.AutoPowerPlanSwitchEnabled = AutoPowerPlanSwitchEnabled;
             a.ActivePowerPlanGuid = SelectedActivePlanGuid ?? string.Empty;
             a.IdlePowerPlanGuid = SelectedIdlePlanGuid ?? string.Empty;
@@ -380,6 +447,10 @@ public sealed partial class AutoSleepViewModel : ObservableObject
             a.RestorePreviousPlanOnDisarm = RestorePreviousPlanOnDisarm;
         });
     }
+
+    private static string FormatSharedPolicySummary(PresenceAndMediaPolicy p) =>
+        $"Action: {p.SleepAction} · Warning: {p.PreSleepWarningSeconds}s · Jitter: {p.MouseJitterTolerancePx}px · " +
+        $"Games: {(p.EnableGameDetection ? "On" : "Off")} · Host RDP: {(p.RespectActiveRdpSession ? "On" : "Off")}";
 
     private void ApplyLiveState(SleepControlLiveState live)
     {
@@ -391,6 +462,19 @@ public sealed partial class AutoSleepViewModel : ObservableObject
             OnPropertyChanged(nameof(IsAutoSleepSelected));
             OnPropertyChanged(nameof(IsHeuristicSelected));
             OnPropertyChanged(nameof(AreManualRulesEnabled));
+        }
+
+        var shared = live.Settings.PresenceAndMedia ?? new PresenceAndMediaPolicy();
+        var summary = FormatSharedPolicySummary(shared);
+        if (!string.Equals(SharedPolicySummaryText, summary, StringComparison.Ordinal))
+        {
+            SharedPolicySummaryText = summary;
+        }
+        if (SleepAction != shared.SleepAction)
+        {
+            _isLoadingFromService = true;
+            SleepAction = shared.SleepAction;
+            _isLoadingFromService = false;
         }
 
         var t = live.Telemetry;

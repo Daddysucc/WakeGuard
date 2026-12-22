@@ -33,27 +33,38 @@ public static class PlainEnglishTooltips
         return string.Join("\n", lines);
     }
 
-    public static string ExplainLiveClassification(RequestClassification classification) =>
+    public static string ExplainLiveClassification(
+        RequestClassification classification,
+        bool isScreenOnly = false,
+        bool isDisplayViolating = false) =>
         classification switch
         {
-            RequestClassification.Blocking => "Blocking: Currently preventing your display from turning off or your PC from sleeping.",
-            RequestClassification.WakeGuardHold => "WakeGuard hold: WakeGuard itself is keeping the PC awake on purpose (Keep Awake mode, or the heuristic sees work in progress or you using the PC). It is released automatically.",
-            _ => "Ignored: Blocked by a WakeGuard or Windows override so it will not stop sleep."
+            RequestClassification.Blocking when isScreenOnly && isDisplayViolating =>
+                "Display Held: Keeping the screen on past your display timeout, without holding system sleep.",
+            RequestClassification.Blocking when isScreenOnly =>
+                "Keeping Screen On: Active DISPLAY-only request while you are using the PC (does not block system sleep).",
+            RequestClassification.Blocking =>
+                "Holding Sleep: Actively preventing your PC from sleeping.",
+            RequestClassification.TemporarilyOverridden =>
+                "Temp Overridden: Neutralized temporarily by Heuristic Auto-Sleep while the caller appears stuck.",
+            RequestClassification.WakeGuardHold =>
+                "WakeGuard Hold: WakeGuard itself is keeping the PC awake on purpose (Keep Awake mode, or Heuristic sees active work or user presence). Released automatically.",
+            _ => "Overridden: Neutralized by a Windows or WakeGuard override so it will not block sleep."
         };
 
     public static string ExplainEntityStatus(EntityStatus status, bool isDrifted)
     {
         if (isDrifted)
         {
-            return "Drifted: WakeGuard expects this to be blocked, but the Windows override is missing, changed, or using a new hardware ID.";
+            return "Drifted: WakeGuard expects this caller to be overridden, but the Windows override is missing, changed, or using a new hardware ID.";
         }
 
         return status switch
         {
-            EntityStatus.Blocked => "Blocked: A Windows override is active so this caller cannot block display-off or sleep.",
-            EntityStatus.Unblocked => "Unblocked: Past offender whose override is currently off; WakeGuard keeps its history.",
-            EntityStatus.Allowed => "Allowed: Permitted to keep the PC awake; WakeGuard will not show alert popups for it.",
-            EntityStatus.External => "External: Override was created outside WakeGuard (e.g., manually via powercfg).",
+            EntityStatus.Blocked => "Overridden: A Windows override is active so this caller cannot block display-off or sleep.",
+            EntityStatus.Unblocked => "Allowed: Past offender whose override is currently off; WakeGuard keeps its history.",
+            EntityStatus.Allowed => "Always Allowed: Permitted to keep the PC awake; WakeGuard will not show alert popups for it.",
+            EntityStatus.External => "Overridden (OS): Override was created outside WakeGuard (e.g., manually via powercfg).",
             _ => status.ToString()
         };
     }

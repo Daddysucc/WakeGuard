@@ -43,21 +43,43 @@ public sealed class ActiveRequestRowViewModel : ActiveRequestRowViewModelLike
     public AudioDriverAttribution? AudioAttribution { get; init; }
     public bool HasAudioAttribution => !string.IsNullOrWhiteSpace(AudioAttributionText);
     public required RequestClassification Classification { get; init; }
+    public PowerRequestTypeFlags BlockingFlags { get; init; }
+    public bool IsDisplayViolating { get; init; }
+    public string? MitigationId { get; init; }
+    internal const PowerRequestTypeFlags SystemSleepHoldMask =
+        PowerRequestTypeFlags.System | PowerRequestTypeFlags.AwayMode | PowerRequestTypeFlags.Execution;
+
+    public bool IsBlocking => Classification == RequestClassification.Blocking;
+    public bool IsSleepHolding => Classification == RequestClassification.Blocking
+                                  && (BlockingFlags & SystemSleepHoldMask) != 0;
+    public bool IsScreenHolding => Classification == RequestClassification.Blocking && !IsSleepHolding;
+    public bool IsScreenViolating => IsScreenHolding && IsDisplayViolating;
+    public bool IsWakeGuardHold => Classification == RequestClassification.WakeGuardHold;
+    public bool IsTemporarilyOverridden => Classification == RequestClassification.TemporarilyOverridden;
+    public bool IsOverridden => Classification == RequestClassification.Ignored;
+    public bool IsIgnored => IsOverridden;
+    public bool IsNeutralHighlight => (IsScreenHolding && !IsDisplayViolating) || IsWakeGuardHold || IsTemporarilyOverridden;
     public string StatusText => Classification switch
     {
-        RequestClassification.Blocking => "Blocking",
-        RequestClassification.WakeGuardHold => "WakeGuard hold",
-        _ => "Ignored"
+        RequestClassification.Blocking when IsSleepHolding => "Holding Sleep",
+        RequestClassification.Blocking when IsDisplayViolating => "Display Held",
+        RequestClassification.Blocking => "Keeping Screen On",
+        RequestClassification.TemporarilyOverridden => "Temp Overridden",
+        RequestClassification.WakeGuardHold => "WakeGuard Hold",
+        _ => "Overridden"
     };
-    public string StatusToolTip => PlainEnglishTooltips.ExplainLiveClassification(Classification);
-    public bool IsBlocking => Classification == RequestClassification.Blocking;
-    public bool IsWakeGuardHold => Classification == RequestClassification.WakeGuardHold;
-    public bool IsIgnored => Classification == RequestClassification.Ignored;
-    public bool CanOverride => OverridableFlags != PowerRequestTypeFlags.None && !IsWakeGuardHold;
-    public string ActionLabel => IsBlocking ? "Ignore" : "Unblock";
+    public string StatusToolTip => PlainEnglishTooltips.ExplainLiveClassification(Classification, IsScreenHolding, IsDisplayViolating);
+    public bool CanOverride => IsTemporarilyOverridden
+        ? !string.IsNullOrWhiteSpace(MitigationId)
+        : (OverridableFlags != PowerRequestTypeFlags.None && !IsWakeGuardHold);
+    public string ActionLabel => IsBlocking
+        ? "Override"
+        : IsTemporarilyOverridden ? "Undo" : "Restore";
     public string ActionToolTip => IsBlocking
         ? "Add a Windows override so this request no longer prevents display-off or sleep."
-        : "Remove the Windows override so this request takes effect again.";
+        : IsTemporarilyOverridden
+            ? "Undo this temporary Heuristic override so the caller's request applies again."
+            : "Remove the Windows override so this request takes effect again.";
     public bool IsProcess => CallerType == CallerType.Process;
     public string? ResolvedWin32Path { get; init; }
     public Bitmap? ExeIcon { get; init; }
@@ -81,7 +103,7 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
     private LiveMonitorSnapshot? _latest;
     private IReadOnlyList<ParsedPowerOverride> _latestOverrides = [];
     private IReadOnlyList<TimelineBarSegment> _latestBarSegments = [];
-    private bool _isUiActive = true;
+    private volatile bool _isUiActive = true;
     private int _lastProjectedMinute = -1;
     private DateOnly _lastProjectedDate;
     private bool _isLoadingCycle;
@@ -111,7 +133,11 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
         _countdownTimer.Tick += (_, _) => OnUiSecondTick();
         _countdownTimer.Start();
 
-        _sleepControl.StateChanged += (_, live) => Dispatcher.UIThread.Post(() => ApplySleepControlState(live));
+        _sleepControl.StateChanged += (_, live) =>
+        {
+            if (!_isUiActive) return;
+            Dispatcher.UIThread.Post(() => ApplySleepControlState(live));
+        };
         if (_sleepControl.LatestState is { } initialSleep)
         {
             ApplySleepControlState(initialSleep);
@@ -227,23 +253,35 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
         }
 
         _isUiActive = isActive;
-        if (isActive)
+        void ApplyState()
         {
-            _countdownTimer.Start();
-            if (_monitoring.LatestSnapshot is { } latest)
+            if (_isUiActive)
             {
-                ApplySnapshot(latest);
+                _countdownTimer.Start();
+                if (_monitoring.LatestSnapshot is { } latest)
+                {
+                    ApplySnapshot(latest);
+                }
+                if (_sleepControl.LatestState is { } liveSleep)
+                {
+                    ApplySleepControlState(liveSleep);
+                }
+                UpdateClockText(force: true);
+                _ = RefreshHistoryAsync();
             }
-            if (_sleepControl.LatestState is { } liveSleep)
+            else
             {
-                ApplySleepControlState(liveSleep);
+                _countdownTimer.Stop();
             }
-            UpdateClockText(force: true);
-            _ = RefreshHistoryAsync();
+        }
+
+        if (Dispatcher.UIThread.CheckAccess())
+        {
+            ApplyState();
         }
         else
         {
-            _countdownTimer.Stop();
+            Dispatcher.UIThread.Post(ApplyState);
         }
     }
 
@@ -311,13 +349,23 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
             .Select(r => r.Identity.CanonicalKey)
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .Count();
-        var blockingCount = snapshot.Evaluation.EvaluatedRequests.Count(r => r.Classification == RequestClassification.Blocking);
-        var blockingCallerCount = snapshot.Evaluation.EvaluatedRequests
-            .Where(r => r.Classification == RequestClassification.Blocking)
+        var sleepHoldingKeys = snapshot.Evaluation.EvaluatedRequests
+            .Where(r => r.Classification == RequestClassification.Blocking
+                        && (PowerRequestTypeHelper.ToFlag(r.Request.Category) & ActiveRequestRowViewModel.SystemSleepHoldMask) != 0)
             .Select(r => r.Identity.CanonicalKey)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .Count();
-        var ignoredCount = snapshot.Evaluation.EvaluatedRequests.Count(r => r.Classification == RequestClassification.Ignored);
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var sleepHoldingCount = snapshot.Evaluation.EvaluatedRequests.Count(r =>
+            r.Classification == RequestClassification.Blocking && sleepHoldingKeys.Contains(r.Identity.CanonicalKey));
+        var sleepHoldingCallerCount = sleepHoldingKeys.Count;
+        var screenOnlyKeys = snapshot.Evaluation.EvaluatedRequests
+            .Where(r => r.Classification == RequestClassification.Blocking && !sleepHoldingKeys.Contains(r.Identity.CanonicalKey))
+            .Select(r => r.Identity.CanonicalKey)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var screenOnlyCount = snapshot.Evaluation.EvaluatedRequests.Count(r =>
+            r.Classification == RequestClassification.Blocking && screenOnlyKeys.Contains(r.Identity.CanonicalKey));
+        var screenOnlyCallerCount = screenOnlyKeys.Count;
+        var tempOverriddenCount = snapshot.Evaluation.EvaluatedRequests.Count(r => r.Classification == RequestClassification.TemporarilyOverridden);
+        var overriddenCount = snapshot.Evaluation.EvaluatedRequests.Count(r => r.Classification == RequestClassification.Ignored);
         var isOwnHoldActive = snapshot.Evaluation.EvaluatedRequests.Any(r => r.Classification == RequestClassification.WakeGuardHold);
 
         StatusColor = snapshot.StatusColor;
@@ -327,43 +375,64 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
             StatusPillText = "Paused";
             StatusSubtext = "Monitoring is paused from the tray menu.";
         }
-        else if (blockingCount > 0)
+        else if (sleepHoldingCount > 0)
         {
-            StatusBannerText = $"Sleep Blocked by {blockingCallerCount} {(blockingCallerCount == 1 ? "Caller" : "Callers")}";
-            StatusPillText = $"{blockingCount} Blocking";
-            StatusSubtext = $"{callerCount} {(callerCount == 1 ? "caller" : "callers")} · {totalRequests} {(totalRequests == 1 ? "request" : "requests")} · {blockingCount} blocking";
+            StatusColor = TrayStatusColor.Red;
+            StatusBannerText = $"Sleep Held by {sleepHoldingCallerCount} {(sleepHoldingCallerCount == 1 ? "Caller" : "Callers")}";
+            StatusPillText = $"{sleepHoldingCount} Holding Sleep";
+            StatusSubtext = screenOnlyCount > 0
+                ? $"{callerCount} callers · {sleepHoldingCount} holding sleep · {screenOnlyCount} keeping screen on"
+                : $"{callerCount} {(callerCount == 1 ? "caller" : "callers")} · {totalRequests} {(totalRequests == 1 ? "request" : "requests")} · {sleepHoldingCount} holding sleep";
+        }
+        else if (screenOnlyCount > 0 && snapshot.Evaluation.IsDisplayViolating)
+        {
+            StatusColor = TrayStatusColor.Amber;
+            StatusBannerText = $"Display Held Past Timeout by {screenOnlyCallerCount} {(screenOnlyCallerCount == 1 ? "Caller" : "Callers")}";
+            StatusPillText = $"{screenOnlyCount} Display Held";
+            StatusSubtext = $"{screenOnlyCallerCount} {(screenOnlyCallerCount == 1 ? "caller" : "callers")} keeping screen on past display timeout · 0 holding sleep";
+        }
+        else if (screenOnlyCount > 0)
+        {
+            StatusColor = TrayStatusColor.Green;
+            StatusBannerText = "Ready to Sleep";
+            StatusPillText = $"{screenOnlyCount} Keeping Screen On";
+            StatusSubtext = $"{screenOnlyCallerCount} {(screenOnlyCallerCount == 1 ? "caller" : "callers")} keeping screen on while you're active · 0 holding sleep";
         }
         else if (isOwnHoldActive)
         {
+            StatusColor = TrayStatusColor.Green;
             StatusBannerText = "Kept Awake by WakeGuard";
-            StatusPillText = "WakeGuard hold";
-            StatusSubtext = ignoredCount > 0
-                ? $"WakeGuard is holding the PC awake on purpose · {ignoredCount} other {(ignoredCount == 1 ? "request" : "requests")} ignored"
-                : "WakeGuard is holding the PC awake on purpose; no other requests are blocking";
+            StatusPillText = "WakeGuard Hold";
+            var otherOverridden = overriddenCount + tempOverriddenCount;
+            StatusSubtext = otherOverridden > 0
+                ? $"WakeGuard is holding the PC awake on purpose · {otherOverridden} other {(otherOverridden == 1 ? "request" : "requests")} overridden"
+                : "WakeGuard is holding the PC awake on purpose; no other requests are holding sleep";
         }
-        else if (totalRequests > 0)
+        else if (tempOverriddenCount + overriddenCount > 0)
         {
+            var ovTotal = tempOverriddenCount + overriddenCount;
+            StatusColor = TrayStatusColor.Green;
             StatusBannerText = "Ready to Sleep";
-            StatusPillText = $"{totalRequests} Ignored";
-            StatusSubtext = $"{callerCount} {(callerCount == 1 ? "caller" : "callers")} · {totalRequests} {(totalRequests == 1 ? "request" : "requests")} · 0 blocking (all overridden)";
+            StatusPillText = tempOverriddenCount > 0 && overriddenCount == 0
+                ? $"{tempOverriddenCount} Temp Overridden"
+                : $"{ovTotal} Overridden";
+            StatusSubtext = $"{callerCount} {(callerCount == 1 ? "caller" : "callers")} · {totalRequests} {(totalRequests == 1 ? "request" : "requests")} · 0 holding sleep (all overridden)";
         }
         else
         {
+            StatusColor = TrayStatusColor.Green;
             StatusBannerText = "Ready to Sleep";
             StatusPillText = "All Clear";
-            StatusSubtext = "No active power requests blocking display or sleep";
+            StatusSubtext = "No active power requests holding sleep";
         }
 
         ActivePlanText = snapshot.ActivePlan.SchemeName;
-        PlanChipText = $"{snapshot.ActivePlan.SchemeName} · screen {FormatTimeout(snapshot.ActivePlan.IsDisplayTimeoutNever, snapshot.ActivePlan.DisplayTimeoutSeconds)} · sleep {FormatTimeout(snapshot.ActivePlan.IsSleepTimeoutNever, snapshot.ActivePlan.SleepTimeoutSeconds)}";
+        UpdatePlanChip();
         if (CurrentMode == SleepControlMode.MonitorOnly)
         {
-            HeadlineText = blockingCount > 0 ? "Blocked" : "Watching";
-            HeadlineDetailText = blockingCount > 0 ? $"{StatusBannerText}. {StatusSubtext}." : "WakeGuard logs what keeps the PC awake but leaves sleep to Windows.";
+            HeadlineText = sleepHoldingCount > 0 ? "Holding Sleep" : "Watching";
+            HeadlineDetailText = sleepHoldingCount > 0 ? $"{StatusBannerText}. {StatusSubtext}." : "WakeGuard logs what keeps the PC awake but leaves sleep to Windows.";
         }
-        var dispText = snapshot.ActivePlan.IsDisplayTimeoutNever ? "Never" : $"{snapshot.ActivePlan.DisplayTimeoutSeconds / 60}m";
-        var sleepText = snapshot.ActivePlan.IsSleepTimeoutNever ? "Never" : $"{snapshot.ActivePlan.SleepTimeoutSeconds / 60}m";
-        ActivePlanTooltip = $"Active Windows power plan: {snapshot.ActivePlan.SchemeName}\nAC Display Off: {dispText} · AC Sleep: {sleepText}";
 
         DisplayStateText = snapshot.DisplayState.ToString();
         LastWakeText = snapshot.LastWake.WakeTimeUtc is { } wt
@@ -399,6 +468,7 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
         CurrentMode = live.Mode;
         _latestLive = live;
         UpdateHeadline(live);
+        UpdatePlanChip();
         if (_latest is { } poll)
         {
             // Re-describe the request rows with what the latest evaluation knows about each of them
@@ -587,6 +657,7 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
 
     private void SyncActiveRequestRows(PollEvaluationResult eval)
     {
+        var activeMitigations = _sleepControl.GetActiveRequestMitigations();
         var desired = new List<ActiveRequestRowViewModel>();
         foreach (var group in eval.EvaluatedRequests
                      .GroupBy(r => (r.Identity.CanonicalKey, r.Request.RawCallerName.ToUpperInvariant())))
@@ -602,7 +673,14 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
             var effectiveFlags = blockingFlags != PowerRequestTypeFlags.None ? blockingFlags : allFlags;
             var overridableFlags = PowerRequestTypeHelper.FilterOverridable(effectiveFlags);
             var isBlocking = group.Any(x => x.Classification == RequestClassification.Blocking);
-            var isOwnHold = !isBlocking && group.Any(x => x.Classification == RequestClassification.WakeGuardHold);
+            var isTempOverridden = !isBlocking && group.Any(x => x.Classification == RequestClassification.TemporarilyOverridden);
+            var isOwnHold = !isBlocking && !isTempOverridden && group.Any(x => x.Classification == RequestClassification.WakeGuardHold);
+            var mitigationId = isTempOverridden
+                ? activeMitigations.FirstOrDefault(m =>
+                    string.Equals(m.CanonicalKey, first.Identity.CanonicalKey, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(m.TargetName, first.Identity.CanonicalName, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(m.RawTargetName, first.Request.RawCallerName, StringComparison.OrdinalIgnoreCase))?.MitigationId
+                : null;
 
             var reason = string.Join(" | ", group
                 .Select(g => g.Request.Reason)
@@ -610,14 +688,12 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
                 .Distinct(StringComparer.Ordinal));
 
             eval.AudioAttributions.TryGetValue(first.Request.RawCallerName, out var audioAttr);
-            var isBlockingRow = group.Any(x => x.Classification == RequestClassification.Blocking);
-            var isOwnHoldRow = !isBlockingRow && group.Any(x => x.Classification == RequestClassification.WakeGuardHold);
             var described = DescribeRequestRow(
                 new ExternalRequestInfo(
                     first.Identity.CanonicalName, allFlags, false, first.Identity.CallerType, first.Identity.CanonicalKey,
                     first.Request.RawCallerName, string.IsNullOrWhiteSpace(reason) ? null : reason),
                 reason,
-                isOwnHoldRow);
+                isOwnHold);
 
             desired.Add(new ActiveRequestRowViewModel
             {
@@ -628,6 +704,9 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
                 RawCallerName = first.Request.RawCallerName,
                 CanonicalKey = first.Identity.CanonicalKey,
                 RequestFlags = allFlags,
+                BlockingFlags = blockingFlags,
+                IsDisplayViolating = eval.IsDisplayViolating,
+                MitigationId = mitigationId,
                 OverridableFlags = overridableFlags,
                 RequestTypesText = PowerRequestTypeHelper.FormatFlags(allFlags).Replace(",", ", "),
                 RequestTypesToolTip = PlainEnglishTooltips.ExplainRequestFlags(allFlags),
@@ -636,6 +715,7 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
                 AudioAttributionText = audioAttr?.Summary,
                 AudioAttribution = audioAttr,
                 Classification = isBlocking ? RequestClassification.Blocking
+                    : isTempOverridden ? RequestClassification.TemporarilyOverridden
                     : isOwnHold ? RequestClassification.WakeGuardHold
                     : RequestClassification.Ignored,
                 ResolvedWin32Path = first.Identity.ResolvedWin32Path,
@@ -653,6 +733,9 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
             var next = desired[i];
             if (!string.Equals(cur.CanonicalKey, next.CanonicalKey, StringComparison.OrdinalIgnoreCase)
                 || cur.Classification != next.Classification
+                || cur.BlockingFlags != next.BlockingFlags
+                || cur.IsDisplayViolating != next.IsDisplayViolating
+                || !string.Equals(cur.MitigationId, next.MitigationId, StringComparison.OrdinalIgnoreCase)
                 || !string.Equals(cur.RequestTypesText, next.RequestTypesText, StringComparison.Ordinal)
                 || !string.Equals(cur.ReasonText, next.ReasonText, StringComparison.Ordinal)
                 || !string.Equals(cur.ReasonToolTip, next.ReasonToolTip, StringComparison.Ordinal)
@@ -765,8 +848,8 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
 
             HistoryData = AwakeHistoryBuilder.Build(
                 start, end, history, days, TimeZoneInfo.Local,
-                fallback?.HoldThreshold ?? 0.65,
-                fallback?.ReleaseThreshold ?? 0.35);
+                fallback?.HoldThreshold ?? 0.45,
+                fallback?.ReleaseThreshold ?? 0.27);
         }
         catch (Exception ex)
         {
@@ -803,7 +886,7 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
         }
         else if (_latest.Evaluation.EvaluatedRequests.Any(r => r.Classification == RequestClassification.Blocking && r.Request.Category == PowerRequestCategory.Display))
         {
-            DisplayCountdownText = "Blocked";
+            DisplayCountdownText = "Held";
         }
         else
         {
@@ -817,9 +900,9 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
         }
         else if (_latest.Evaluation.EvaluatedRequests.Any(r =>
                      r.Classification == RequestClassification.Blocking
-                     && (PowerRequestTypeHelper.ToFlag(r.Request.Category) & PowerRequestTypeHelper.SleepBlockingMask) != 0))
+                     && (PowerRequestTypeHelper.ToFlag(r.Request.Category) & ActiveRequestRowViewModel.SystemSleepHoldMask) != 0))
         {
-            SleepCountdownText = "Blocked";
+            SleepCountdownText = "Held";
         }
         else
         {
@@ -840,7 +923,24 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
 
         try
         {
-            if (row.IsBlocking)
+            if (row.IsTemporarilyOverridden)
+            {
+                if (string.IsNullOrWhiteSpace(row.MitigationId))
+                {
+                    _notifyFeedback($"Temporary override ID unavailable for '{row.DisplayName}'.", true);
+                    return;
+                }
+
+                var undone = await _sleepControl.UndoHeuristicMitigationAsync(row.MitigationId);
+                if (!undone)
+                {
+                    _notifyFeedback($"Temporary override for '{row.DisplayName}' was already cleared.", true);
+                    return;
+                }
+
+                _notifyFeedback($"Reverted temporary Heuristic override for {row.DisplayName}.", false);
+            }
+            else if (row.IsBlocking)
             {
                 if (!row.CanOverride)
                 {
@@ -851,7 +951,7 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
                 var targetName = row.CallerType == CallerType.Driver ? row.RawCallerName : row.OverrideName ?? row.DisplayName;
                 var cmd = CommandBuilder.BuildSetOverride(row.CallerType, targetName, row.OverridableFlags);
                 if (!await _dialogService.ConfirmWriteCommandsAsync(
-                        $"Ignore {row.DisplayName}",
+                        $"Override {row.DisplayName}",
                         $"Add Windows power request override for {row.CallerType.ToPowerCfgToken()} '{targetName}':",
                         [CommandBuilder.FormatForLog(cmd)],
                         isStandardBlockOrUnblock: true))
@@ -883,7 +983,7 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
                 var cmd = CommandBuilder.BuildRemoveOverride(row.CallerType, targetName);
 
                 if (!await _dialogService.ConfirmWriteCommandsAsync(
-                        $"Unblock {row.DisplayName}",
+                        $"Restore {row.DisplayName}",
                         $"Remove Windows power request override for {row.CallerType.ToPowerCfgToken()} '{targetName}':",
                         [CommandBuilder.FormatForLog(cmd)],
                         isStandardBlockOrUnblock: true,
@@ -933,6 +1033,103 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
         {
             _ = await _dialogService.CopyToClipboardAsync(row.RawCallerName);
         }
+    }
+
+    private void UpdatePlanChip()
+    {
+        var live = _latestLive;
+        var plan = _latest?.ActivePlan;
+        var mode = live?.Mode ?? CurrentMode;
+
+        string primaryLine;
+        string chipText;
+        if (live is not null && mode == SleepControlMode.Heuristic)
+        {
+            var profile = live.Settings.Heuristic.Sensitivity.ToString();
+            if (live.Settings.Heuristic.FollowWindowsTimers && plan is { IsSleepTimeoutNever: false })
+            {
+                var winSleep = FormatTimeout(false, plan.SleepTimeoutSeconds);
+                chipText = $"Heuristic · {profile} · Windows timers ({winSleep})";
+                primaryLine = $"WakeGuard Heuristic ({profile}) following Windows sleep timer ({winSleep})";
+            }
+            else
+            {
+                var onBattery = live.Telemetry?.IsOnBattery == true;
+                var hCfg = live.Settings.Heuristic;
+                var customMin = onBattery ? hCfg.CustomQuietMinutesBattery : hCfg.CustomQuietMinutesAc;
+                var fallbackMin = customMin > 0
+                    ? Math.Clamp(customMin, 1, 240)
+                    : hCfg.Sensitivity switch
+                    {
+                        HeuristicSensitivity.Conservative => onBattery ? 10 : 15,
+                        HeuristicSensitivity.Responsive => onBattery ? 4 : 5,
+                        _ => onBattery ? 7 : 10
+                    };
+                var target = live.HeuristicEval is { QuietTarget: var qt } && qt > TimeSpan.Zero
+                    ? qt
+                    : TimeSpan.FromMinutes(fallbackMin);
+                chipText = $"Heuristic · {profile} · ~{FormatChipDuration(target)} target";
+                primaryLine = $"WakeGuard Heuristic ({profile}) · ~{FormatChipDuration(target)} quiet target";
+            }
+        }
+        else if (live is not null && mode == SleepControlMode.AutoSleep)
+        {
+            var disp = live.Settings.AutoSleep.DisplayIdleFilter != IdleInputFilter.Off ? $"{live.Settings.AutoSleep.DisplayIdleMinutes}m" : "off";
+            var slp = live.Settings.AutoSleep.SleepIdleFilter != IdleInputFilter.Off ? $"{live.Settings.AutoSleep.SleepIdleMinutes}m" : "off";
+            chipText = $"Auto-Sleep · screen {disp} · sleep {slp}";
+            primaryLine = $"WakeGuard Auto-Sleep Guard · screen {disp} · sleep {slp}";
+        }
+        else if (live is not null && mode == SleepControlMode.KeepAwake)
+        {
+            chipText = live.KeepAwakeEval?.RemainingTimer is { } rem
+                ? $"Keep Awake · {FormatChipDuration(rem)} left"
+                : "Keep Awake · Until stopped";
+            primaryLine = chipText;
+        }
+        else if (plan is not null)
+        {
+            chipText = $"Monitor Only · {plan.SchemeName} · screen {FormatTimeout(plan.IsDisplayTimeoutNever, plan.DisplayTimeoutSeconds)} · sleep {FormatTimeout(plan.IsSleepTimeoutNever, plan.SleepTimeoutSeconds)}";
+            primaryLine = "Monitor Only (Windows controls sleep timers)";
+        }
+        else
+        {
+            chipText = "Monitor Only";
+            primaryLine = "Monitor Only";
+        }
+
+        PlanChipText = chipText;
+
+        if (plan is not null)
+        {
+            var dispText = plan.IsDisplayTimeoutNever ? "Never" : $"{plan.DisplayTimeoutSeconds / 60}m";
+            var sleepText = plan.IsSleepTimeoutNever ? "Never" : $"{plan.SleepTimeoutSeconds / 60}m";
+            var winLine = $"Windows power plan: {plan.SchemeName} · screen {dispText} · sleep {sleepText}";
+            if (live is not null && mode == SleepControlMode.Heuristic && live.Settings.Heuristic.FollowWindowsTimers && plan.IsSleepTimeoutNever)
+            {
+                ActivePlanTooltip = $"{primaryLine}\n{winLine}\nWindows sleep timer is Never — using WakeGuard profile target.";
+            }
+            else
+            {
+                ActivePlanTooltip = $"{primaryLine}\n{winLine}";
+            }
+        }
+        else
+        {
+            ActivePlanTooltip = primaryLine;
+        }
+    }
+
+    private static string FormatChipDuration(TimeSpan span)
+    {
+        if (span < TimeSpan.Zero) span = TimeSpan.Zero;
+        if (span.TotalHours >= 1)
+        {
+            var h = (int)span.TotalHours;
+            var m = span.Minutes;
+            return m > 0 ? $"{h}h {m}m" : $"{h}h";
+        }
+        var mins = Math.Max(1, (int)Math.Round(span.TotalMinutes));
+        return $"{mins}m";
     }
 
     private static string FormatDuration(TimeSpan span)

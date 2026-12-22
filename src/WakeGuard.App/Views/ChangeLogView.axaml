@@ -42,9 +42,10 @@
             <!-- Audit Change Log -->
             <Border Grid.Row="1" Classes="table-shell">
                 <ScrollViewer
+                    x:Name="ChangeLogHorizontalScrollViewer"
                     HorizontalScrollBarVisibility="Auto"
                     VerticalScrollBarVisibility="Disabled">
-                    <Grid MinWidth="840" RowDefinitions="Auto,*">
+                    <Grid x:Name="ChangeLogTableGrid" MinWidth="936" RowDefinitions="Auto,*">
                         <Border Grid.Row="0" Classes="table-header">
                             <Grid ColumnSpacing="12">
                                 <Grid.ColumnDefinitions>
@@ -174,6 +175,6 @@
             CopyCommand="{Binding CopyTechnicalDetailsCommand}"
             CloseCommand="{Binding CloseDetailPanelCommand}"
             IsVisible="{Binding IsDetailPanelVisible}"
-            VerticalAlignment="Top" />
+            VerticalAlignment="Stretch" />
     </Grid>
 </UserControl>

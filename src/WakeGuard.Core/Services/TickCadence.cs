@@ -12,34 +12,80 @@ namespace WakeGuard.Core.Services;
 /// </summary>
 public static class TickCadence
 {
-    /// <summary>A WakeGuard window is showing live readouts.</summary>
+    /// <summary>A WakeGuard window is showing live readouts or a pre-sleep warning countdown is imminent.</summary>
     public static readonly TimeSpan LiveUi = TimeSpan.FromSeconds(1);
 
-    /// <summary>You're away and the PC is being judged.</summary>
-    public static readonly TimeSpan Away = TimeSpan.FromSeconds(5);
+    /// <summary>Active/away evaluation in tray with displays on (Heuristic / Auto-Sleep).</summary>
+    public static readonly TimeSpan Away = TimeSpan.FromSeconds(3);
 
-    /// <summary>You're at the PC, or the mode decides nothing from moment to moment (Keep Awake, Monitor only).</summary>
-    public static readonly TimeSpan Present = TimeSpan.FromSeconds(30);
+    /// <summary>Tray evaluation while displays are off.</summary>
+    public static readonly TimeSpan DisplayOff = TimeSpan.FromSeconds(5);
+
+    /// <summary>Modes that decide nothing from moment to moment (Keep Awake, Monitor only) in tray.</summary>
+    public static readonly TimeSpan Present = TimeSpan.FromSeconds(10);
 
     /// <summary>Input within this long means you're at the PC (as the decision log counts it).</summary>
     public static readonly TimeSpan PresentWithin = TimeSpan.FromMinutes(1);
 
-    /// <summary>
-    /// How often the wakelock scan (<c>powercfg /requests</c>, a process start of about 6 ms CPU each time) runs while
-    /// you're at the PC: nothing is decided from wakelocks while your input holds the PC awake.
-    /// </summary>
-    public static readonly TimeSpan WakelockScanWhilePresent = TimeSpan.FromMinutes(2);
+    /// <summary>How often <c>powercfg /requests</c> runs while you're at the PC and UI is hidden.</summary>
+    public static readonly TimeSpan WakelockScanWhilePresent = TimeSpan.FromSeconds(60);
 
-    /// <summary>
-    /// Whether a timed wakelock scan should run: at the configured interval while you're away or a window shows live
-    /// readouts, and at most every <see cref="WakelockScanWhilePresent"/> while you're at the PC. The timer keeps the
-    /// configured interval, so scanning picks up again within one interval of you leaving.
-    /// </summary>
-    public static bool ShouldScanWakelocks(TimeSpan inputIdle, bool liveUi, TimeSpan sinceLastScan) =>
-        liveUi || inputIdle >= PresentWithin || sinceLastScan >= WakelockScanWhilePresent;
+    /// <summary>How often <c>powercfg /requests</c> runs while a timeout violation is active.</summary>
+    public static readonly TimeSpan WakelockScanWhileViolation = TimeSpan.FromSeconds(15);
 
-    public static TimeSpan Next(SleepControlLiveState? state, bool liveUi) =>
-        Next(state?.Mode, state?.Telemetry, liveUi);
+    public static readonly TimeSpan PreSleepStepUpWindow = TimeSpan.FromSeconds(15);
+
+    public static TimeSpan WakelockScanInterval(
+        TimeSpan inputIdle,
+        bool liveUi,
+        bool hasActiveViolation,
+        int configuredPollSeconds = 30)
+    {
+        if (hasActiveViolation)
+        {
+            return WakelockScanWhileViolation;
+        }
+        if (liveUi)
+        {
+            return TimeSpan.FromSeconds(Math.Clamp(configuredPollSeconds, 15, 30));
+        }
+        if (inputIdle >= PresentWithin)
+        {
+            return TimeSpan.FromSeconds(Math.Clamp(configuredPollSeconds, 20, 30));
+        }
+        return WakelockScanWhilePresent;
+    }
+
+    public static bool ShouldScanWakelocks(
+        TimeSpan inputIdle,
+        bool liveUi,
+        TimeSpan sinceLastScan,
+        bool hasActiveViolation = false,
+        int configuredPollSeconds = 30) =>
+        sinceLastScan >= WakelockScanInterval(inputIdle, liveUi, hasActiveViolation, configuredPollSeconds);
+
+    public static TimeSpan Next(SleepControlLiveState? state, bool liveUi)
+    {
+        if (liveUi)
+        {
+            return LiveUi;
+        }
+        if (state?.HeuristicEval is { } h
+            && (h.Phase == HeuristicPhase.PreSleepCountdown
+                || (h.SleepRemaining is { } sr && sr <= PreSleepStepUpWindow)))
+        {
+            return LiveUi;
+        }
+        if (state?.AutoSleepEval is { SleepRemaining: { } asr } && asr <= PreSleepStepUpWindow)
+        {
+            return LiveUi;
+        }
+        if (state?.KeepAwakeEval is { RemainingTimer: { } kr } && kr <= PreSleepStepUpWindow)
+        {
+            return LiveUi;
+        }
+        return Next(state?.Mode, state?.Telemetry, liveUi);
+    }
 
     public static TimeSpan Next(SleepControlMode? mode, SystemTelemetrySnapshot? telemetry, bool liveUi)
     {
@@ -55,13 +101,10 @@ public static class TickCadence
         {
             return Present;
         }
-
-        var t = telemetry;
-        var inputIdle = t.RawLastInputIdle;
-        if (t.HasConnectedController && t.ControllerIdle < inputIdle)
+        if (telemetry.DisplayPowerState == DisplayState.Off)
         {
-            inputIdle = t.ControllerIdle;
+            return DisplayOff;
         }
-        return inputIdle < PresentWithin ? Present : Away;
+        return Away;
     }
 }

@@ -1,5 +1,6 @@
 using WakeGuard.App.Controls;
 using WakeGuard.Core.Models;
+using WakeGuard.Core.Services;
 
 namespace WakeGuard.App.Services;
 
@@ -19,19 +20,32 @@ public static class AwakeHistoryBuilder
         double fallbackHoldThreshold,
         double fallbackReleaseThreshold)
     {
+        var latestValid = history.Count > 0
+            && history[^1].HoldThreshold <= 0.525
+            && history[^1].ReleaseThreshold < history[^1].HoldThreshold;
+        var hold = latestValid ? history[^1].HoldThreshold : fallbackHoldThreshold;
+        var release = latestValid ? history[^1].ReleaseThreshold : fallbackReleaseThreshold;
+        var useNormalized = hold <= 0.525;
+
         var points = history
             .Where(p => p.MinuteUtc >= startUtc && p.MinuteUtc <= endUtc)
             .OrderBy(p => p.MinuteUtc)
-            .Select(p => new ChartScorePoint(p.MinuteUtc, p.Score, p.IsHolding, p.Phase, p.Label))
+            .Select(p => new ChartScorePoint(
+                p.MinuteUtc,
+                useNormalized ? NormalizeScoreForChart(p.Score, p.HoldThreshold, hold) : p.Score,
+                p.IsHolding,
+                p.Phase,
+                p.Label))
             .ToList();
 
         var spans = new List<(DateTimeOffset Start, DateTimeOffset End, string Kind, string Tip)>();
         foreach (var (date, segments) in days)
         {
+            var (dayStartUtc, dayEndUtc) = DayTimelineService.GetLocalDayUtcBounds(date, zone);
             foreach (var seg in segments.Where(s => !s.IsMarker))
             {
-                var start = ToUtc(date, seg.StartHour, zone);
-                var end = ToUtc(date, seg.EndHour, zone);
+                var start = FromDayHour(dayStartUtc, dayEndUtc, seg.StartHour);
+                var end = FromDayHour(dayStartUtc, dayEndUtc, seg.EndHour);
                 if (end <= startUtc || start >= endUtc || end <= start) continue;
                 spans.Add((start < startUtc ? startUtc : start, end > endUtc ? endUtc : end, seg.SegmentKind, seg.TooltipText));
             }
@@ -89,9 +103,6 @@ public static class AwakeHistoryBuilder
             if (s.Start > startUtc) markers.Add(new ChartMarker(s.Start, what, s.Tip));
             if (s.End < endUtc) markers.Add(new ChartMarker(s.End, "Woke", s.Tip));
         }
-
-        var hold = history.Count > 0 ? history[^1].HoldThreshold : fallbackHoldThreshold;
-        var release = history.Count > 0 ? history[^1].ReleaseThreshold : fallbackReleaseThreshold;
 
         var screenOff = spans
             .Where(s => s.Kind == "DisplayOff")
@@ -182,10 +193,37 @@ public static class AwakeHistoryBuilder
         _ => "Awake (Heuristic mode was not running)"
     };
 
-    private static DateTimeOffset ToUtc(DateOnly date, double hours, TimeZoneInfo zone)
+    public static double NormalizeScoreForChart(double rawScore, double recordedHoldThreshold, double targetHoldThreshold)
     {
-        var local = date.ToDateTime(TimeOnly.MinValue).AddHours(hours);
-        var offset = zone.GetUtcOffset(local);
-        return new DateTimeOffset(local, offset).ToUniversalTime();
+        if (!double.IsFinite(rawScore) || rawScore <= 0.0)
+        {
+            return 0.0;
+        }
+
+        if (rawScore <= 1.0 && recordedHoldThreshold <= 0.525)
+        {
+            return Math.Clamp(rawScore, 0.0, 1.0);
+        }
+
+        var oldHold = recordedHoldThreshold > 0.05 ? recordedHoldThreshold : 0.65;
+        var newHold = targetHoldThreshold > 0.05 && targetHoldThreshold <= 0.525 ? targetHoldThreshold : 0.45;
+        if (rawScore <= oldHold)
+        {
+            return Math.Clamp((rawScore / oldHold) * newHold, 0.0, 1.0);
+        }
+
+        var excess = rawScore - oldHold;
+        return Math.Clamp(newHold + (1.0 - newHold) * (excess / (excess + Math.Max(0.5, oldHold))), 0.0, 1.0);
+    }
+
+    private static DateTimeOffset FromDayHour(DateTimeOffset dayStartUtc, DateTimeOffset dayEndUtc, double hours)
+    {
+        var spanTicks = (dayEndUtc - dayStartUtc).Ticks;
+        if (spanTicks <= 0)
+        {
+            spanTicks = TimeSpan.FromHours(24).Ticks;
+        }
+        var fraction = Math.Clamp(hours / 24.0, 0.0, 1.0);
+        return dayStartUtc + TimeSpan.FromTicks((long)Math.Round(fraction * spanTicks));
     }
 }

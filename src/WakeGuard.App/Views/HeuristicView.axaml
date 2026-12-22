@@ -284,16 +284,6 @@
                                 ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.HeuristicSensitivityTooltip}" />
                         </StackPanel>
 
-                        <StackPanel Spacing="5">
-                            <TextBlock Classes="control-label" Text="Idle Sleep Action" />
-                            <ComboBox
-                                HorizontalAlignment="Stretch"
-                                ItemsSource="{Binding SleepActionChoices}"
-                                SelectedValue="{Binding SleepAction}"
-                                SelectedValueBinding="{ReflectionBinding Value}"
-                                ToolTip.Tip="Action triggered when Heuristic finishes its quiet observation and pre-sleep countdown." />
-                        </StackPanel>
-
                         <controls:SettingRowControl
                             Title="Hibernate instead when you'll be gone for hours"
                             Description="On battery: learned from your breaks (3h+ away)"
@@ -305,24 +295,6 @@
                             Description="Local only, last 14 days: lets its judgement be replayed and checked"
                             IsChecked="{Binding KeepDecisionLog}"
                             ToggleToolTip="{x:Static svc:PlainEnglishTooltips.KeepDecisionLogTooltip}" />
-
-                        <Grid
-                            ColumnDefinitions="*,Auto"
-                            ColumnSpacing="12"
-                            Background="Transparent"
-                            ToolTip.Tip="Seconds to show a cancelable pre-sleep warning countdown before sleeping.">
-                            <TextBlock
-                                Grid.Column="0"
-                                Text="Pre-sleep warning countdown"
-                                FontSize="12.5"
-                                Foreground="{DynamicResource TextSecondaryBrush}"
-                                TextWrapping="Wrap"
-                                VerticalAlignment="Center" />
-                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                                <TextBox Theme="{StaticResource ValueTextBox}" Width="68" Text="{Binding PreSleepWarningSeconds}" />
-                                <TextBlock Classes="control-label" Width="26" Text="sec" />
-                            </StackPanel>
-                        </Grid>
 
                         <controls:SettingRowControl
                             Title="Follow my Windows sleep and screen timers"
@@ -401,24 +373,6 @@
                             </StackPanel>
                         </Grid>
 
-                        <Grid
-                            ColumnDefinitions="*,Auto"
-                            ColumnSpacing="12"
-                            Background="Transparent"
-                            ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.MouseJitterTooltip}">
-                            <TextBlock
-                                Grid.Column="0"
-                                Text="Mouse jitter tolerance"
-                                FontSize="12.5"
-                                Foreground="{DynamicResource TextSecondaryBrush}"
-                                TextWrapping="Wrap"
-                                VerticalAlignment="Center" />
-                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                                <TextBox Theme="{StaticResource ValueTextBox}" Width="68" Text="{Binding MouseJitterTolerancePx}" />
-                                <TextBlock Classes="control-label" Width="26" Text="px" />
-                            </StackPanel>
-                        </Grid>
-
                         <Border Classes="divider" />
 
                         <controls:SettingRowControl
@@ -432,13 +386,6 @@
                             Title="Turn off displays before final pre-sleep countdown"
                             IsChecked="{Binding TurnOffDisplaysBeforeSleep}"
                             ToggleToolTip="{x:Static svc:PlainEnglishTooltips.HeuristicDimBeforeSleepTooltip}" />
-
-                        <Border Classes="divider" />
-
-                        <controls:SettingRowControl
-                            Title="Restore Heuristic Auto-Sleep automatically on WakeGuard start"
-                            IsChecked="{Binding RestoreHeuristicOnStartup}"
-                            ToggleToolTip="Automatically re-arm Heuristic Auto-Sleep whenever WakeGuard launches (otherwise WakeGuard starts in Monitor Only mode)." />
 
                         <Border Classes="divider" />
 
@@ -476,10 +423,10 @@
                     </StackPanel>
                 </Border>
 
-                <!-- Right Card: Game & Remote Desktop Awareness -->
+                <!-- Right Card: Live Awareness & Media Policy -->
                 <Border Grid.Column="2" Classes="card" Padding="16,14">
                     <StackPanel Spacing="12">
-                        <TextBlock Classes="card-title" Text="Game &amp; Remote Desktop Awareness" />
+                        <TextBlock Classes="card-title" Text="Media, Game &amp; Remote Awareness" />
 
                         <Border Classes="inset" Padding="10,8">
                             <StackPanel Spacing="3">
@@ -496,53 +443,6 @@
                                     TextWrapping="Wrap" />
                             </StackPanel>
                         </Border>
-
-                        <controls:SettingRowControl
-                            Title="Layered Game Detection"
-                            Description="Game Bar, Steam, Epic, GOG, EA, Ubisoft, Riot &amp; Xbox libraries"
-                            IsChecked="{Binding EnableGameDetection}"
-                            ToggleToolTip="{x:Static svc:PlainEnglishTooltips.GameDetectionTooltip}" />
-
-                        <Grid
-                            ColumnDefinitions="*,Auto"
-                            ColumnSpacing="12"
-                            Background="Transparent"
-                            ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.UnattendedGameFallbackTooltip}">
-                            <StackPanel Grid.Column="0" Spacing="1" VerticalAlignment="Center">
-                                <TextBlock
-                                    Text="Unattended game menu fallback"
-                                    FontSize="12.5"
-                                    Foreground="{DynamicResource TextSecondaryBrush}"
-                                    TextWrapping="Wrap" />
-                                <TextBlock
-                                    Text="0 = never sleep while game menu is idle"
-                                    FontSize="11.5"
-                                    Foreground="{DynamicResource TextMutedBrush}"
-                                    TextWrapping="Wrap" />
-                            </StackPanel>
-                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                                <TextBox Theme="{StaticResource ValueTextBox}" Width="68" Text="{Binding UnattendedGameFallbackMinutes}" />
-                                <TextBlock Classes="control-label" Width="26" Text="min" />
-                            </StackPanel>
-                        </Grid>
-
-                        <Grid
-                            ColumnDefinitions="*,Auto"
-                            ColumnSpacing="12"
-                            Background="Transparent"
-                            ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.GameAltTabGraceTooltip}">
-                            <TextBlock
-                                Grid.Column="0"
-                                Text="Alt-Tab game grace hold"
-                                FontSize="12.5"
-                                Foreground="{DynamicResource TextSecondaryBrush}"
-                                TextWrapping="Wrap"
-                                VerticalAlignment="Center" />
-                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                                <TextBox Theme="{StaticResource ValueTextBox}" Width="68" Text="{Binding GameAltTabGraceSeconds}" />
-                                <TextBlock Classes="control-label" Width="26" Text="sec" />
-                            </StackPanel>
-                        </Grid>
 
                         <controls:SettingRowControl
                             Title="Let sleep happen when media is left playing"
@@ -576,110 +476,31 @@
 
                         <Border Classes="divider" />
 
-                        <controls:SettingRowControl
-                            Title="Keep awake during active Windows Remote Desktop (RDP) sessions"
-                            IsChecked="{Binding RespectActiveRdpSession}"
-                            ToggleToolTip="{x:Static svc:PlainEnglishTooltips.RdpAwarenessTooltip}" />
-
-                        <Grid
-                            ColumnDefinitions="*,Auto"
-                            ColumnSpacing="12"
-                            Background="Transparent"
-                            ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.RdpIdleFallbackTooltip}">
-                            <StackPanel Grid.Column="0" Spacing="1" VerticalAlignment="Center">
+                        <Border Classes="inset" Padding="12,10">
+                            <StackPanel Spacing="6">
                                 <TextBlock
-                                    Text="Connected idle RDP fallback"
-                                    FontSize="12.5"
-                                    Foreground="{DynamicResource TextSecondaryBrush}"
+                                    Text="SHARED PRESENCE, GAMES, REMOTE &amp; STARTUP"
+                                    FontSize="10.5"
+                                    FontWeight="SemiBold"
+                                    Foreground="{DynamicResource TextMutedBrush}" />
+                                <TextBlock
+                                    Text="{Binding SharedPolicySummaryText}"
+                                    FontSize="12"
+                                    Foreground="{DynamicResource TextPrimaryBrush}"
                                     TextWrapping="Wrap" />
                                 <TextBlock
-                                    Text="0 = never sleep while connected"
+                                    Text="Completion action, pre-sleep warning, mouse jitter, game detection, Incoming Host (RDP/Sunshine/Parsec), Outgoing Client (Moonlight), game filter lists, and launch startup behavior are configured once in General."
                                     FontSize="11.5"
                                     Foreground="{DynamicResource TextMutedBrush}"
                                     TextWrapping="Wrap" />
+                                <Button
+                                    Theme="{StaticResource GhostButton}"
+                                    HorizontalAlignment="Left"
+                                    Content="Configure in General"
+                                    Command="{Binding OpenGeneralSettingsCommand}"
+                                    ToolTip.Tip="Open General settings to edit shared presence, games, remote streaming, and startup behavior." />
                             </StackPanel>
-                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                                <TextBox Theme="{StaticResource ValueTextBox}" Width="68" Text="{Binding RdpIdleFallbackMinutes}" />
-                                <TextBlock Classes="control-label" Width="26" Text="min" />
-                            </StackPanel>
-                        </Grid>
-
-                        <Grid
-                            ColumnDefinitions="*,Auto"
-                            ColumnSpacing="12"
-                            Background="Transparent"
-                            ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.StreamIdleFallbackTooltip}">
-                            <StackPanel Grid.Column="0" Spacing="1" VerticalAlignment="Center">
-                                <TextBlock
-                                    Text="Connected idle stream fallback (Sunshine, Parsec, ...)"
-                                    FontSize="12.5"
-                                    Foreground="{DynamicResource TextSecondaryBrush}"
-                                    TextWrapping="Wrap" />
-                                <TextBlock
-                                    Text="No input through the stream for this long lets the PC sleep · 0 = never sleep while connected"
-                                    FontSize="11.5"
-                                    Foreground="{DynamicResource TextMutedBrush}"
-                                    TextWrapping="Wrap" />
-                            </StackPanel>
-                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                                <TextBox Theme="{StaticResource ValueTextBox}" Width="68" Text="{Binding StreamIdleFallbackMinutes}" />
-                                <TextBlock Classes="control-label" Width="26" Text="min" />
-                            </StackPanel>
-                        </Grid>
-
-                        <Grid
-                            ColumnDefinitions="*,Auto"
-                            ColumnSpacing="12"
-                            Background="Transparent"
-                            ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.StreamEndedGraceTooltip}">
-                            <StackPanel Grid.Column="0" Spacing="1" VerticalAlignment="Center">
-                                <TextBlock
-                                    Text="After a stream ends, stop holding for what's left on screen"
-                                    FontSize="12.5"
-                                    Foreground="{DynamicResource TextSecondaryBrush}"
-                                    TextWrapping="Wrap" />
-                                <TextBlock
-                                    Text="A game or fullscreen app left open when you go back to the other device · 0 = off"
-                                    FontSize="11.5"
-                                    Foreground="{DynamicResource TextMutedBrush}"
-                                    TextWrapping="Wrap" />
-                            </StackPanel>
-                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                                <TextBox Theme="{StaticResource ValueTextBox}" Width="68" Text="{Binding StreamEndedGraceMinutes}" />
-                                <TextBlock Classes="control-label" Width="26" Text="min" />
-                            </StackPanel>
-                        </Grid>
-
-                        <Grid
-                            ColumnDefinitions="*,Auto"
-                            ColumnSpacing="12"
-                            Background="Transparent"
-                            ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.StreamClientIdleTooltip}">
-                            <StackPanel Grid.Column="0" Spacing="1" VerticalAlignment="Center">
-                                <TextBlock
-                                    Text="Streaming from another PC (Moonlight, Remote Desktop) left untouched"
-                                    FontSize="12.5"
-                                    Foreground="{DynamicResource TextSecondaryBrush}"
-                                    TextWrapping="Wrap" />
-                                <TextBlock
-                                    Text="Minutes with no input here before the stream stops keeping this PC awake · 0 = off"
-                                    FontSize="11.5"
-                                    Foreground="{DynamicResource TextMutedBrush}"
-                                    TextWrapping="Wrap" />
-                            </StackPanel>
-                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                                <TextBox Theme="{StaticResource ValueTextBox}" Width="68" Text="{Binding StreamClientIdleMinutes}" />
-                                <TextBlock Classes="control-label" Width="26" Text="min" />
-                            </StackPanel>
-                        </Grid>
-
-                        <Border Classes="divider" />
-
-                        <TextBlock
-                            Text="Game allow and ignore lists are shared by every mode and live in Settings."
-                            FontSize="11.5"
-                            Foreground="{DynamicResource TextMutedBrush}"
-                            TextWrapping="Wrap" />
+                        </Border>
                     </StackPanel>
                 </Border>
             </Grid>
@@ -703,17 +524,17 @@
                         Grid.Row="1"
                         HorizontalScrollBarVisibility="Auto"
                         VerticalScrollBarVisibility="Disabled">
-                        <Grid MinWidth="720" RowDefinitions="Auto,*">
+                        <Grid MinWidth="820" RowDefinitions="Auto,*">
                             <Border Grid.Row="0" Classes="table-header">
                                 <Grid ColumnSpacing="10">
                                     <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="78" />
+                                        <ColumnDefinition Width="1.15*" MinWidth="136" />
                                         <ColumnDefinition Width="80" />
                                         <ColumnDefinition Width="128" />
                                         <ColumnDefinition Width="54" />
                                         <ColumnDefinition Width="52" />
                                         <ColumnDefinition Width="96" />
-                                        <ColumnDefinition Width="*" MinWidth="170" />
+                                        <ColumnDefinition Width="1.45*" MinWidth="170" />
                                     </Grid.ColumnDefinitions>
                                     <TextBlock Grid.Column="0" Classes="table-col-header" Text="Signal" ToolTip.Tip="Telemetry signal monitored by Heuristic Auto-Sleep." />
                                     <TextBlock Grid.Column="1" Classes="table-col-header" HorizontalAlignment="Right" Text="Current" ToolTip.Tip="Current live raw reading for this signal." />
@@ -740,15 +561,15 @@
                                             BorderThickness="0,0,0,1"
                                             Padding="14,8"
                                             ToolTip.Tip="{Binding RowToolTipText}">
-                                            <Grid ColumnSpacing="10">
+                                            <Grid ColumnSpacing="10" MinHeight="28">
                                                 <Grid.ColumnDefinitions>
-                                                    <ColumnDefinition Width="78" />
+                                                    <ColumnDefinition Width="1.15*" MinWidth="136" />
                                                     <ColumnDefinition Width="80" />
                                                     <ColumnDefinition Width="128" />
                                                     <ColumnDefinition Width="54" />
                                                     <ColumnDefinition Width="52" />
                                                     <ColumnDefinition Width="96" />
-                                                    <ColumnDefinition Width="*" MinWidth="170" />
+                                                    <ColumnDefinition Width="1.45*" MinWidth="170" />
                                                 </Grid.ColumnDefinitions>
 
                                                 <TextBlock
@@ -757,8 +578,10 @@
                                                     FontSize="12.5"
                                                     FontWeight="SemiBold"
                                                     Foreground="{DynamicResource TextPrimaryBrush}"
+                                                    MaxLines="1"
                                                     TextTrimming="CharacterEllipsis"
-                                                    VerticalAlignment="Center" />
+                                                    VerticalAlignment="Center"
+                                                    ToolTip.Tip="{Binding DisplayName}" />
 
                                                 <TextBlock
                                                     Grid.Column="1"
@@ -766,6 +589,7 @@
                                                     Text="{Binding CurrentReadingText}"
                                                     FontSize="12"
                                                     Foreground="{DynamicResource TextSecondaryBrush}"
+                                                    MaxLines="1"
                                                     HorizontalAlignment="Right"
                                                     VerticalAlignment="Center" />
 
@@ -775,6 +599,7 @@
                                                     Text="{Binding FloorEdgeText}"
                                                     FontSize="12"
                                                     Foreground="{DynamicResource TextMutedBrush}"
+                                                    MaxLines="1"
                                                     TextTrimming="CharacterEllipsis"
                                                     VerticalAlignment="Center"
                                                     ToolTip.Tip="{Binding BaselineText}" />
@@ -785,6 +610,7 @@
                                                     Text="{Binding WeightText}"
                                                     FontSize="12"
                                                     Foreground="{DynamicResource TextSecondaryBrush}"
+                                                    MaxLines="1"
                                                     HorizontalAlignment="Right"
                                                     VerticalAlignment="Center" />
 
@@ -795,6 +621,7 @@
                                                     FontSize="12"
                                                     FontWeight="SemiBold"
                                                     Foreground="{DynamicResource AccentTextBrush}"
+                                                    MaxLines="1"
                                                     HorizontalAlignment="Right"
                                                     VerticalAlignment="Center" />
 
@@ -827,7 +654,8 @@
                                                     Text="{Binding ReasonText}"
                                                     FontSize="11.5"
                                                     Foreground="{DynamicResource TextMutedBrush}"
-                                                    TextWrapping="WrapWithOverflow"
+                                                    MaxLines="2"
+                                                    TextTrimming="CharacterEllipsis"
                                                     VerticalAlignment="Center"
                                                     ToolTip.Tip="{Binding RowToolTipText}" />
                                             </Grid>

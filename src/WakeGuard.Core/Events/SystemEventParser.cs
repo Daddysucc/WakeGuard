@@ -15,6 +15,7 @@ public static class SystemEventParser
     public const string ProviderUserModePowerService = "Microsoft-Windows-UserModePowerService";
     public const string ProviderKernelGeneral = "Microsoft-Windows-Kernel-General";
     public const string ProviderUser32 = "User32";
+    public const string ProviderEventLog = "EventLog";
 
     public static NormalizedSystemEvent? Parse(RawSystemEvent raw, Func<Guid, string?>? planNameResolver = null)
     {
@@ -24,7 +25,15 @@ public static class SystemEventParser
 
         return (raw.ProviderName, raw.EventId) switch
         {
+            (ProviderKernelPower, 41) => new NormalizedSystemEvent(
+                raw.TimeCreatedUtc, raw.ProviderName, raw.EventId, TimelineCategory.BootShutdown,
+                "PC restarted unexpectedly (power loss or crash)",
+                "Windows rebooted without cleanly shutting down first (Kernel-Power 41).",
+                RawDescription: desc,
+                BootId: bootId),
             (ProviderKernelPower, 42) => ParseKernelPower42(raw, data, desc, bootId),
+            (ProviderKernelPower, 506) => ParseKernelPower506(raw, data, desc, bootId),
+            (ProviderKernelPower, 507) => ParseKernelPower507(raw, data, desc, bootId),
             (ProviderKernelPower, 107) => new NormalizedSystemEvent(
                 raw.TimeCreatedUtc, raw.ProviderName, raw.EventId, TimelineCategory.SleepResume,
                 "PC resumed from sleep",
@@ -49,6 +58,12 @@ public static class SystemEventParser
                 RawDescription: desc,
                 BootId: bootId),
             (ProviderUser32, 1074) => ParseUser32_1074(raw, data, desc, bootId),
+            (ProviderEventLog, 6008) => new NormalizedSystemEvent(
+                raw.TimeCreatedUtc, raw.ProviderName, raw.EventId, TimelineCategory.BootShutdown,
+                "Previous shutdown was unexpected",
+                "Windows logged an unexpected shutdown (EventLog 6008).",
+                RawDescription: desc,
+                BootId: bootId),
             _ => null
         };
     }
@@ -156,6 +171,54 @@ public static class SystemEventParser
             WakeSource: wakeSource,
             SleepStartUtc: sleepTime,
             WakeEndUtc: wakeTime,
+            RawDescription: desc,
+            BootId: bootId);
+    }
+
+    private static NormalizedSystemEvent ParseKernelPower506(
+        RawSystemEvent raw,
+        IReadOnlyDictionary<string, string> data,
+        string desc,
+        string? bootId)
+    {
+        var reasonRaw = GetFirstNonEmpty(data, "Reason");
+        int? reasonCode = int.TryParse(reasonRaw, out var code) ? code : null;
+        return new NormalizedSystemEvent(
+            raw.TimeCreatedUtc, raw.ProviderName, raw.EventId, TimelineCategory.SleepResume,
+            "PC entering Modern Standby",
+            "Entered Modern Standby (S0ix) low-power idle.",
+            reasonCode,
+            reasonRaw,
+            RawDescription: desc,
+            BootId: bootId);
+    }
+
+    private static NormalizedSystemEvent ParseKernelPower507(
+        RawSystemEvent raw,
+        IReadOnlyDictionary<string, string> data,
+        string desc,
+        string? bootId)
+    {
+        var reasonRaw = GetFirstNonEmpty(data, "Reason");
+        int? reasonCode = int.TryParse(reasonRaw, out var code) ? code : null;
+        var wakeReason = reasonCode switch
+        {
+            1 => "Power button",
+            2 => "Laptop lid",
+            4 => "Keyboard, mouse, or input",
+            10 => "AC power change",
+            32 => "Battery change",
+            37 => "Scheduled wake timer",
+            _ => "Modern Standby wake"
+        };
+
+        return new NormalizedSystemEvent(
+            raw.TimeCreatedUtc, raw.ProviderName, raw.EventId, TimelineCategory.SleepResume,
+            "PC exited Modern Standby",
+            $"Exited Modern Standby (S0ix) via {wakeReason}.",
+            reasonCode,
+            wakeReason,
+            WakeSource: wakeReason,
             RawDescription: desc,
             BootId: bootId);
     }

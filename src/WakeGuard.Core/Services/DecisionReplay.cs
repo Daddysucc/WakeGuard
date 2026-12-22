@@ -24,7 +24,10 @@ public sealed record ReplayReport(
     IReadOnlyList<ReplayDecisionTrace>? DecisionReasons = null,
     int EmergencyHibernates = 0,
     HeuristicBaselineState? FinalBaselineState = null,
-    double MaxCompositeWorkScore = 0)
+    double MaxCompositeWorkScore = 0,
+    double MaxSingleSignalScore = 0,
+    double WorkHoldMinutes = 0,
+    DateTimeOffset? FirstWorkHoldUtc = null)
 {
     public string Format()
     {
@@ -58,6 +61,30 @@ public static class DecisionReplay
     /// <summary>Input this soon after a recorded resume means you woke it yourself.</summary>
     private static readonly TimeSpan WakeInputWindow = TimeSpan.FromMinutes(2);
 
+    public static ReplayReport RunJsonl(
+        string jsonlContent,
+        HeuristicConfig config,
+        HeuristicBaselineState? startingState = null,
+        TimeSpan? prematureWindow = null,
+        bool isModernStandbyS0ix = false)
+    {
+        var entries = new List<DecisionLogEntry>();
+        foreach (var line in (jsonlContent ?? string.Empty).Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+        {
+            var trimmed = line.Trim();
+            if (trimmed.Length == 0 || trimmed.StartsWith('#'))
+            {
+                continue;
+            }
+            var entry = System.Text.Json.JsonSerializer.Deserialize<DecisionLogEntry>(trimmed, DecisionLog.JsonOptions);
+            if (entry is not null)
+            {
+                entries.Add(entry);
+            }
+        }
+        return Run(entries, config, startingState, prematureWindow, isModernStandbyS0ix);
+    }
+
     public static ReplayReport Run(
         IEnumerable<DecisionLogEntry> entries,
         HeuristicConfig config,
@@ -69,7 +96,8 @@ public static class DecisionReplay
         HeuristicAutoSleepEvaluator? eval = null;
         DateTimeOffset? first = null, prev = null;
         int ticks = 0, sleeps = 0, premature = 0, loggedSleeps = 0, loggedPremature = 0, loggedCancels = 0, emergencyHibernates = 0;
-        double awakeAway = 0, asleep = 0, maxCompositeScore = 0;
+        double awakeAway = 0, asleep = 0, maxCompositeScore = 0, maxSingleSignalScore = 0, workHoldMinutes = 0;
+        DateTimeOffset? firstWorkHoldUtc = null;
         var sleepTimes = new List<DateTimeOffset>();
         var decisionTraces = new List<ReplayDecisionTrace>();
         DateTimeOffset? simSleptAt = null;
@@ -91,6 +119,9 @@ public static class DecisionReplay
                     continue;
                 case DecisionLogEntry.Cancel:
                     loggedCancels++;
+                    continue;
+                case "suspend":
+                    eval?.NotifySystemSuspending();
                     continue;
             }
             if (e.Snapshot is not { } snap)
@@ -147,6 +178,18 @@ public static class DecisionReplay
             var r = eval.Evaluate(config, snap, at, isModernStandbyS0ix);
             ticks++;
             maxCompositeScore = Math.Max(maxCompositeScore, r.CompositeWorkScore);
+            foreach (var sig in r.Signals)
+            {
+                if (!string.Equals(sig.SignalKey, "ExternalSystemReq", StringComparison.OrdinalIgnoreCase))
+                {
+                    maxSingleSignalScore = Math.Max(maxSingleSignalScore, sig.ActivityScore);
+                }
+            }
+            if (r.Phase == HeuristicPhase.BackgroundWork)
+            {
+                firstWorkHoldUtc ??= at;
+                workHoldMinutes += dt.TotalMinutes;
+            }
             if (!string.IsNullOrWhiteSpace(r.DecisionReason)
                 && (decisionTraces.Count == 0
                     || decisionTraces[^1].Phase != r.Phase
@@ -178,6 +221,7 @@ public static class DecisionReplay
         return new ReplayReport(
             first is { } f && prev is { } l ? l - f : TimeSpan.Zero,
             ticks, sleeps, premature, awakeAway, asleep, loggedSleeps, loggedPremature, loggedCancels, sleepTimes,
-            decisionTraces, emergencyHibernates, eval?.Tracker.State, maxCompositeScore);
+            decisionTraces, emergencyHibernates, eval?.Tracker.State, maxCompositeScore,
+            maxSingleSignalScore, workHoldMinutes, firstWorkHoldUtc);
     }
 }

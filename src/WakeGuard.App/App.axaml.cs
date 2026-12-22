@@ -64,7 +64,14 @@ public partial class App : Application
             var db = new WakeGuardDatabase();
             db.Initialize();
             var store = new WakeGuardStore(db);
-            var userProfileStore = new UserLearnedProfileStore();
+            var userProfileStore = new UserLearnedProfileStore(
+                diagnosticLogger: (msg, ex) =>
+                {
+                    if (ex is not null)
+                        CrashLogger.LogException(msg, ex);
+                    else
+                        CrashLogger.LogMessage("UserLearnedProfileStore", msg);
+                });
             var configStore = new SleepControlConfigStore(store, userProfileStore);
 
             ApplyThemePreference(configStore.LoadThemePreference());
@@ -90,6 +97,7 @@ public partial class App : Application
             _powerListener.SessionEnding += (_, _) =>
             {
                 // Saved here, not only on exit: Windows can end the process before the posted exit runs
+                try { store.CloseAllOpenViolations(DateTimeOffset.UtcNow, ViolationEndReason.AppShutdown); } catch { }
                 _sleepControl?.SaveLearningNow();
                 Dispatcher.UIThread.Post(ExitApplication);
             };
@@ -104,7 +112,8 @@ public partial class App : Application
                 idleProvider,
                 lastWakeProvider,
                 evaluator,
-                _powerListener);
+                _powerListener,
+                overrideRegistryReader: new WindowsOverrideRegistryReader());
 
             var gameDetectionProvider = new WindowsGameDetectionProvider();
             var remoteSessionProvider = new WindowsRemoteSessionProvider();
@@ -168,7 +177,8 @@ public partial class App : Application
                 mitigationController: mitigationController,
                 lastWakeProvider: () => _monitoring.GetLatestWakeInfo(),
                 freshExternalRequestsRefresher: ct => _monitoring.RefreshActiveExternalRequestsNowAsync(ct),
-                hardwareProfileProvider: hardwareProfileProvider);
+                hardwareProfileProvider: hardwareProfileProvider,
+                onMitigationsChanged: () => _ = _monitoring?.TriggerRefreshAsync(forceOverrideRefresh: true));
 
             _overrideService.EntityLeftAllowed += (_, args) =>
                 Dispatcher.UIThread.Post(() =>
@@ -178,6 +188,7 @@ public partial class App : Application
                 });
 
             _monitoring.SetSelfKeepAwakeProvider(() => _sleepControl.IsHoldingWakeLock);
+            _monitoring.SetActiveMitigationsProvider(() => _sleepControl.GetActiveRequestMitigations());
             _monitoring.SetToastWorthinessFilter(key => _sleepControl?.IsWakelockWorthAlerting(key) ?? true);
             _powerListener.SystemSuspending += (_, _) => _sleepControl?.NotifySystemSuspending();
             _powerListener.SystemResumed += async (_, _) =>
@@ -221,7 +232,7 @@ public partial class App : Application
             var settingService = new PowerSettingService(store, runner);
             var schedulerService = new TaskSchedulerService(store, runner);
             var revertAllService = new RevertAllService(store, runner);
-            var stateExportService = new StateExportService(store);
+            var stateExportService = new StateExportService(store, configStore);
             var seedLoader = new SeedProfileLoader();
             var seedReconciliation = new SeedReconciliationService(store, normalizer);
 
@@ -245,6 +256,10 @@ public partial class App : Application
                 schedulerService,
                 _dialogService));
 
+            KeepAwakeViewModel? keepAwakeVmRef = null;
+            AutoSleepViewModel? autoSleepVmRef = null;
+            HeuristicViewModel? heuristicVmRef = null;
+
             var settingsVm = new SettingsViewModel(
                 store,
                 runner,
@@ -265,6 +280,9 @@ public partial class App : Application
                 () =>
                 {
                     blockersVm.ReloadFromStore();
+                    keepAwakeVmRef?.ReloadFromSettings();
+                    autoSleepVmRef?.ReloadFromSettings();
+                    heuristicVmRef?.ReloadFromSettings();
                     _ = powerSettingsVm.RefreshAsync();
                 },
                 ApplyThemePreference,
@@ -272,9 +290,13 @@ public partial class App : Application
                 _updateService);
             settingsVmRef = settingsVm;
 
-            var keepAwakeVm = new KeepAwakeViewModel(_sleepControl, _dialogService, (msg, err) => vmRef?.ShowFeedback(msg, err));
-            var autoSleepVm = new AutoSleepViewModel(_sleepControl, runner, _dialogService, (msg, err) => vmRef?.ShowFeedback(msg, err));
-            var heuristicVm = new HeuristicViewModel(_sleepControl, _dialogService, (msg, err) => vmRef?.ShowFeedback(msg, err));
+            Action openGeneral = () => vmRef?.SelectTabCommand.Execute(AppTab.General);
+            var keepAwakeVm = new KeepAwakeViewModel(_sleepControl, _dialogService, (msg, err) => vmRef?.ShowFeedback(msg, err), openGeneral);
+            var autoSleepVm = new AutoSleepViewModel(_sleepControl, runner, _dialogService, (msg, err) => vmRef?.ShowFeedback(msg, err), openGeneral);
+            var heuristicVm = new HeuristicViewModel(_sleepControl, _dialogService, (msg, err) => vmRef?.ShowFeedback(msg, err), openGeneral);
+            keepAwakeVmRef = keepAwakeVm;
+            autoSleepVmRef = autoSleepVm;
+            heuristicVmRef = heuristicVm;
 
             _mainViewModel = new MainWindowViewModel(
                 _monitoring,

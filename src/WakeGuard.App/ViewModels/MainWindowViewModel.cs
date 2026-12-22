@@ -260,7 +260,14 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
 
         switch (SelectedTab)
         {
+            case AppTab.Heuristic:
+                Heuristic.ReloadFromSettings();
+                break;
+            case AppTab.KeepAwake:
+                KeepAwake.ReloadFromSettings();
+                break;
             case AppTab.AutoSleep:
+                AutoSleep.ReloadFromSettings();
                 _ = AutoSleep.EnsureLoadedAsync();
                 break;
             case AppTab.Blockers:

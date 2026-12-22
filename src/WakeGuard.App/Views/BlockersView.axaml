@@ -246,6 +246,7 @@
                                                 Grid.Column="4"
                                                 Classes="tnum"
                                                 Text="{Binding LastOccurrenceText}"
+                                                ToolTip.Tip="{Binding LastSeenToolTip}"
                                                 FontSize="11.5"
                                                 Foreground="{DynamicResource TextSecondaryBrush}"
                                                 MaxLines="1"

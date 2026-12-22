@@ -41,6 +41,40 @@ public enum StartupKeepAwakeMode
     RestoreHeuristic = 2
 }
 
+public enum StartupBehavior
+{
+    ResumeLastMode = 0,
+    StartHeuristic = 1,
+    StartKeepAwakePreset = 2,
+    StartMonitorOnly = 3
+}
+
+/// <summary>
+/// PC-wide presence, power action, game, and remote-streaming policy shared by Heuristic Auto-Sleep
+/// and Auto-Sleep Guard. Legacy fields on <see cref="HeuristicConfig"/> and <see cref="AutoSleepConfig"/>
+/// stay mirrored so evaluators and existing tests continue to work seamlessly.
+/// </summary>
+public sealed class PresenceAndMediaPolicy
+{
+    public PowerCompletionAction SleepAction { get; set; } = PowerCompletionAction.Sleep;
+    public int PreSleepWarningSeconds { get; set; } = 30;
+    public int MouseJitterTolerancePx { get; set; } = 12;
+
+    // Games
+    public bool EnableGameDetection { get; set; } = true;
+    public int UnattendedGameFallbackMinutes { get; set; } = 60;
+    public int GameAltTabGraceSeconds { get; set; } = 75;
+
+    // Incoming Host (another device streaming from this PC: RDP, Sunshine, Parsec)
+    public bool RespectActiveRdpSession { get; set; } = true;
+    public int RdpIdleFallbackMinutes { get; set; } = 0;
+    public int StreamIdleFallbackMinutes { get; set; } = 120;
+    public int StreamEndedGraceMinutes { get; set; } = 5;
+
+    // Outgoing Client (this PC viewing another PC: Moonlight, Remote Desktop)
+    public int StreamClientIdleMinutes { get; set; } = 60;
+}
+
 public enum HeuristicSensitivity
 {
     Conservative = 0,
@@ -218,6 +252,12 @@ public sealed class TemporaryMitigationRecord
 
     /// <summary>Failed automatic reverts so far; the record is kept (and retried) until a revert succeeds.</summary>
     public int RevertFailureCount { get; set; }
+
+    /// <summary>True when TTL expired while the user remained continuously absent overnight and the probe was deferred.</summary>
+    public bool ProbeDeferredOvernight { get; set; }
+
+    /// <summary>True once the user has returned interactively after this mitigation was created.</summary>
+    public bool HadUserReturnSinceCreation { get; set; }
 }
 
 public sealed class HeuristicMitigationStoreState
@@ -486,6 +526,8 @@ public sealed class SleepControlSettings
 {
     // A fresh install starts managing sleep (Conservative, with a countdown you can cancel) and learning right away
     public SleepControlMode Mode { get; set; } = SleepControlMode.Heuristic;
+    public StartupBehavior StartupBehavior { get; set; } = StartupBehavior.ResumeLastMode;
+    public PresenceAndMediaPolicy PresenceAndMedia { get; set; } = new();
     public KeepAwakeConfig KeepAwake { get; set; } = new();
     public AutoSleepConfig AutoSleep { get; set; } = new();
     public HeuristicConfig Heuristic { get; set; } = new();
@@ -493,6 +535,96 @@ public sealed class SleepControlSettings
     public int PowerActionCountdownSeconds { get; set; } = 15;
     public MachineArchetype DetectedArchetype { get; set; } = MachineArchetype.Auto;
     public MachineArchetype ArchetypeOverride { get; set; } = MachineArchetype.Auto;
+
+    public void ClampPresenceAndMedia()
+    {
+        PresenceAndMedia ??= new PresenceAndMediaPolicy();
+        var p = PresenceAndMedia;
+        p.PreSleepWarningSeconds = Math.Clamp(p.PreSleepWarningSeconds, 0, 120);
+        p.MouseJitterTolerancePx = Math.Clamp(p.MouseJitterTolerancePx, 0, 50);
+        p.UnattendedGameFallbackMinutes = Math.Clamp(p.UnattendedGameFallbackMinutes, 0, 480);
+        p.GameAltTabGraceSeconds = Math.Clamp(p.GameAltTabGraceSeconds, 0, 300);
+        p.RdpIdleFallbackMinutes = Math.Clamp(p.RdpIdleFallbackMinutes, 0, 480);
+        p.StreamIdleFallbackMinutes = Math.Clamp(p.StreamIdleFallbackMinutes, 0, 480);
+        p.StreamEndedGraceMinutes = Math.Clamp(p.StreamEndedGraceMinutes, 0, 60);
+        p.StreamClientIdleMinutes = Math.Clamp(p.StreamClientIdleMinutes, 0, 480);
+    }
+
+    public void SyncSharedPolicyToModes()
+    {
+        PresenceAndMedia ??= new PresenceAndMediaPolicy();
+        Heuristic ??= new HeuristicConfig();
+        AutoSleep ??= new AutoSleepConfig();
+
+        var p = PresenceAndMedia;
+        Heuristic.SleepAction = p.SleepAction;
+        Heuristic.PreSleepWarningSeconds = p.PreSleepWarningSeconds;
+        Heuristic.MouseJitterTolerancePx = p.MouseJitterTolerancePx;
+        Heuristic.EnableGameDetection = p.EnableGameDetection;
+        Heuristic.UnattendedGameFallbackMinutes = p.UnattendedGameFallbackMinutes;
+        Heuristic.GameAltTabGraceSeconds = p.GameAltTabGraceSeconds;
+        Heuristic.RespectActiveRdpSession = p.RespectActiveRdpSession;
+        Heuristic.RdpIdleFallbackMinutes = p.RdpIdleFallbackMinutes;
+        Heuristic.StreamIdleFallbackMinutes = p.StreamIdleFallbackMinutes;
+        Heuristic.StreamEndedGraceMinutes = p.StreamEndedGraceMinutes;
+        Heuristic.StreamClientIdleMinutes = p.StreamClientIdleMinutes;
+
+        AutoSleep.SleepAction = p.SleepAction;
+        AutoSleep.PreSleepWarningSeconds = p.PreSleepWarningSeconds;
+        AutoSleep.MouseJitterTolerancePx = p.MouseJitterTolerancePx;
+        AutoSleep.EnableGameDetection = p.EnableGameDetection;
+        AutoSleep.UnattendedGameFallbackMinutes = p.UnattendedGameFallbackMinutes;
+        AutoSleep.GameAltTabGraceSeconds = p.GameAltTabGraceSeconds;
+        AutoSleep.RespectActiveRdpSession = p.RespectActiveRdpSession;
+        AutoSleep.RdpIdleFallbackMinutes = p.RdpIdleFallbackMinutes;
+        AutoSleep.StreamIdleFallbackMinutes = p.StreamIdleFallbackMinutes;
+        AutoSleep.StreamEndedGraceMinutes = p.StreamEndedGraceMinutes;
+        AutoSleep.StreamClientIdleMinutes = p.StreamClientIdleMinutes;
+    }
+
+    public void PullSharedPolicyFromHeuristic()
+    {
+        PresenceAndMedia ??= new PresenceAndMediaPolicy();
+        Heuristic ??= new HeuristicConfig();
+
+        var p = PresenceAndMedia;
+        p.SleepAction = Heuristic.SleepAction;
+        p.PreSleepWarningSeconds = Heuristic.PreSleepWarningSeconds;
+        p.MouseJitterTolerancePx = Heuristic.MouseJitterTolerancePx;
+        p.EnableGameDetection = Heuristic.EnableGameDetection;
+        p.UnattendedGameFallbackMinutes = Heuristic.UnattendedGameFallbackMinutes;
+        p.GameAltTabGraceSeconds = Heuristic.GameAltTabGraceSeconds;
+        p.RespectActiveRdpSession = Heuristic.RespectActiveRdpSession;
+        p.RdpIdleFallbackMinutes = Heuristic.RdpIdleFallbackMinutes;
+        p.StreamIdleFallbackMinutes = Heuristic.StreamIdleFallbackMinutes;
+        p.StreamEndedGraceMinutes = Heuristic.StreamEndedGraceMinutes;
+        p.StreamClientIdleMinutes = Heuristic.StreamClientIdleMinutes;
+
+        ClampPresenceAndMedia();
+        SyncSharedPolicyToModes();
+    }
+
+    public void PullSharedPolicyFromAutoSleep()
+    {
+        PresenceAndMedia ??= new PresenceAndMediaPolicy();
+        AutoSleep ??= new AutoSleepConfig();
+
+        var p = PresenceAndMedia;
+        p.SleepAction = AutoSleep.SleepAction;
+        p.PreSleepWarningSeconds = AutoSleep.PreSleepWarningSeconds;
+        p.MouseJitterTolerancePx = AutoSleep.MouseJitterTolerancePx;
+        p.EnableGameDetection = AutoSleep.EnableGameDetection;
+        p.UnattendedGameFallbackMinutes = AutoSleep.UnattendedGameFallbackMinutes;
+        p.GameAltTabGraceSeconds = AutoSleep.GameAltTabGraceSeconds;
+        p.RespectActiveRdpSession = AutoSleep.RespectActiveRdpSession;
+        p.RdpIdleFallbackMinutes = AutoSleep.RdpIdleFallbackMinutes;
+        p.StreamIdleFallbackMinutes = AutoSleep.StreamIdleFallbackMinutes;
+        p.StreamEndedGraceMinutes = AutoSleep.StreamEndedGraceMinutes;
+        p.StreamClientIdleMinutes = AutoSleep.StreamClientIdleMinutes;
+
+        ClampPresenceAndMedia();
+        SyncSharedPolicyToModes();
+    }
 }
 
 public sealed record SystemTelemetrySnapshot(
@@ -558,7 +690,8 @@ public sealed record SystemTelemetrySnapshot(
     HumanPresenceSnapshot? HumanPresence = null,
     bool? IsLidClosed = null,
     bool IsBluetoothHeadsetConnected = false,
-    double? ThermalCelsius = null);
+    double? ThermalCelsius = null,
+    DateTimeOffset? ResourceSampledUtc = null);
 
 /// <summary>Multi-label activity flags smoothed independently for Empirical Bayes break/patience modeling.</summary>
 [Flags]

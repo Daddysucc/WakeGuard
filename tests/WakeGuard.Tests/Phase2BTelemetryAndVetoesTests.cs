@@ -539,7 +539,14 @@ public sealed class Phase2BTelemetryAndVetoesTests
         var configStore = new SleepControlConfigStore(db.Store);
         var tracker = CreateWarmTracker(T0);
         tracker.ObserveQuietSample(HeuristicBaselineTracker.KeyCpu, 11.0, 2.5, 10.0, false, T0, [], BaselinePowerContext.Battery, PhysicalDisplayContext.ExternalMonitorConnected);
-        tracker.ObserveQuietSample(HeuristicBaselineTracker.KeyCpu, 9.0, 2.5, 10.0, false, T0, [], BaselinePowerContext.Battery, PhysicalDisplayContext.InternalPanelOnly);
+        tracker.State.ContextSignals["battery:internal:cpu"] = new SignalBaselineRecord
+        {
+            SignalKey = HeuristicBaselineTracker.KeyCpu,
+            MedianP50 = 9.0,
+            UpperP85 = 12.0,
+            MadSpread = 1.5,
+            QuietSampleMinutes = 10.0
+        };
         tracker.RecordAppFeedback(["MyApp.exe"], cared: true, T0);
         tracker.RecordAppSleepOutcome("MyApp.exe", cameStraightBack: true, T0);
         configStore.SaveHeuristicBaseline(tracker.State, T0);

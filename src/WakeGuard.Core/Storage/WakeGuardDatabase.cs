@@ -31,7 +31,21 @@ public sealed class WakeGuardDatabase
     public static string GetDefaultDatabasePath()
     {
         var programData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
-        return Path.Combine(programData, "WakeGuard", "wakeguard.db");
+        if (!string.IsNullOrWhiteSpace(programData))
+        {
+            var programDataDir = Path.Combine(programData, "WakeGuard");
+            if (StoragePathHelper.IsDirectoryWritable(programDataDir))
+            {
+                return Path.Combine(programDataDir, "wakeguard.db");
+            }
+        }
+
+        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (string.IsNullOrWhiteSpace(localAppData))
+        {
+            localAppData = Path.GetTempPath();
+        }
+        return Path.Combine(localAppData, "WakeGuard", "wakeguard.db");
     }
 
     public void Initialize()

@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using WakeGuard.Core.Models;
+using WakeGuard.Core.Services;
 
 namespace WakeGuard.Core.Storage;
 
@@ -10,14 +11,16 @@ public sealed record StateExportDocument(
     IReadOnlyList<RequestEntity> Entities,
     IReadOnlyList<ManagedSetting> ManagedSettings,
     IReadOnlyList<ExternalNote> ExternalNotes,
-    IReadOnlyDictionary<string, string> AppSettings);
+    IReadOnlyDictionary<string, string> AppSettings,
+    HeuristicBaselineState? LearnedProfile = null);
 
 public sealed record StateImportResult(
     int EntitiesImported,
     int InstancesImported,
     int ManagedSettingsImported,
     int ExternalNotesImported,
-    int AppSettingsImported);
+    int AppSettingsImported,
+    bool LearnedProfileImported = false);
 
 /// <summary>
 /// Exports and idempotently imports WakeGuard managed state as JSON.
@@ -27,14 +30,18 @@ public sealed class StateExportService
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         WriteIndented = true,
+        PropertyNameCaseInsensitive = true,
+        NumberHandling = JsonNumberHandling.AllowNamedFloatingPointLiterals,
         Converters = { new JsonStringEnumConverter() }
     };
 
     private readonly WakeGuardStore _store;
+    private readonly SleepControlConfigStore? _configStore;
 
-    public StateExportService(WakeGuardStore store)
+    public StateExportService(WakeGuardStore store, SleepControlConfigStore? configStore = null)
     {
         _store = store;
+        _configStore = configStore;
     }
 
     public string ExportToJson(DateTimeOffset exportedUtc)
@@ -45,7 +52,8 @@ public sealed class StateExportService
             _store.GetEntitiesOrdered(includeInstances: true),
             _store.GetAllManagedSettings(),
             _store.GetAllExternalNotes(),
-            _store.GetAllAppSettings());
+            _store.GetAllAppSettings(),
+            _configStore?.LoadHeuristicBaseline());
 
         return JsonSerializer.Serialize(doc, JsonOptions);
     }
@@ -58,7 +66,7 @@ public sealed class StateExportService
 
         var entitiesImported = 0;
         var instancesImported = 0;
-        foreach (var entity in doc.Entities)
+        foreach (var entity in doc.Entities ?? [])
         {
             var upserted = _store.UpsertEntity(new RequestEntity
             {
@@ -82,7 +90,7 @@ public sealed class StateExportService
             });
             entitiesImported++;
 
-            foreach (var inst in entity.Instances)
+            foreach (var inst in entity.Instances ?? [])
             {
                 _store.UpsertEntityInstance(
                     upserted.Id,
@@ -97,7 +105,7 @@ public sealed class StateExportService
         }
 
         var settingsImported = 0;
-        foreach (var setting in doc.ManagedSettings)
+        foreach (var setting in doc.ManagedSettings ?? [])
         {
             _store.UpsertManagedSetting(new ManagedSetting
             {
@@ -118,7 +126,7 @@ public sealed class StateExportService
         }
 
         var notesImported = 0;
-        foreach (var note in doc.ExternalNotes)
+        foreach (var note in doc.ExternalNotes ?? [])
         {
             _store.UpsertExternalNote(new ExternalNote
             {
@@ -132,10 +140,41 @@ public sealed class StateExportService
         }
 
         var appSettingsImported = 0;
-        foreach (var (key, value) in doc.AppSettings)
+        if (doc.AppSettings is not null)
         {
-            _store.SetAppSetting(key, value, importedUtc);
-            appSettingsImported++;
+            foreach (var (key, value) in doc.AppSettings)
+            {
+                _store.SetAppSetting(key, value, importedUtc);
+                appSettingsImported++;
+            }
+        }
+
+        var learnedProfileImported = false;
+        if (doc.LearnedProfile is not null && _configStore is not null)
+        {
+            var migrated = LearnedProfileMigrator.MigrateToCurrent(doc.LearnedProfile, importedUtc);
+            _configStore.SaveHeuristicBaseline(migrated, importedUtc);
+            learnedProfileImported = true;
+        }
+        else if (_configStore is not null
+                 && doc.AppSettings is not null
+                 && doc.AppSettings.TryGetValue(SleepControlConfigStore.HeuristicBaselineKey, out var legacyBaselineJson)
+                 && !string.IsNullOrWhiteSpace(legacyBaselineJson))
+        {
+            try
+            {
+                var legacyBaseline = JsonSerializer.Deserialize<HeuristicBaselineState>(legacyBaselineJson, JsonOptions);
+                if (legacyBaseline?.Signals is not null)
+                {
+                    var migrated = LearnedProfileMigrator.MigrateToCurrent(legacyBaseline, importedUtc);
+                    _configStore.SaveHeuristicBaseline(migrated, importedUtc);
+                    learnedProfileImported = true;
+                }
+            }
+            catch
+            {
+                // Ignore malformed legacy baseline blobs so the rest of the state import still succeeds
+            }
         }
 
         return new StateImportResult(
@@ -143,6 +182,7 @@ public sealed class StateExportService
             instancesImported,
             settingsImported,
             notesImported,
-            appSettingsImported);
+            appSettingsImported,
+            learnedProfileImported);
     }
 }

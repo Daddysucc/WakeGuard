@@ -21,8 +21,35 @@ public sealed class SettingsChangeTracker
         Converters = { new JsonStringEnumConverter() }
     };
 
-    // Mode changes already have their own Armed / Disarmed / Started entries
-    private static readonly HashSet<string> IgnoredPaths = new(StringComparer.Ordinal) { "Mode" };
+    // Mode changes already have their own Armed / Disarmed / Started entries; mirrored legacy shared-policy fields
+    // are deduplicated in favor of PresenceAndMedia.* and StartupBehavior.
+    private static readonly HashSet<string> IgnoredPaths = new(StringComparer.Ordinal)
+    {
+        "Mode",
+        "KeepAwake.StartupMode",
+        "Heuristic.SleepAction",
+        "Heuristic.PreSleepWarningSeconds",
+        "Heuristic.MouseJitterTolerancePx",
+        "Heuristic.EnableGameDetection",
+        "Heuristic.UnattendedGameFallbackMinutes",
+        "Heuristic.GameAltTabGraceSeconds",
+        "Heuristic.RespectActiveRdpSession",
+        "Heuristic.RdpIdleFallbackMinutes",
+        "Heuristic.StreamIdleFallbackMinutes",
+        "Heuristic.StreamEndedGraceMinutes",
+        "Heuristic.StreamClientIdleMinutes",
+        "AutoSleep.SleepAction",
+        "AutoSleep.PreSleepWarningSeconds",
+        "AutoSleep.MouseJitterTolerancePx",
+        "AutoSleep.EnableGameDetection",
+        "AutoSleep.UnattendedGameFallbackMinutes",
+        "AutoSleep.GameAltTabGraceSeconds",
+        "AutoSleep.RespectActiveRdpSession",
+        "AutoSleep.RdpIdleFallbackMinutes",
+        "AutoSleep.StreamIdleFallbackMinutes",
+        "AutoSleep.StreamEndedGraceMinutes",
+        "AutoSleep.StreamClientIdleMinutes"
+    };
 
     private static readonly Dictionary<string, string> Acronyms = new(StringComparer.OrdinalIgnoreCase)
     {

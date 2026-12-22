@@ -49,6 +49,9 @@ public sealed class DecisionLog
     private static readonly TimeSpan AwayAfter = TimeSpan.FromMinutes(1);
     private const string FilePrefix = "decisions-";
 
+    public static string SerializeEntry(DecisionLogEntry entry) =>
+        JsonSerializer.Serialize(entry, JsonOptions);
+
     internal static readonly JsonSerializerOptions JsonOptions = new()
     {
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingDefault,

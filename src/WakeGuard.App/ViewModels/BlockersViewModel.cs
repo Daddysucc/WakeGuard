@@ -31,12 +31,21 @@ public sealed class BlockerEntityRowViewModel : ObservableObject
     public bool IsDrifted => Entity.IsDrifted;
     public bool IsExternal => Entity.Status == EntityStatus.External;
     public bool ShowUnblock => (Entity.Status == EntityStatus.Blocked && !Entity.IsDrifted) || Entity.Status == EntityStatus.External;
-    public string StatusBadgeText => Entity.IsDrifted ? "Drifted" : Entity.Status.ToString();
+    public string StatusBadgeText => Entity.IsDrifted
+        ? "Drifted"
+        : Entity.Status switch
+        {
+            EntityStatus.Blocked => "Overridden",
+            EntityStatus.External => "Overridden (OS)",
+            EntityStatus.Unblocked => "Allowed",
+            EntityStatus.Allowed => "Always Allowed",
+            _ => Entity.Status.ToString()
+        };
     public string StatusToolTip => PlainEnglishTooltips.ExplainEntityStatus(Entity.Status, Entity.IsDrifted);
     public bool IsStatusOk => Entity.Status == EntityStatus.Blocked && !Entity.IsDrifted;
     public bool IsStatusWarn => Entity.IsDrifted || Entity.Status == EntityStatus.External;
     public bool IsStatusAccent => Entity.Status == EntityStatus.Allowed;
-    public string ToggleLabel => ShowUnblock ? "Unblock" : "Block";
+    public string ToggleLabel => ShowUnblock ? "Restore" : "Override";
     public string ActionToolTip => ShowUnblock
         ? "Remove the Windows override for this item (keeps historical logs)."
         : "Apply a Windows override so this item cannot keep your display or PC awake.";
@@ -45,8 +54,15 @@ public sealed class BlockerEntityRowViewModel : ObservableObject
     public string? NewDriverHardwareRawName { get; set; }
     public bool HasDisplayViolation { get; set; }
     public bool HasSleepViolation { get; set; }
-    public DateTimeOffset LastOccurrenceUtc => Entity.LastViolationUtc ?? Entity.DateAddedUtc;
+    public DateTimeOffset LastOccurrenceUtc =>
+        Entity.LastSeenUtc != default
+            ? Entity.LastSeenUtc
+            : (Entity.LastViolationUtc ?? Entity.DateAddedUtc);
     public string LastOccurrenceText => LastOccurrenceUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm");
+    public string LastSeenToolTip =>
+        Entity.LastViolationUtc is { } lv
+            ? $"Last seen: {LastOccurrenceUtc.ToLocalTime():yyyy-MM-dd HH:mm}\nLast timeout violation: {lv.ToLocalTime():yyyy-MM-dd HH:mm}"
+            : $"Last seen: {LastOccurrenceUtc.ToLocalTime():yyyy-MM-dd HH:mm}";
     public int TotalViolations => Entity.TotalViolationCount;
     public PowerRequestTypeFlags EffectiveFlags =>
         Entity.DesiredOverrideTypes != PowerRequestTypeFlags.None
@@ -143,7 +159,7 @@ public sealed partial class BlockersViewModel : ObservableObject
     public ObservableCollection<EntityChangeHistoryItem> SelectedChangeLog { get; } = [];
 
     public IReadOnlyList<string> StatusFilterOptions { get; } =
-        ["All", "Blocked", "Unblocked", "Allowed", "Drifted", "External"];
+        ["All", "Overridden", "Allowed", "Always Allowed", "Drifted", "Overridden (OS)"];
 
     public IReadOnlyList<string> DateFilterOptions { get; } =
         ["All Time", "Last 24 Hours", "Last 7 Days", "Last 30 Days"];
@@ -296,10 +312,10 @@ public sealed partial class BlockersViewModel : ObservableObject
                 var statusMatch = SelectedStatusFilter switch
                 {
                     "Drifted" => row.IsDrifted,
-                    "Blocked" => row.Status == EntityStatus.Blocked,
-                    "Unblocked" => row.Status == EntityStatus.Unblocked,
-                    "Allowed" => row.Status == EntityStatus.Allowed,
-                    "External" => row.Status == EntityStatus.External,
+                    "Overridden" or "Blocked" => row.Status == EntityStatus.Blocked,
+                    "Allowed" or "Unblocked" => row.Status == EntityStatus.Unblocked,
+                    "Always Allowed" => row.Status == EntityStatus.Allowed,
+                    "Overridden (OS)" or "External" => row.Status == EntityStatus.External,
                     _ => true
                 };
                 if (!statusMatch)
@@ -432,7 +448,7 @@ public sealed partial class BlockersViewModel : ObservableObject
                 var rawTarget = ResolvePrimaryRawName(row.Entity);
                 var cmd = CommandBuilder.BuildRemoveOverride(row.CallerType, rawTarget);
                 if (!await _dialogService.ConfirmWriteCommandsAsync(
-                        $"Unblock {row.CanonicalName}",
+                        $"Restore {row.CanonicalName}",
                         "Remove Windows power request override while preserving historical records:",
                         [CommandBuilder.FormatForLog(cmd)],
                         isStandardBlockOrUnblock: true,
@@ -444,7 +460,7 @@ public sealed partial class BlockersViewModel : ObservableObject
                 var res = await _overrideService.UnblockAsync(row.Id, ChangeInitiator.User, now);
                 if (!res.Succeeded)
                 {
-                    _notifyFeedback(res.ErrorMessage ?? "Unblock failed.", true);
+                    _notifyFeedback(res.ErrorMessage ?? "Restore failed.", true);
                     return;
                 }
                 _notifyFeedback($"Verified override removed for {row.CanonicalName}.", false);
@@ -471,7 +487,7 @@ public sealed partial class BlockersViewModel : ObservableObject
                 var rawTarget = ResolvePrimaryRawName(row.Entity);
                 var cmd = CommandBuilder.BuildSetOverride(row.CallerType, rawTarget, flags);
                 if (!await _dialogService.ConfirmWriteCommandsAsync(
-                        $"Block {row.CanonicalName}",
+                        $"Override {row.CanonicalName}",
                         "Apply Windows power request override:",
                         [CommandBuilder.FormatForLog(cmd)],
                         isStandardBlockOrUnblock: true))
@@ -482,7 +498,7 @@ public sealed partial class BlockersViewModel : ObservableObject
                 var res = await _overrideService.BlockAsync(row.Id, flags, ChangeInitiator.User, now);
                 if (!res.Succeeded)
                 {
-                    _notifyFeedback(res.ErrorMessage ?? "Block failed.", true);
+                    _notifyFeedback(res.ErrorMessage ?? "Override failed.", true);
                     return;
                 }
                 _notifyFeedback($"Verified override active for {row.CanonicalName} ({PowerRequestTypeHelper.FormatFlags(flags)}).", false);
@@ -514,7 +530,7 @@ public sealed partial class BlockersViewModel : ObservableObject
                 return;
             }
 
-            _notifyFeedback($"Adopted '{row.CanonicalName}' as a WakeGuard-managed Blocked override.", false);
+            _notifyFeedback($"Adopted '{row.CanonicalName}' as a WakeGuard-managed Overridden entry.", false);
             ReloadFromStore();
         }
         catch (Exception ex)

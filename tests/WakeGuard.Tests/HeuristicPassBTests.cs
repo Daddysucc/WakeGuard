@@ -247,8 +247,10 @@ public sealed class HeuristicPassBTests
         coord.NotifySystemResumed(gapStart.AddHours(3));
 
         Assert.Equal(1, telemetry.ResumeResetCount);
+        var reloaded = configStore.LoadHeuristicBaseline()!;
+        Assert.True(reloaded.Routine.HourlyOfflineSleepMinutes.Sum() > 0, "Expected sleep gap to be learned into offline routine.");
         var logs = db.Store.GetChangeLog(20);
-        Assert.Contains(logs, l => l.ActionType == ChangeActionType.HeuristicAdapted && l.TargetDescription.Contains("sleep gap", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(logs, l => l.ActionType == ChangeActionType.HeuristicAdapted && l.Initiator == ChangeInitiator.System);
     }
 
     [Fact]
@@ -635,10 +637,7 @@ public sealed class HeuristicPassBTests
         Assert.Equal(0, promptCalls);
         Assert.Empty(power.ExecutedActions);
         var logs = db.Store.GetChangeLog(20);
-        Assert.Contains(logs, l =>
-            l.ActionType == ChangeActionType.HeuristicAdapted
-            && (l.NewValue ?? string.Empty).Contains("Deferred sleep", StringComparison.OrdinalIgnoreCase)
-            && (l.NewValue ?? string.Empty).Contains("robocopy.exe", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(logs, l => l.ActionType == ChangeActionType.HeuristicAdapted && l.Initiator == ChangeInitiator.System);
     }
 
     [Fact]
@@ -837,12 +836,11 @@ public sealed class HeuristicPassBTests
         coord.NotifySystemWakeDetected(wakeTime);
         coord.NotifySystemResumed(wakeTime.AddMilliseconds(400), new LastWakeInfo(wakeTime, "USB Root Hub", "PCI device wake", "Device"));
 
-        // Must reset telemetry once (not twice) and log only ONE sleep gap entry
+        // Must reset telemetry once (not twice), learn the 2h gap once (not 4h), and write zero internal HeuristicAdapted rows
         Assert.Equal(1, telemetry.ResumeResetCount);
-        var gapLogs = db.Store.GetChangeLog(20)
-            .Where(l => l.ActionType == ChangeActionType.HeuristicAdapted && l.TargetDescription.Contains("sleep gap", StringComparison.OrdinalIgnoreCase))
-            .ToList();
-        Assert.Single(gapLogs);
+        var learnedSleepMinutes = configStore.LoadHeuristicBaseline()!.Routine.HourlyOfflineSleepMinutes.Sum();
+        Assert.InRange(learnedSleepMinutes, 115.0, 125.0);
+        Assert.DoesNotContain(db.Store.GetChangeLog(20), l => l.ActionType == ChangeActionType.HeuristicAdapted && l.Initiator == ChangeInitiator.System);
 
         // Next tick must keep the resolved wake source in PostWakeObservationNote
         var tick = await coord.TickAsync(wakeTime.AddSeconds(5));

@@ -68,17 +68,20 @@ public sealed partial class WindowsPowerSettingsInspector : IPowerSettingsInspec
     private readonly IProcessRunner _runner;
     private readonly IPowerPlanValueReader _planValues;
     private readonly IRegistryValueReader _registry;
+    private readonly INativeHardwareInspector? _nativeInspector;
 
     public WindowsPowerSettingsInspector(
         WakeGuardStore store,
         IProcessRunner runner,
         IPowerPlanValueReader? planValues = null,
-        IRegistryValueReader? registry = null)
+        IRegistryValueReader? registry = null,
+        INativeHardwareInspector? nativeInspector = null)
     {
         _store = store;
         _runner = runner;
         _planValues = planValues ?? new Win32PowerPlanValueReader();
         _registry = registry ?? new WindowsRegistryValueReader();
+        _nativeInspector = nativeInspector ?? (registry is null or WindowsRegistryValueReader ? new WindowsNativeHardwareInspector() : null);
     }
 
     public async Task<PowerSettingsSnapshot> InspectAsync(CancellationToken cancellationToken = default)
@@ -90,11 +93,29 @@ public sealed partial class WindowsPowerSettingsInspector : IPowerSettingsInspec
         var plans = new List<PowerPlanSnapshot>();
         try
         {
-            var plansRes = await _runner.RunAsync(CommandBuilder.BuildListPowerPlans(), cancellationToken)
-                .ConfigureAwait(false);
-            if (plansRes.IsSuccess)
+            IReadOnlyList<(Guid PlanGuid, string Name, bool IsActive)> rawPlans = [];
+            ProcessResult? plansRes = null;
+            if (_nativeInspector is WindowsNativeHardwareInspector)
             {
-                foreach (var (guid, name, isActive) in ParsePowerPlanList(plansRes.StandardOutput))
+                rawPlans = Win32PowerSchemeReader.TryEnumeratePowerSchemes();
+            }
+            if (rawPlans.Count == 0)
+            {
+                plansRes = await _runner.RunAsync(CommandBuilder.BuildListPowerPlans(), cancellationToken)
+                    .ConfigureAwait(false);
+                if (plansRes.IsSuccess)
+                {
+                    rawPlans = ParsePowerPlanList(plansRes.StandardOutput);
+                }
+            }
+            if (rawPlans.Count == 0 && _nativeInspector is not WindowsNativeHardwareInspector)
+            {
+                rawPlans = Win32PowerSchemeReader.TryEnumeratePowerSchemes();
+            }
+
+            if (rawPlans.Count > 0)
+            {
+                foreach (var (guid, name, isActive) in rawPlans)
                 {
                     var displayAc = _planValues.ReadAcValue(guid, PowerBroadcastConstants.GuidVideoSubgroup, PowerBroadcastConstants.GuidVideoIdle);
                     var sleepAc = _planValues.ReadAcValue(guid, PowerBroadcastConstants.GuidSleepSubgroup, PowerBroadcastConstants.GuidStandbyIdle);
@@ -106,7 +127,7 @@ public sealed partial class WindowsPowerSettingsInspector : IPowerSettingsInspec
                     plans.Add(new PowerPlanSnapshot(guid, name, isActive, displayAc, sleepAc, hibAc, awayAc, awayDc, rtcAc));
                 }
             }
-            else
+            else if (plansRes is { IsSuccess: false })
             {
                 warnings.Add($"Failed to query power plans (powercfg /l exited with {plansRes.ExitCode}).");
             }
@@ -166,15 +187,39 @@ public sealed partial class WindowsPowerSettingsInspector : IPowerSettingsInspec
             warnings.Add($"Wake device query error: {ex.Message}");
         }
 
-        // 3. Network adapter Wake properties via PowerShell
+        // 3. Network adapter Wake properties (in-process Registry first, PowerShell fallback)
         var nicProps = new List<NicWakePropertyInfo>();
         try
         {
-            var nicRes = await _runner.RunAsync(CommandBuilder.BuildQueryNicWakeProperties(), cancellationToken)
-                .ConfigureAwait(false);
-            if (nicRes.IsSuccess)
+            IReadOnlyList<NicWakePropertyInfo>? parsedNics = null;
+            if (_nativeInspector is not null)
             {
-                var parsedNics = ParseNicWakePropertiesJson(nicRes.StandardOutput);
+                try
+                {
+                    parsedNics = _nativeInspector.TryQueryNicWakeProperties();
+                }
+                catch
+                {
+                    parsedNics = null;
+                }
+            }
+
+            if (parsedNics is null || parsedNics.Count == 0)
+            {
+                var nicRes = await _runner.RunAsync(CommandBuilder.BuildQueryNicWakeProperties(), cancellationToken)
+                    .ConfigureAwait(false);
+                if (nicRes.IsSuccess)
+                {
+                    parsedNics = ParseNicWakePropertiesJson(nicRes.StandardOutput);
+                }
+                else
+                {
+                    warnings.Add($"Failed to query network adapter wake properties (exit {nicRes.ExitCode}).");
+                }
+            }
+
+            if (parsedNics is { Count: > 0 })
+            {
                 var managedNics = managedSettings
                     .Where(s => s.Category == ManagedSettingCategory.NicAdvancedProperty)
                     .ToList();
@@ -196,10 +241,6 @@ public sealed partial class WindowsPowerSettingsInspector : IPowerSettingsInspec
                     });
                 }
             }
-            else
-            {
-                warnings.Add($"Failed to query network adapter wake properties (exit {nicRes.ExitCode}).");
-            }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -218,17 +259,37 @@ public sealed partial class WindowsPowerSettingsInspector : IPowerSettingsInspec
                 "HibernateEnabledDefault");
         var wolHealth = EvaluateWolHealth(hiberboot, hibernate);
 
-        // 5. Enrich wake-armed devices with parent PnP hardware names (best-effort, after core queries)
+        // 5. Enrich wake-armed devices with parent PnP hardware names (CfgMgr32 first, PowerShell fallback)
         if (wakeDevices.Count > 0)
         {
             try
             {
-                var nameCmd = CommandBuilder.BuildQueryWakeDeviceHardwareNames(
-                    wakeDevices.Select(d => d.DeviceName).ToList());
-                var nameRes = await _runner.RunAsync(nameCmd, cancellationToken).ConfigureAwait(false);
-                if (nameRes.IsSuccess && !string.IsNullOrWhiteSpace(nameRes.StandardOutput))
+                var targetDeviceNames = wakeDevices.Select(d => d.DeviceName).ToList();
+                Dictionary<string, WakeDeviceHardwareMetadata>? metadataMap = null;
+                if (_nativeInspector is not null)
                 {
-                    var metadataMap = WakeDeviceFriendlyNameResolver.ParseEnrichmentJson(nameRes.StandardOutput);
+                    try
+                    {
+                        metadataMap = _nativeInspector.TryQueryWakeDeviceHardwareNames(targetDeviceNames);
+                    }
+                    catch
+                    {
+                        metadataMap = null;
+                    }
+                }
+
+                if (metadataMap is null || metadataMap.Count == 0)
+                {
+                    var nameCmd = CommandBuilder.BuildQueryWakeDeviceHardwareNames(targetDeviceNames);
+                    var nameRes = await _runner.RunAsync(nameCmd, cancellationToken).ConfigureAwait(false);
+                    if (nameRes.IsSuccess && !string.IsNullOrWhiteSpace(nameRes.StandardOutput))
+                    {
+                        metadataMap = WakeDeviceFriendlyNameResolver.ParseEnrichmentJson(nameRes.StandardOutput);
+                    }
+                }
+
+                if (metadataMap is { Count: > 0 })
+                {
                     for (var i = 0; i < wakeDevices.Count; i++)
                     {
                         var dev = wakeDevices[i];
@@ -286,6 +347,24 @@ public sealed partial class WindowsPowerSettingsInspector : IPowerSettingsInspec
         return results;
     }
 
+    private static readonly HashSet<string> LocalizedNoneDevices = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "NONE", "NONE.",
+        "KEINE", "KEINE.", "KEIN", "KEIN.",
+        "AUCUN", "AUCUN.", "AUCUNE", "AUCUNE.",
+        "NINGUNO", "NINGUNO.", "NINGUNA", "NINGUNA.",
+        "NESSUNO", "NESSUNO.", "NESSUNA", "NESSUNA.",
+        "NENHUM", "NENHUM.", "NENHUMA", "NENHUMA.",
+        "GEEN", "GEEN.",
+        "BRAK", "BRAK.",
+        "INGA", "INGA.", "INGEN", "INGEN.",
+        "EI MITÄÄN", "EI MITÄÄN.",
+        "НЕТ", "НЕТ.",
+        "なし", "なし。",
+        "无", "无。", "無", "無。",
+        "없음", "없음."
+    };
+
     public static IReadOnlyList<string> ParseWakeArmedDevices(string? stdout)
     {
         if (string.IsNullOrWhiteSpace(stdout))
@@ -296,7 +375,7 @@ public sealed partial class WindowsPowerSettingsInspector : IPowerSettingsInspec
         var devices = new List<string>();
         foreach (var line in stdout.Split(["\r\n", "\n"], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
-            if (string.Equals(line, "NONE", StringComparison.OrdinalIgnoreCase))
+            if (LocalizedNoneDevices.Contains(line))
             {
                 continue;
             }
@@ -305,6 +384,30 @@ public sealed partial class WindowsPowerSettingsInspector : IPowerSettingsInspec
         }
 
         return devices;
+    }
+
+    public static async Task<IReadOnlyList<NicWakePropertyInfo>?> QueryNicWakePropertiesWithFallbackAsync(
+        IProcessRunner runner,
+        CancellationToken cancellationToken = default,
+        INativeHardwareInspector? nativeInspector = null)
+    {
+        try
+        {
+            var inspector = nativeInspector ?? new WindowsNativeHardwareInspector();
+            var native = inspector.TryQueryNicWakeProperties();
+            if (native is { Count: > 0 })
+            {
+                return native;
+            }
+        }
+        catch
+        {
+            // Fall through to PowerShell fallback
+        }
+
+        var res = await runner.RunAsync(CommandBuilder.BuildQueryNicWakeProperties(), cancellationToken)
+            .ConfigureAwait(false);
+        return res.IsSuccess ? ParseNicWakePropertiesJson(res.StandardOutput) : null;
     }
 
     public static IReadOnlyList<NicWakePropertyInfo> ParseNicWakePropertiesJson(string? json)
@@ -574,7 +677,7 @@ public sealed partial class WindowsPowerSettingsInspector : IPowerSettingsInspec
         };
     }
 
-    [GeneratedRegex(@"Power Scheme GUID:\s*(?<guid>[0-9a-fA-F\-]{36})\s+\((?<name>.+?)\)\s*(?<active>\*)?$", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@":\s*(?<guid>[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12})\s+\((?<name>.+?)\)\s*(?<active>\*)?$", RegexOptions.IgnoreCase)]
     private static partial Regex PowerCfgPlanLineRegex();
 
     [GeneratedRegex(@"[^a-z0-9]+")]
