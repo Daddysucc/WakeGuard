@@ -209,7 +209,8 @@ public sealed record ExternalRequestInfo(
     string? CanonicalKey = null,
     string? RawCallerName = null,
     string? Reason = null,
-    bool IsSilentAudioDriverRequest = false);
+    bool IsSilentAudioDriverRequest = false,
+    bool IsExplicitlyIgnored = false);
 
 public sealed class GhostWakeIncident
 {
@@ -229,6 +230,7 @@ public sealed class TemporaryMitigationRecord
     public string RawTargetName { get; set; } = string.Empty;
     public CallerType CallerType { get; set; } = CallerType.Process;
     public PowerRequestTypeFlags MitigatedRequestFlags { get; set; } = PowerRequestTypeFlags.None;
+    public WakeGuard.Core.Services.WakelockRequestScope? RequestScope { get; set; }
     public string? PreviousSystemState { get; set; }
     public DateTimeOffset CreatedUtc { get; set; }
     public DateTimeOffset ExpiresUtc { get; set; }

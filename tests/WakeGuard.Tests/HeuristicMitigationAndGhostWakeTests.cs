@@ -244,19 +244,27 @@ public sealed class HeuristicMitigationAndGhostWakeTests
     public void StuckDisplayGuardrail_ProtectsVideoAndWork_AndOnlyFlagsAfterLongFlatQuiet()
     {
         var eval = new HeuristicAutoSleepEvaluator(new HeuristicBaselineTracker(null, T0));
-        var cfg = new HeuristicConfig { StuckRequestThresholdMinutes = 45, StuckDisplayRequestThresholdMinutes = 60 };
+        var cfg = new HeuristicConfig { StuckRequestThresholdMinutes = 45, StuckDisplayRequestThresholdMinutes = 60, CustomQuietMinutesAc = 90 };
         eval.Reset(T0);
 
         var dispReq = new[] { new ExternalRequestInfo("viewer-app.exe", PowerRequestTypeFlags.Display, false) };
 
-        // 1. At 50m of quiet, the DISPLAY request is still honored (stricter 60m guardrail): no display-off, no sleep,
-        //    and WakeGuard holds the system for it, while the quiet window runs alongside
+        // 1. At 50m of quiet (< 90m sleep target), the DISPLAY request keeps displays on without blocking system sleep
         var r50 = eval.Evaluate(cfg, QuietSnapshot(dispReq), T0.AddMinutes(50));
         Assert.False(r50.ShouldTriggerSleepWarning);
         Assert.False(r50.ShouldTurnOffDisplays);
-        Assert.True(r50.ShouldHoldSystemAwake);
+        Assert.False(r50.ShouldHoldSystemAwake);
         Assert.Contains("keeps the displays on", r50.HoldOrQuietReason);
         Assert.Empty(r50.ActiveMitigations!);
+
+        // 1b. With default wait (15m), a DISPLAY-only request NEVER blocks system sleep once QuietTarget is reached
+        var defaultEval = new HeuristicAutoSleepEvaluator(new HeuristicBaselineTracker(null, T0));
+        var defaultCfg = new HeuristicConfig { StuckRequestThresholdMinutes = 45, StuckDisplayRequestThresholdMinutes = 60 };
+        defaultEval.Reset(T0);
+        defaultEval.Evaluate(defaultCfg, QuietSnapshot(dispReq), T0.AddMinutes(10));
+        var rSleep = defaultEval.Evaluate(defaultCfg, QuietSnapshot(dispReq), T0.AddMinutes(20));
+        Assert.True(rSleep.ShouldTriggerSleepWarning);
+        Assert.False(rSleep.ShouldHoldSystemAwake);
 
         // 2. Real GPU work resets the DISPLAY request's idle clock (and holds as background work)
         var rMedia = eval.Evaluate(cfg, QuietSnapshot(dispReq, gpu: 55.0), T0.AddMinutes(55));

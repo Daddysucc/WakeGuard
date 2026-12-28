@@ -557,6 +557,33 @@ public sealed class SleepControlCoordinator : IDisposable
         }
 
         var first = undone[0];
+        foreach (var adj in undone)
+        {
+            if (adj.Kind == LearnedAdjustmentKind.WakelockAutoIgnore && !string.IsNullOrWhiteSpace(adj.WakelockCanonicalKey))
+            {
+                var matchingMits = _heuristicEvaluator.Mitigations.ActiveMitigations
+                    .Where(m => m.Kind is MitigationKind.SoftStuckRequest or MitigationKind.TemporaryRequestOverride
+                        && (string.Equals(m.CanonicalKey, adj.WakelockCanonicalKey, StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(m.TargetName, adj.WakelockCanonicalKey, StringComparison.OrdinalIgnoreCase)))
+                    .Select(m => m.MitigationId)
+                    .ToList();
+                var revertedAny = false;
+                foreach (var mid in matchingMits)
+                {
+                    var removed = _heuristicEvaluator.UndoMitigation(mid);
+                    if (removed is not null)
+                    {
+                        await RevertSystemMitigationAsync(removed).ConfigureAwait(false);
+                        revertedAny = true;
+                    }
+                }
+                if (revertedAny)
+                {
+                    _configStore.SaveHeuristicMitigations(_heuristicEvaluator.Mitigations, now);
+                    _onMitigationsChanged?.Invoke();
+                }
+            }
+        }
         AppendLog(
             ChangeActionType.HeuristicAdapted,
             target: $"Undid a learned adjustment ({first.Subject})",

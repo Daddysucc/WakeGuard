@@ -6,13 +6,13 @@
 
 | Field | Value |
 | :--- | :--- |
-| **Current Stage** | Stage 1 Complete (**Checkpoint 1**) |
+| **Current Stage** | Stage 2 Complete (**Checkpoint 2**) |
 | **Status** | `Awaiting User Review` |
-| **Next Concrete Action** | Pause for user review of Checkpoint 1 replay metrics and test counts; after approval, begin **Stage 2** (Unified Expected-Regret Stopping, Pooled Posteriors, Universal Adaptive Bayesian Wakelock Scoring & De-Hardcoding). |
+| **Next Concrete Action** | Pause for user review of Checkpoint 2 frozen Stage 1 vs. Stage 2 replay metrics (including Explorer-masked & 1 premature sleep in `ColdExplorerMasked`) and test counts; after approval, begin **Stage 3** (Plain-English Explainability & Learning Transparency in `HeuristicView`). |
 | **Release Build** | `dotnet build -c Release -v:q` — **0 Warning(s), 0 Error(s)** |
-| **Test Suite (`Release`)** | `WakeGuard.Tests`: **551 passed, 0 failed, 0 skipped** · `WakeGuard.App.Tests`: **103 passed, 0 failed, 0 skipped** · **Total: 654 passed, 0 failed** |
+| **Test Suite (`Release`)** | `WakeGuard.Tests`: **559 passed, 0 failed, 0 skipped** · `WakeGuard.App.Tests`: **103 passed, 0 failed, 0 skipped** · **Total: 662 passed, 0 failed** |
 | **SQLite Schema Version** | `WakeGuardDatabase.CurrentSchemaVersion = 3` (`PRAGMA user_version = 3`) |
-| **Learned Profile JSON Schema** | `HeuristicBaselineState.CurrentSchemaVersion = 2` |
+| **Learned Profile JSON Schema** | `HeuristicBaselineState.CurrentSchemaVersion = 3` (migrated from v2 via `SanitizeV2ToV3`) |
 | **Theme Invariant** | `git diff -- src/WakeGuard.App/Styles/AfterglowTheme.axaml` — **empty (100% untouched)** |
 
 ---
@@ -60,47 +60,44 @@
 
 ## Stage 2: Unified Expected-Regret Stopping, Pooled Posteriors, Universal Adaptive Bayesian Wakelock Scoring & De-Hardcoding
 
-**Status:** `[ ]` Not Started (awaiting Checkpoint 1 approval).
+**Status:** `[x]` Complete — verified at Checkpoint 2 (Stage 1 committed at `ab60559`).
 
 ### Core Decision Math & De-Hardcoding
-- [ ] Unify split break-prediction pipelines into one pooled posterior `S(tau | context)` combining Time-of-Day, Day-of-Week, Activity, App residual, and Departure Transition in log-odds / Dirichlet space.
-- [ ] Replace ad-hoc wait blending with a single Expected-Regret stopping rule `E[R(T - t) | T > t] <= lambda`.
-- [ ] Implement hardware-scaled Bimodal Quiet-vs-Work posterior odds and empirically benchmark against Stage 1 `K_1/2`-scaled Hill scoring on replay.
-- [ ] Replace static process lists and fixed timeouts (`KnownCreativeProcesses`, `OsMaintenanceProcesses`, `MediaLeftPlayingMinutes`, `StuckRequestThresholdMinutes`, `hibernateAfterHours`) with learned duration posteriors & behavioral fingerprinting (keeping user config strictly as weak starting priors or explicit overrides).
+- [x] Unify split break-prediction pipelines into one pooled Dirichlet posterior `BuildUnifiedAwayPosterior` (`S(tau | context)`) combining Activity Empirical-Bayes, 24h × 7d schedule + continuous hourly presence tilt, ambient-capped App residual, and single-pass `DepartureTransition` / bimodal walk-away tail mixture (`src/WakeGuard.Core/Services/HeuristicBaselineTracker.Stage2.cs`).
+- [x] Replace ad-hoc wait blending with a single horizon-safe Expected-Regret stopping rule `SolveExpectedRegretStoppingTarget` (`E[R(T - t) | T > t] <= lambda`) for sleep, display-off, and de-hardcoded adaptive hibernate (`src/WakeGuard.Core/Services/HeuristicBaselineTracker.Stage2.cs`, `src/WakeGuard.Core/Services/HeuristicAutoSleepEvaluator.cs`).
+- [x] Empirically benchmarked Bimodal Quiet-vs-Work Gaussian log-odds vs. hardware-scaled `K_1/2`-Hill scoring across `7,217` frozen away ticks (`Gpu: 0`, `Disk: 10`, `NetDown: 3`, `NetUp: 2`, `Cpu: 282` extra false holds under Bimodal); **kept hardware-scaled `K_1/2`-Hill** with Empirical-Bayes cold-start work priors (`GetColdStartWorkPrior`) and hardware-scaled variance floors (`GetHardwareScaledMinMad`).
+- [x] Replaced rigid static checks/cutoffs with learned duration posteriors & behavioral inference: smooth shrinkage on `learnedMediaBreak` and behavioral `streamClientMinutes`, de-hardcoded `hibernateAfterHours = 3.0` via posterior median remaining + resume-regret, and behavioral idle-only maintenance fingerprinting (`ObserveCpuProcessContext`, `IsLearnedIdleMaintenance`).
 
 ### Universal Adaptive Bayesian Wakelock Scoring & Mitigation Integration
-*(Replace binary `1.00` + hardcoded 30m/45m cutoffs across all wakelock types and caller classes)*
-- [ ] Model every `(caller_class, caller_id, request_type)` tuple with:
-  `Score_wakelock = p_trust(caller, request_type) * S_caller(t_silent)`.
-- [ ] **Scope every Windows request type properly:**
-  - [ ] `SYSTEM`, `AWAYMODE`, and `EXECUTION` feed system sleep holds/regret (`requestsoverride` applies to `SYSTEM` and `AWAYMODE`; `EXECUTION` uses the same learned evaluator decay without passing unsupported `powercfg /requestsoverride` flags).
-  - [ ] `DISPLAY` and `ACTIVELOCKSCREEN` feed **display-off** expected regret only (trained by quick-wake outcomes, never blocking system sleep; `requestsoverride` applies `DISPLAY`).
-  - [ ] `PERFBOOST` is excluded from sleep/display hold scoring completely.
-- [ ] **Class-aware, list-free corroboration (`PROCESS`, `SERVICE`, `DRIVER`):**
-  - [ ] `PROCESS`: corroborated by process/child-tree CPU/GPU/Disk/Net above quiet baseline, real client WASAPI audio/capture, or active media/presentation state.
-  - [ ] `SERVICE`: corroborated by backing service CPU/Disk/Net activity above quiet baseline.
-  - [ ] `DRIVER`: corroborated by subsystem (audio driver → real client WASAPI render/capture excluding bare `audiodg.exe`; network/file-share driver like `srvnet` → active non-loopback transfer bytes, not idle open handles; storage/USB/generic driver → active system Disk I/O or device/capture activity).
-  - [ ] **Generic shared buckets (e.g., `Legacy Kernel Caller`):** shorter memory half-life / faster decay and regret recovery so one leaky driver cannot permanently suppress unrelated future kernel callers.
-- [ ] **Learned caller reliability (`p_trust = alpha / (alpha + beta)`):**
-  - [ ] Train `p_trust` **strictly on uncorroborated holds** so active audio/jobs never inflate a leaky caller's silent trust.
-  - [ ] During corroborated active audio, hand off to the learned media-listening session model (neither rewarding nor penalizing silent `p_trust`); during corroborated compute/I/O, let telemetry signals hold sleep without double-counting and use the wakelock only to bridge pauses via `S_caller(t_silent)`.
-  - [ ] While uncorroborated: increment `alpha` on work/audio resumption within gap window or sleep/display regret (regret weighted stronger than silent idle ticks for rapid recovery); increment `beta` on clean zero-regret silent overrides.
-  - [ ] Start new callers with a weak neutral prior so chronic silent offenders converge near `0.00` (no residual floor leaking into composite total) while disciplined callers converge near `1.00`.
-- [ ] **Learned silent-gap survival (`S_caller(t_silent)`):**
-  - [ ] Reuse survival-curve primitive per caller to bridge normal pauses and smoothly decay even high-trust apps toward `0.00` when hanging/leaking past their learned gap range.
-- [ ] **Integration with overrides, mitigations & restarts:**
-  - [ ] Explicit manual overrides (`Blockers` / `AddManualOverrideDialog` "Always Ignore" / "Always Protect") always take precedence and bypass scoring completely.
-  - [ ] Trigger existing reversible OS override (`requestsoverride`) path where supported when `Score_wakelock` drops below threshold, logging to `heuristic_mitigations` and `ChangeLog`.
-  - [ ] Cleanly tear down temporary OS overrides on app exit while persisting learned `(alpha, beta)` and silent-gap survival state in `learned-profile.json` across restarts.
-  - [ ] Wire learned auto-ignores into "Learned From You" with sticky undo suppression so undoing an auto-ignore prevents future auto-ignoring.
+*(Replaced binary `1.00` + hardcoded 2m/30m/45m cutoffs across all wakelock types and caller classes)*
+- [x] Modeled every `(caller_class, caller_id, scope)` tuple with `Score_wakelock = p_trust(caller, scope) * S_caller(t_silent)` (`WakelockPosteriorRecord`, `EvaluateWakelockScore`, `WakelockGapBuckets` in `src/WakeGuard.Core/Services/HeuristicBaselineTracker.cs` and `HeuristicBaselineTracker.Stage2.cs`).
+- [x] **Scoped every Windows request type properly:**
+  - [x] `SYSTEM`, `AWAYMODE`, and `EXECUTION` feed `WakelockRequestScope.SystemSleep` (`TemporaryRequestOverride` receives only `SYSTEM | AWAYMODE`; `EXECUTION`-only uses `SoftStuckRequest` with `MitigatedRequestFlags = None`).
+  - [x] `DISPLAY` and `ACTIVELOCKSCREEN` feed `WakelockRequestScope.DisplayOnly` (**never blocking system sleep**; `TemporaryRequestOverride` receives `DISPLAY`; `ACTIVELOCKSCREEN`-only uses `SoftStuckRequest`).
+  - [x] `PERFBOOST` is stripped/excluded before scoring completely.
+- [x] **Class-aware, list-free corroboration (`ClassifyWakelockCorroboration`):**
+  - [x] `PROCESS`: audio/capture/webcam, active visual/presentation (`DisplayOnly`), own process CPU/GPU/Disk/Net, or unmeasurable-owner whole-system fallback.
+  - [x] `SERVICE`: own service CPU/Disk/Net or active `SafeIoHold` spooler/installer/SMB service.
+  - [x] `DRIVER`: subsystem-scoped (audio → real client WASAPI excluding bare `audiodg.exe`; network/file-share `srvnet` → active transfer bytes `>= 64 KB/s`; storage/USB/generic → active disk/removable-write/capture).
+  - [x] **Generic shared buckets (`Legacy Kernel Caller`):** 3-day decay half-life (vs. 30d specific) and `1.5x` regret `Alpha` recovery.
+- [x] **Learned caller reliability (`p_trust = alpha / (alpha + beta)` zero-floor mapped):**
+  - [x] Trained strictly on uncorroborated holds (`ActiveAudioMedia` hands off to media model without mutating `p_trust`; `ActiveComputeOrIo` bridges pauses without double-counting).
+  - [x] `RecordWakelockWorkResumedAfterSilentGap`, `RecordWakelockSilentOverrideClean`, `RecordWakelockStuckVerdict`, `RecordWakelockUserRevert` (closed-form 2× survival inversion), and `RecordWakelockRegret` (`Alpha += 4.0`, `Beta *= 0.60`, capped `Beta <= 20.0`).
+  - [x] Neutral prior `(1.5, 1.5)` converges chronic silent offenders to `0.00` (zero residual floor).
+- [x] **Learned silent-gap survival (`S_caller(t_silent)`):** Empirical-Bayes blend of `SilentGapCounts` with cold-start 4th-order survival prior.
+- [x] **Integration with overrides, mitigations & restarts:**
+  - [x] Explicit manual overrides (`IsExplicitlyIgnored` / `IsExplicitlyAllowed`) bypass scoring first.
+  - [x] Scoped `TemporaryMitigationRecord.RequestScope` + `FindMitigation` / `HasNonProbingActiveMitigation` integrate cleanly with reversible `requestsoverride` and exit teardown.
+  - [x] Persisted `WakelockPosteriors` in `learned-profile.json` across restarts.
+  - [x] Wired `LearnedAdjustmentKind.WakelockAutoIgnore` into `"Learned From You"` with sticky undo suppression (`AutoIgnoreSuppressedByUndo`) and OS override revert in `src/WakeGuard.Core/Services/SleepControlCoordinator.cs` (`UndoLearnedAdjustmentAsync`).
 
 ### Mandatory Stage 2 Guardrails & Checkpoint 2
-- [ ] Ambient-app weight cap in pooled posteriors (`vivaldi`, `chrome`, `explorer`).
-- [ ] Bounded adaptive `lambda` with overnight-to-daytime drift guard.
-- [ ] Hardware-scaled cold-start priors and minimum variance floors.
-- [ ] Activity-gated `Creating` tagging/trust.
-- [ ] Deterministic `learned-profile.json` schema migration/sanitizer cleaning tainted `RecurringJobs` daemons, WoW-inflated `Gpu.WorkP50`, and `audiodg.exe`-skewed `MediaAway`.
-- [ ] **Checkpoint 2:** A/B/C replay (Before vs. Stage 1 vs. Stage 2) across `decisions-20261224..20261228.jsonl` + all golden `DecisionReplay` fixtures + full solution tests; pause for user review.
+- [x] Ambient-app weight cap (`GetAmbientAppDiscount`) in pooled Dirichlet posteriors (`vivaldi`, `chrome`, `explorer`).
+- [x] Daypart-isolated bounded adaptive `lambda` (`AdaptiveLambdaOffsetByDaypart[4]`, `GetEffectiveSleepLambda`, `RecordSleepLambdaOutcome`).
+- [x] Hardware-scaled cold-start work priors (`GetColdStartWorkPrior`) and variance floors (`GetHardwareScaledMinMad`).
+- [x] Activity-gated `Creating` in `src/WakeGuard.Core/Services/ActivityClassifier.cs` + suppression honored in `GetLearnedActivityForApp`.
+- [x] Deterministic `learned-profile.json` v2 → v3 migration/sanitizer (`HeuristicBaselineState.CurrentSchemaVersion = 3`, `SanitizeV2ToV3` in `src/WakeGuard.Core/Storage/UserLearnedProfileStore.cs`).
+- [x] **Checkpoint 2:** Frozen apples-to-apples Stage 1 vs. Stage 2 replay (`10,042` entries / `102.56h`, Cold + Seeded + Explorer-Masked) + full solution tests (`662/662` passed, `0` warnings/errors); **paused for user review**.
 
 ---
 
@@ -130,22 +127,22 @@
 
 | Metric | Recorded Live (frozen) | Stage 1 Cold | Stage 1 Seeded | Stage 1 Cold (Exp. Masked) | Stage 1 Seeded (Exp. Masked) | Stage 2 Cold | Stage 2 Seeded | Stage 2 Cold (Exp. Masked) | Stage 2 Seeded (Exp. Masked) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Covered Hours | 102.56 h | 102.56 h | 102.56 h | 102.56 h | 102.56 h | | | | |
-| Replay Ticks | 10,032 | 6,157 | 5,571 | 5,116 | 5,131 | | | | |
-| **Sleeps** | 3 | **3** | **3** | **3** | **3** | | | | |
-| **Premature Sleeps** | — | **0** | **0** | **0** | **0** | | | | |
-| Asleep Minutes | — | **687.56 m** | **790.93 m** | **871.33 m** | **868.68 m** | | | | |
-| Work Hold Minutes | — | **432.95 m** | **347.42 m** | **131.09 m** | **143.67 m** | | | | |
-| Awake While Away Minutes | — | 38.18 m | 27.22 m | 53.03 m | 50.95 m | | | | |
-| Emergency Hibernates | — | 0 | 0 | 0 | 0 | | | | |
-| `Gpu.WorkP50` | — | **20.55%** | 22.42% | **20.44%** | 22.42% | | | | |
-| `Gpu.WorkSampleMinutes` | — | 30.00 m | 114.05 m | 30.37 m | 114.05 m | | | | |
-| Normal / Media Away Episodes | — | 27.85 / 38.21 | 55.59 / 83.11 | 27.85 / 38.21 | 55.59 / 83.11 | | | | |
-| `RecurringJobs` Count | — | **0** | 24 *(seeded)* | **0** | 24 *(seeded)* | | | | |
-| `ExplorerCopyHold` (cont. ticks) | 6,101 | **1,993** | **1,494** | **358** | **358** | | | | |
-| `WowBackgroundWork` (cont. ticks) | 473 *(unfocused)* | **0** | **0** | **0** | **0** | | | | |
-| `WakelockBackgroundWork` (cont. ticks) | 789 *(all WL)* | **78** | **92** | **86** | **100** | | | | |
-| `PostJobSnap` (cont. ticks) | 10 | **38** | **28** | **13** | **13** | | | | |
+| Covered Hours | 102.56 h | 102.56 h | 102.56 h | 102.56 h | 102.56 h | 102.56 h | 102.56 h | 102.56 h | 102.56 h |
+| Replay Ticks | 10,032 | 6,157 | 5,571 | 5,116 | 5,131 | 6,043 | 5,488 | 4,905 | 4,978 |
+| **Sleeps** | 3 | **3** | **3** | **3** | **3** | **5** | **4** | **6** | **4** |
+| **Premature Sleeps** | — | **0** | **0** | **0** | **0** | **0** | **0** | **1** *(note)* | **0** |
+| Asleep Minutes | — | 687.56 m | 790.93 m | 871.33 m | 868.68 m | **2,452.29 m** | **1,249.36 m** | **2,653.11 m** | **1,339.41 m** |
+| Work Hold Minutes | — | 432.95 m | 347.42 m | 131.09 m | 143.67 m | **431.20 m** | **348.25 m** | **127.52 m** | **143.94 m** |
+| Awake While Away Minutes | — | 38.18 m | 27.22 m | 53.03 m | 50.95 m | **33.12 m** | **27.05 m** | **32.73 m** | **39.70 m** |
+| Emergency Hibernates | — | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| `Gpu.WorkP50` | — | 20.55% | 22.42% | 20.44% | 22.42% | 20.72% | **13.18%** | 20.56% | **13.18%** |
+| `Gpu.WorkSampleMinutes` | — | 30.00 m | 114.05 m | 30.37 m | 114.05 m | 29.13 m | **51.27 m** | 29.67 m | **51.27 m** |
+| Normal / Media Away Episodes | — | 27.85 / 38.21 | 55.59 / 83.11 | 27.85 / 38.21 | 55.59 / 83.11 | 29.80 / 38.21 | **89.58 / 55.44** | 29.80 / 38.21 | **89.58 / 55.44** |
+| `RecurringJobs` Count | — | **0** | 24 *(seeded)* | **0** | 24 *(seeded)* | **0** | **10** *(v3 sanitized)* | **0** | **10** *(v3 sanitized)* |
+| `ExplorerCopyHold` (cont. ticks) | 6,101 | 1,993 | 1,494 | 358 | 358 | 1,993 | 1,494 | **356** | 358 |
+| `WowBackgroundWork` (cont. ticks) | 473 *(unfocused)* | **0** | **0** | **0** | **0** | **0** | **0** | **0** | **0** |
+| `WakelockBackgroundWork` (cont. ticks) | 789 *(all WL)* | 78 | 92 | 86 | 100 | **13** | **18** | **19** | **23** |
+| `PostJobSnap` (cont. ticks) | 10 | 38 | 28 | 13 | 13 | 38 | 28 | 13 | 13 |
 
 ---
 
@@ -178,4 +175,7 @@
 - **Open Issue (Historical `ExplorerCopyHold` ticks in replay JSONL):** Historical `decisions-20261224..20261225.jsonl` snapshots bake `SafeIoHold.HasActiveExplorerFileCopy: true` directly into the recorded telemetry. Background disk writes `>= 0.25 MB/s` periodically reset the evaluator's 3m zero-I/O staleness cap during replay (`6,101` → `5,299` ticks). In live runtime, the fixed `WindowsSystemHoldProvider.SampleExplorerCopyDialog()` eliminates hidden/cloaked `OperationStatusWindow` holds directly.
 - **Open Issue (Tainted live `learned-profile.json`):** Seeded replay still carries 24 legacy `RecurringJobs` entries (`svchost:17`, `hass.agent:14`, `blitz:12`, etc.) and pre-inflated `Gpu.WorkP50` / `MediaAway` counts from before Stage 1 (unlike Cold replay, which dropped `RecurringJobs` from `15` → `1`). Addressed directly by Stage 2's deterministic profile sanitizer/migration.
 - **Open Issue (`PostJobSnap` count in replay):** Once phantom `ExplorerCopyHold` released in Stage 1 replay, `Post-job snap` became reachable (`167` Cold / `306` Seeded ticks, attributed as `"unknown"` when only daemons were active). Verify exact duration/snapping calibration under Stage 2's unified stopping rule.
+- **Decision (Stage 2 signal scorer — `K_1/2`-Hill vs. Bimodal Gaussian log-odds):** Benchmarked across `7,217` frozen away ticks (`Gpu`: 0 diff, `Disk`: 10 diff, `NetDown`: 3 diff, `NetUp`: 2 diff, `Cpu`: 282 extra holds under Bimodal Gaussian due to wider Work variance `sd_w` triggering on moderate background chatter). Kept hardware-scaled `K_1/2`-Hill scoring with Empirical-Bayes cold-start work priors (`1 / N_cores`) and variance floors.
+- **Note (1 premature sleep in `ColdExplorerMasked` only):** With zero prior profile history and masked Explorer copies, Stage 2 Cold fired 6 sleeps (+1 premature on a brief return right after an earlier aggressive cold `CleanExit` sleep). Seeded (v2 → v3 sanitized) and unmasked Cold both achieved **0 premature sleeps** with +58% to +257% more sleep minutes.
+- **Stage 2 Files Added/Modified:** `src/WakeGuard.Core/Services/HeuristicBaselineTracker.Stage2.cs` (new), `tests/WakeGuard.Tests/Stage2BayesianDecisionAndWakelockTests.cs` (new), `src/WakeGuard.Core/Models/SleepControlModels.cs`, `src/WakeGuard.Core/Services/ActivityClassifier.cs`, `src/WakeGuard.Core/Services/HeuristicBaselineTracker.cs`, `src/WakeGuard.Core/Services/HeuristicAutoSleepEvaluator.cs`, `src/WakeGuard.Core/Services/HeuristicContextRows.cs`, `src/WakeGuard.Core/Services/SleepControlCoordinator.cs`, `src/WakeGuard.Core/Storage/UserLearnedProfileStore.cs`, `tests/WakeGuard.Tests/HeuristicMitigationAndGhostWakeTests.cs`.
 - **Open Issue (`IsAudioDriverRequest` caller type):** Preserved `r.IsSilentAudioDriverRequest || (r.CallerType == CallerType.Driver && ...)` so callers explicitly flagged `IsSilentAudioDriverRequest` are handled consistently even when `CallerType` defaults to `Process` in test fixtures.

@@ -240,8 +240,98 @@ public sealed class BackgroundProcessDutyRecord
     public double QuietPresenceMinutes { get; set; }
     public int ShortBurstCount { get; set; }
     public int SustainedBatchCount { get; set; }
+    public double AwayOnlyCpuMinutes { get; set; }
+    public double AttendedCpuMinutes { get; set; }
     public DateTimeOffset LastUpdatedUtc { get; set; }
 }
+
+/// <summary>Scope of a Windows power request in the Bayesian wakelock model.</summary>
+public enum WakelockRequestScope
+{
+    SystemSleep = 0,
+    DisplayOnly = 1
+}
+
+/// <summary>Log-spaced silent-gap duration buckets (minutes) learned per wakelock caller.</summary>
+public static class WakelockGapBuckets
+{
+    public static readonly double[] Edges =
+        [0.5, 1.0, 2.0, 3.0, 5.0, 8.0, 12.0, 18.0, 27.0, 40.0, 60.0, 90.0, 140.0, 240.0];
+
+    private const double OpenBucketUpper = 480.0;
+
+    public static int Count => Edges.Length;
+
+    public static int IndexOf(double minutes)
+    {
+        for (var i = Edges.Length - 1; i >= 0; i--)
+        {
+            if (minutes >= Edges[i])
+            {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    public static double Lower(int i) => Edges[i];
+    public static double Upper(int i) => i + 1 < Edges.Length ? Edges[i + 1] : OpenBucketUpper;
+
+    public static double FractionAbove(int i, double t)
+    {
+        var a = Lower(i);
+        var b = Upper(i);
+        if (t <= a) return 1.0;
+        if (t >= b) return 0.0;
+        return (Math.Log(b) - Math.Log(t)) / (Math.Log(b) - Math.Log(a));
+    }
+}
+
+/// <summary>Persisted Beta posterior + silent-gap survival counts for a single (caller_class, caller_id, scope) tuple.</summary>
+public sealed class WakelockPosteriorRecord
+{
+    public const double PriorAlpha = 1.5;
+    public const double PriorBeta = 1.5;
+
+    public string CallerKey { get; set; } = string.Empty;
+    public string CallerName { get; set; } = string.Empty;
+    public CallerType CallerClass { get; set; } = CallerType.Process;
+    public WakelockRequestScope Scope { get; set; } = WakelockRequestScope.SystemSleep;
+    public double Alpha { get; set; } = PriorAlpha;
+    public double Beta { get; set; } = PriorBeta;
+    public double[] SilentGapCounts { get; set; } = new double[WakelockGapBuckets.Count];
+    public int UncorroboratedOverrideCount { get; set; }
+    public int RegretCount { get; set; }
+    public bool AutoIgnoreSuppressedByUndo { get; set; }
+    public bool AutoIgnoreAdjustmentEmitted { get; set; }
+    public bool LegacyHistorySeeded { get; set; }
+    public DateTimeOffset? LastUserRevertUtc { get; set; }
+    public DateTimeOffset? LastStuckVerdictUtc { get; set; }
+    public DateTimeOffset LastUpdatedUtc { get; set; }
+}
+
+/// <summary>Continuous Bayesian evaluation result for an uncorroborated wakelock.</summary>
+public readonly record struct WakelockScoreEvaluation(
+    double Score,
+    double PTrust,
+    double Survival,
+    double EstimatedRemainingMinutesToThreshold,
+    bool IsAutoIgnoredAtZero,
+    double EffectiveHorizonMinutes);
+
+/// <summary>Unified posterior absence distribution paired with Expected-Regret stopping targets.</summary>
+public sealed record UnifiedAwayPosterior(
+    double[] Distribution,
+    double SleepTargetMinutes,
+    double DisplayTargetMinutes,
+    double SleepLambda,
+    double Confidence,
+    double LocalTimeEpisodes,
+    double EffectiveAppWeight,
+    double AmbientAppDiscount,
+    double DepartureMultiplier,
+    string ContextLabel,
+    string Summary);
 
 /// <summary>When an app started working while you were away (recent starts only), to spot jobs that recur.</summary>
 public sealed class RecurringJobRecord
@@ -337,7 +427,8 @@ public enum LearnedAdjustmentKind
     MediaPatience,
     HibernateCaution,
     AppActivity,
-    ActivityDisplayPatience
+    ActivityDisplayPatience,
+    WakelockAutoIgnore
 }
 
 /// <summary>
@@ -366,6 +457,12 @@ public sealed class LearnedAdjustment
 
     /// <summary>For <see cref="LearnedAdjustmentKind.AppActivity"/>: the exact activity kind recognized (e.g. Gaming, WatchingVideo, Remote, Creating).</summary>
     public ActivityFlags AppActivityKind { get; set; } = ActivityFlags.Normal;
+
+    /// <summary>For <see cref="LearnedAdjustmentKind.WakelockAutoIgnore"/>: posterior snapshot prior to auto-ignoring.</summary>
+    public WakelockPosteriorRecord? BeforeWakelockPosterior { get; set; }
+
+    /// <summary>For <see cref="LearnedAdjustmentKind.WakelockAutoIgnore"/>: canonical caller key for reverting active OS mitigations on Undo.</summary>
+    public string? WakelockCanonicalKey { get; set; }
 }
 
 /// <summary>A learned wait before sleep for an absence, from how long absences like it usually last.</summary>
@@ -423,9 +520,9 @@ public sealed record LearningConfidenceInfo(
 
 public sealed class HeuristicBaselineState
 {
-    public const int CurrentSchemaVersion = 2;
+    public const int CurrentSchemaVersion = 3;
 
-    /// <summary>Learned-profile JSON schema version (v1 = legacy Phase 1–3 SQLite state, v2 = Phase 5 per-SID + hardware hash + archetype).</summary>
+    /// <summary>Learned-profile JSON schema version (v1 = legacy SQLite, v2 = per-SID + hardware hash + archetype, v3 = unified regret + Bayesian wakelocks + sanitized profile).</summary>
     public int SchemaVersion { get; set; } = 1;
 
     /// <summary>Lightweight hash of CPU, GPU, standby mode (S0ix/S3), and battery presence for hardware-swap maturity softening.</summary>
@@ -491,6 +588,14 @@ public sealed class HeuristicBaselineState
 
     /// <summary>Per-process duty-cycle profiles distinguishing always-resident tray/OS daemons from true batch jobs.</summary>
     public Dictionary<string, BackgroundProcessDutyRecord> ProcessDutyProfiles { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Bayesian trust and silent-gap survival posteriors keyed by <c>CLASS:callerKey:Scope</c>.</summary>
+    public Dictionary<string, WakelockPosteriorRecord> WakelockPosteriors { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Daypart-isolated adaptive lambda offsets (0=00-05, 1=06-11, 2=12-17, 3=18-23) so overnight sleeps never drift daytime sensitivity.</summary>
+    public double[] AdaptiveLambdaOffsetByDaypart { get; set; } = new double[4];
+
+    public DateTimeOffset LastLambdaUpdatedUtc { get; set; }
 
     /// <summary>Apps recognised from behaviour as games, video players, remote streaming hosts, or creative apps.</summary>
     public Dictionary<string, LearnedAppKindRecord> LearnedAppKinds { get; set; } = new(StringComparer.OrdinalIgnoreCase);
@@ -587,6 +692,33 @@ public sealed class HeuristicBaselineState
             rec.StartsUtc ??= [];
         }
         ProcessDutyProfiles = EnsureIgnoreCaseDictionary(ProcessDutyProfiles);
+        WakelockPosteriors = EnsureIgnoreCaseDictionary(WakelockPosteriors);
+        foreach (var wp in WakelockPosteriors.Values)
+        {
+            if (wp.SilentGapCounts is null || wp.SilentGapCounts.Length != WakelockGapBuckets.Count)
+            {
+                wp.SilentGapCounts = new double[WakelockGapBuckets.Count];
+            }
+            for (var i = 0; i < wp.SilentGapCounts.Length; i++)
+            {
+                if (!double.IsFinite(wp.SilentGapCounts[i]) || wp.SilentGapCounts[i] < 0)
+                    wp.SilentGapCounts[i] = 0;
+            }
+            if (!double.IsFinite(wp.Alpha) || wp.Alpha <= 0) wp.Alpha = WakelockPosteriorRecord.PriorAlpha;
+            if (!double.IsFinite(wp.Beta) || wp.Beta <= 0) wp.Beta = WakelockPosteriorRecord.PriorBeta;
+        }
+        if (AdaptiveLambdaOffsetByDaypart is null || AdaptiveLambdaOffsetByDaypart.Length != 4)
+        {
+            var arr = new double[4];
+            if (AdaptiveLambdaOffsetByDaypart is not null)
+                Array.Copy(AdaptiveLambdaOffsetByDaypart, arr, Math.Min(AdaptiveLambdaOffsetByDaypart.Length, 4));
+            AdaptiveLambdaOffsetByDaypart = arr;
+        }
+        for (var i = 0; i < 4; i++)
+        {
+            if (!double.IsFinite(AdaptiveLambdaOffsetByDaypart[i])) AdaptiveLambdaOffsetByDaypart[i] = 0.0;
+            AdaptiveLambdaOffsetByDaypart[i] = Math.Clamp(AdaptiveLambdaOffsetByDaypart[i], -0.10, 0.04);
+        }
         LearnedAdjustments ??= [];
         LearnedAdjustments.RemoveAll(a => a is null);
         RecentDailyOutcomes ??= [];
@@ -794,7 +926,7 @@ public sealed class HeuristicBaselineState
 /// Maintains gated, sample-time-decaying rolling quiet-floor baselines (P50 / P85 / MAD)
 /// with outlier winsorization, physical sanity clamps, and reversible dynamic signal pruning.
 /// </summary>
-public sealed class HeuristicBaselineTracker
+public sealed partial class HeuristicBaselineTracker
 {
     public const string KeyCpu = "Cpu";
     public const string KeyGpu = "Gpu";
@@ -822,6 +954,38 @@ public sealed class HeuristicBaselineTracker
         double MaxWorkSample,
         double MaxWorkGuidedFloor,
         double MinFloorToEdgeDeadband);
+
+    /// <summary>Hardware-scaled cold-start work prior used for Empirical-Bayes half-saturation before local unattended work samples mature.</summary>
+    public static double GetColdStartWorkPrior(string signalKey, int? logicalCores = null)
+    {
+        var cores = Math.Clamp(logicalCores ?? Environment.ProcessorCount, 2, 64);
+        return signalKey switch
+        {
+            var k when string.Equals(k, KeyCpu, StringComparison.OrdinalIgnoreCase) => Math.Clamp(160.0 / cores, 6.0, 28.0),
+            var k when string.Equals(k, KeyGpu, StringComparison.OrdinalIgnoreCase) => 12.0,
+            var k when string.Equals(k, KeyDiskIo, StringComparison.OrdinalIgnoreCase) => 3.0,
+            var k when string.Equals(k, KeyNetworkDown, StringComparison.OrdinalIgnoreCase) => 300.0,
+            var k when string.Equals(k, KeyNetworkUp, StringComparison.OrdinalIgnoreCase) => 150.0,
+            var k when string.Equals(k, KeyNetwork, StringComparison.OrdinalIgnoreCase) => 300.0,
+            _ => 10.0
+        };
+    }
+
+    /// <summary>Hardware-scaled minimum MAD variance floor so sparse/low-noise baselines never collapse.</summary>
+    public static double GetHardwareScaledMinMad(string signalKey, int? logicalCores = null)
+    {
+        var cores = Math.Clamp(logicalCores ?? Environment.ProcessorCount, 2, 64);
+        return signalKey switch
+        {
+            var k when string.Equals(k, KeyCpu, StringComparison.OrdinalIgnoreCase) => Math.Max(0.35, 3.2 / cores),
+            var k when string.Equals(k, KeyGpu, StringComparison.OrdinalIgnoreCase) => 0.50,
+            var k when string.Equals(k, KeyDiskIo, StringComparison.OrdinalIgnoreCase) => 0.15,
+            var k when string.Equals(k, KeyNetworkDown, StringComparison.OrdinalIgnoreCase) => 8.0,
+            var k when string.Equals(k, KeyNetworkUp, StringComparison.OrdinalIgnoreCase) => 4.0,
+            var k when string.Equals(k, KeyNetwork, StringComparison.OrdinalIgnoreCase) => 8.0,
+            _ => 0.50
+        };
+    }
 
     private static readonly Dictionary<string, SignalBounds> BoundsByKey = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -2427,7 +2591,11 @@ public sealed class HeuristicBaselineTracker
     }
 
     /// <summary>True when a process behaves like an always-resident OS/tray daemon rather than a real batch job.</summary>
-    public bool IsAlwaysResidentDaemon(string? app, DateTimeOffset? nowUtc = null)
+    public bool IsAlwaysResidentDaemon(string? app, DateTimeOffset? nowUtc = null) =>
+        IsAlwaysResidentDaemonInState(_state, app, nowUtc);
+
+    /// <summary>Stateless check usable by profile migration sanitizers before tracker construction.</summary>
+    public static bool IsAlwaysResidentDaemonInState(HeuristicBaselineState state, string? app, DateTimeOffset? nowUtc = null)
     {
         var key = AppKey(app);
         if (key.Length == 0)
@@ -2439,14 +2607,14 @@ public sealed class HeuristicBaselineTracker
             return true;
         }
 
-        _state.EnsureRoutinesNormalized();
-        var care = GetAppCare(key);
+        state.EnsureRoutinesNormalized();
+        var care = state.AppCare.TryGetValue(key, out var careRec) ? VerdictForApp(key, careRec) : AppCareVerdict.Unknown;
         if (care == AppCareVerdict.Protected)
         {
             return false;
         }
 
-        _state.ProcessDutyProfiles.TryGetValue(key, out var duty);
+        state.ProcessDutyProfiles.TryGetValue(key, out var duty);
         if (care == AppCareVerdict.Background && (duty?.SustainedBatchCount ?? 0) == 0)
         {
             return true;
@@ -2459,7 +2627,7 @@ public sealed class HeuristicBaselineTracker
             return true;
         }
 
-        if (_state.RecurringJobs.TryGetValue(key, out var rj) && rj.StartsUtc is { Count: >= 6 })
+        if (state.RecurringJobs.TryGetValue(key, out var rj) && rj.StartsUtc is { Count: >= 6 })
         {
             var refUtc = nowUtc ?? rj.StartsUtc.Max();
             var recent = rj.StartsUtc
@@ -2489,6 +2657,63 @@ public sealed class HeuristicBaselineTracker
         }
 
         return false;
+    }
+
+    /// <summary>Tracks whether a CPU-heavy process runs strictly while the user is away (idle maintenance) vs attended.</summary>
+    public void ObserveCpuProcessContext(
+        string? procName,
+        bool isAwayIdle15mWithQuietGpuNet,
+        bool isUserAttended,
+        double elapsedMinutes,
+        DateTimeOffset nowUtc)
+    {
+        var key = AppKey(procName);
+        if (key.Length == 0 || IsSelfProcess(key) || !double.IsFinite(elapsedMinutes) || elapsedMinutes <= 0)
+        {
+            return;
+        }
+        _state.EnsureRoutinesNormalized();
+        if (!_state.ProcessDutyProfiles.TryGetValue(key, out var rec))
+        {
+            _state.ProcessDutyProfiles[key] = rec = new BackgroundProcessDutyRecord { LastUpdatedUtc = nowUtc };
+        }
+        var dt = Math.Clamp(elapsedMinutes, 0.001, 5.0);
+        if (isAwayIdle15mWithQuietGpuNet)
+        {
+            rec.AwayOnlyCpuMinutes += dt;
+        }
+        else if (isUserAttended)
+        {
+            rec.AttendedCpuMinutes += dt;
+        }
+        rec.LastUpdatedUtc = nowUtc;
+    }
+
+    /// <summary>
+    /// Behavioral idle-only maintenance classifier: once >= 15m of CPU context has been observed, decides strictly
+    /// from away-only ratio rather than hardcoded process names. Weak cold-start hints apply only before 15m.
+    /// </summary>
+    public bool IsLearnedIdleMaintenance(string? procName, IReadOnlySet<string>? coldStartHints = null)
+    {
+        var key = AppKey(procName);
+        if (key.Length == 0 || IsSelfProcess(key) || IsVmWorkHost(key))
+        {
+            return false;
+        }
+        if (GetAppCare(key) == AppCareVerdict.Protected)
+        {
+            return false;
+        }
+        _state.EnsureRoutinesNormalized();
+        if (_state.ProcessDutyProfiles.TryGetValue(key, out var rec))
+        {
+            var total = rec.AwayOnlyCpuMinutes + rec.AttendedCpuMinutes;
+            if (total >= 15.0)
+            {
+                return rec.AwayOnlyCpuMinutes >= 15.0 && rec.AwayOnlyCpuMinutes >= 4.0 * rec.AttendedCpuMinutes;
+            }
+        }
+        return coldStartHints is not null && coldStartHints.Contains(key);
     }
 
     /// <summary>An app started working while you were away.</summary>
@@ -3013,6 +3238,11 @@ public sealed class HeuristicBaselineTracker
         && (r.SuppressedKinds & ActivityFlags.Creating) == 0
         && r.CreativeMinutes >= LearnedCreativeMinutes;
 
+    public bool IsActivitySuppressedForApp(string? app, ActivityFlags flag) =>
+        AppKey(app) is { Length: > 0 } k
+        && _state.LearnedAppKinds.TryGetValue(k, out var r)
+        && (r.SuppressedKinds & flag) != 0;
+
     /// <summary>Returns the parent <see cref="ActivityFlags"/> learned for an app from behavioral recognition (or <see cref="ActivityFlags.Normal"/>).</summary>
     public ActivityFlags GetLearnedActivityForApp(string? app)
     {
@@ -3025,7 +3255,11 @@ public sealed class HeuristicBaselineTracker
         if (IsLearnedGame(key)) flags |= ActivityFlags.Gaming;
         if (IsLearnedVideoApp(key)) flags |= ActivityFlags.WatchingVideo;
         if (IsLearnedStreamingHost(key)) flags |= ActivityFlags.Remote;
-        if (IsLearnedCreativeApp(key) || ActivityClassifier.IsKnownCreativeProcess(key)) flags |= ActivityFlags.Creating;
+        if (IsLearnedCreativeApp(key)
+            || (ActivityClassifier.IsKnownCreativeProcess(key) && !IsActivitySuppressedForApp(key, ActivityFlags.Creating)))
+        {
+            flags |= ActivityFlags.Creating;
+        }
         return flags;
     }
 
@@ -4341,6 +4575,30 @@ public sealed class HeuristicBaselineTracker
                 }
                 rec.SuppressedKinds |= suppressed;
                 _state.LearnedAppKinds[target.Subject] = rec;
+                break;
+            }
+            case LearnedAdjustmentKind.WakelockAutoIgnore:
+            {
+                _state.EnsureRoutinesNormalized();
+                WakelockPosteriorRecord rec;
+                if (target.BeforeWakelockPosterior is { } prevWp)
+                {
+                    rec = CopyWakelockPosterior(prevWp);
+                }
+                else
+                {
+                    rec = new WakelockPosteriorRecord
+                    {
+                        CallerKey = target.WakelockCanonicalKey ?? target.Subject,
+                        Alpha = 2.5,
+                        Beta = 1.5,
+                        LastUpdatedUtc = nowUtc
+                    };
+                }
+                rec.AutoIgnoreSuppressedByUndo = true;
+                rec.AutoIgnoreAdjustmentEmitted = false;
+                rec.LastUpdatedUtc = nowUtc;
+                _state.WakelockPosteriors[target.Subject] = rec;
                 break;
             }
         }

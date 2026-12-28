@@ -465,7 +465,7 @@ public sealed partial class HeuristicAutoSleepEvaluator
         {
             var key = GetCallerKey(dr);
             string state;
-            if (HasNonProbingActiveMitigation(key, MitigationKind.SoftStuckRequest, MitigationKind.TemporaryRequestOverride))
+            if (HasNonProbingActiveMitigation(key, MitigationKind.SoftStuckRequest, MitigationKind.TemporaryRequestOverride, WakelockRequestScope.DisplayOnly))
             {
                 state = "judged stuck: ignored for now, so the screen can turn off (temporary; it ends on its own)";
             }

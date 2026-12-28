@@ -139,11 +139,128 @@ public static class LearnedProfileMigrator
             {
                 state.CreatedUtc = nowUtc;
             }
+            state.SchemaVersion = 2;
+        }
+
+        if (state.SchemaVersion < 3)
+        {
+            SanitizeV2ToV3(state, nowUtc);
             state.SchemaVersion = HeuristicBaselineState.CurrentSchemaVersion;
         }
 
         state.EnsureRoutinesNormalized();
         return state;
+    }
+
+    private static readonly HashSet<string> LegacyResidentTrayDaemons = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "hass.agent", "blitz", "overwolf", "overwolfbrowser", "lghub_agent", "steelseriesgg",
+        "steelseriessonar", "sonar", "discord", "steamwebhelper", "nvcontainer", "nvidia share",
+        "widgets", "phoneexperiencehost", "compattelrunner", "searchindexer", "msmpeng",
+        "tiworker", "trustedinstaller"
+    };
+
+    private static readonly HashSet<string> LegacyAmbientBrowsers = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "vivaldi", "chrome", "msedge", "firefox", "brave", "opera", "arc", "waterfox", "explorer"
+    };
+
+    private static void SanitizeV2ToV3(HeuristicBaselineState state, DateTimeOffset nowUtc)
+    {
+        state.EnsureRoutinesNormalized(force: true);
+
+        // 1. Remove audiodg ghost entries completely
+        state.AppHabits.Remove("audiodg");
+        state.AppHabits.Remove("audiodg.exe");
+        state.AppCare.Remove("audiodg");
+        state.AppCare.Remove("audiodg.exe");
+        state.RecurringJobs.Remove("audiodg");
+        state.RecurringJobs.Remove("audiodg.exe");
+        state.LearnedAppKinds.Remove("audiodg");
+        state.LearnedAppKinds.Remove("audiodg.exe");
+
+        // 2. Prune resident OS/tray daemons, scattered jobs, and non-Protected ambient browsers from RecurringJobs
+        var jobsToRemove = new List<string>();
+        foreach (var (rawKey, rec) in state.RecurringJobs)
+        {
+            var key = HeuristicBaselineTracker.AppKey(rawKey);
+            var isProtected = state.AppCare.TryGetValue(key, out var careRec)
+                && careRec is not null
+                && careRec.Care >= 1.8
+                && careRec.Care >= 2.0 * careRec.Ignore;
+
+            if (key.Length == 0
+                || HeuristicBaselineTracker.IsSelfProcess(key)
+                || HeuristicBaselineTracker.IsOsHostNonPromotionProcess(key)
+                || (!isProtected && LegacyResidentTrayDaemons.Contains(key))
+                || (!isProtected && LegacyAmbientBrowsers.Contains(key))
+                || HeuristicBaselineTracker.IsAlwaysResidentDaemonInState(state, key, nowUtc))
+            {
+                jobsToRemove.Add(rawKey);
+                continue;
+            }
+
+            if (!isProtected && rec.StartsUtc is { Count: >= 5 })
+            {
+                var distinctHours = rec.StartsUtc.Select(s => s.ToLocalTime().Hour).Distinct().Count();
+                if (distinctHours >= 5)
+                {
+                    jobsToRemove.Add(rawKey);
+                }
+            }
+        }
+        foreach (var k in jobsToRemove)
+        {
+            state.RecurringJobs.Remove(k);
+        }
+
+        // 3. Repair pre-Stage-1 WoW/game-inflated Gpu.WorkP50 / WorkP85
+        var hasGamingHistory = state.Routine.GameAwayCounts.Sum() > 0.0
+            || state.Routine.HourlyGamingMinutes.Sum() > 0.0
+            || state.LearnedAppKinds.Values.Any(x => x.GameMinutes > 0.0);
+        if (hasGamingHistory)
+        {
+            foreach (var dict in new[] { state.Signals, state.BatterySignals, state.ContextSignals })
+            {
+                foreach (var (k, rec) in dict)
+                {
+                    if (rec is null) continue;
+                    var isGpu = string.Equals(k, HeuristicBaselineTracker.KeyGpu, StringComparison.OrdinalIgnoreCase)
+                        || k.EndsWith(":Gpu", StringComparison.OrdinalIgnoreCase);
+                    if (isGpu && rec.WorkP50 > 20.0)
+                    {
+                        rec.WorkP50 = Math.Min(rec.WorkP50, Math.Max(12.0, rec.UpperP85 + 8.0));
+                        rec.WorkP85 = Math.Min(rec.WorkP85, Math.Max(rec.WorkP50, 24.0));
+                        rec.WorkSampleMinutes = Math.Min(rec.WorkSampleMinutes, 12.0);
+                    }
+                }
+            }
+        }
+
+        // 4. Rebalance audiodg.exe-skewed MediaAwayCounts back into Normal AwayCounts
+        foreach (var p in state.AllRoutines())
+        {
+            var mediaSum = p.MediaAwayCounts.Sum();
+            var normalSum = p.AwayCounts.Sum();
+            var obsSum = Math.Max(1.0, p.HourlyObservedMinutes.Sum());
+            var mediaShare = p.HourlyMediaMinutes.Sum() / obsSum;
+            if (mediaSum > Math.Max(6.0, normalSum * 1.15) && mediaShare < 0.35)
+            {
+                for (var i = 0; i < p.MediaAwayCounts.Length && i < p.AwayCounts.Length; i++)
+                {
+                    var transfer = p.MediaAwayCounts[i] * 0.65;
+                    p.MediaAwayCounts[i] -= transfer;
+                    p.AwayCounts[i] += transfer;
+                }
+            }
+        }
+
+        // 5. Ensure new Stage 2 fields are initialized cleanly
+        state.WakelockPosteriors ??= new Dictionary<string, WakelockPosteriorRecord>(StringComparer.OrdinalIgnoreCase);
+        if (state.AdaptiveLambdaOffsetByDaypart is null || state.AdaptiveLambdaOffsetByDaypart.Length != 4)
+        {
+            state.AdaptiveLambdaOffsetByDaypart = new double[4];
+        }
     }
 }
 

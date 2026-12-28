@@ -209,7 +209,8 @@ public sealed class ActivityClassifier
         bool isSilentCaptureExpired,
         bool isLearnedVideo,
         bool isLearnedCreative,
-        bool isListedVideoOrBrowser)
+        bool isListedVideoOrBrowser,
+        bool isCreativeSuppressed = false)
     {
         var flags = ActivityFlags.Normal;
         var fgKey = HeuristicBaselineTracker.AppKey(telemetry.IsFullscreenAppActive && !string.IsNullOrWhiteSpace(telemetry.FullscreenAppName)
@@ -219,11 +220,12 @@ public sealed class ActivityClassifier
         var topGpuKey = HeuristicBaselineTracker.AppKey(telemetry.TopGpuProcessName);
         var topDiskKey = HeuristicBaselineTracker.AppKey(telemetry.TopDiskProcessName);
 
-        var isCreativeApp = IsKnownCreativeKey(fgKey)
-            || isLearnedCreative
-            || IsKnownCreativeKey(topCpuKey)
-            || IsKnownCreativeKey(topGpuKey)
-            || IsKnownCreativeKey(topDiskKey);
+        var isCreativeApp = !isCreativeSuppressed
+            && (IsKnownCreativeKey(fgKey)
+                || isLearnedCreative
+                || IsKnownCreativeKey(topCpuKey)
+                || IsKnownCreativeKey(topGpuKey)
+                || IsKnownCreativeKey(topDiskKey));
 
         var activeController = telemetry.HasConnectedController && telemetry.ControllerIdle < TimeSpan.FromMinutes(2);
         var threeDOrTotalGpu = Math.Max(telemetry.Gpu3DPercent, telemetry.GpuUsagePercent);
@@ -269,14 +271,25 @@ public sealed class ActivityClassifier
             flags |= ActivityFlags.Remote;
         }
 
+        var minIdle = telemetry.KeyboardIdle < telemetry.MouseIdle ? telemetry.KeyboardIdle : telemetry.MouseIdle;
+        if (telemetry.HasConnectedController && telemetry.ControllerIdle < minIdle)
+        {
+            minIdle = telemetry.ControllerIdle;
+        }
+        var activeCreativeCpuFloor = Math.Clamp(120.0 / Math.Clamp(Environment.ProcessorCount, 4, 64), 4.0, 15.0);
         var hasComputeWork = telemetry.GpuComputePercent >= 12.0;
         var hasEncodeWork = telemetry.GpuVideoEncodePercent >= 12.0 && !rawRemote;
+        var hasCreativeActivityCorroboration = minIdle < TimeSpan.FromMinutes(2)
+            || hasComputeWork
+            || hasEncodeWork
+            || telemetry.CpuUsagePercent >= activeCreativeCpuFloor
+            || telemetry.DiskIoMBps >= 4.0;
         var hasHeavyWorkWithoutGame = !rawGaming && (telemetry.CpuUsagePercent >= 25.0 || telemetry.DiskIoMBps >= 15.0);
         var rawCreating = !isOsMaintenance
             && (hasComputeWork
                 || hasEncodeWork
-                || (!rawGaming && isCreativeApp)
-                || (rawGaming && (hasComputeWork || IsKnownCreativeKey(topCpuKey) || IsKnownCreativeKey(topGpuKey)))
+                || (!rawGaming && isCreativeApp && hasCreativeActivityCorroboration)
+                || (rawGaming && (hasComputeWork || ((IsKnownCreativeKey(topCpuKey) || IsKnownCreativeKey(topGpuKey)) && (telemetry.CpuUsagePercent >= activeCreativeCpuFloor || telemetry.DiskIoMBps >= 4.0))))
                 || hasHeavyWorkWithoutGame);
         if (rawCreating)
         {
