@@ -312,6 +312,8 @@ public sealed class SleepControlService : IDisposable
 
     public IReadOnlyList<LearnedAdjustment> GetLearnedAdjustments() => _coordinator.GetLearnedAdjustments();
 
+    public IReadOnlyList<LearningChangeEvent> GetRecentLearningChanges() => _coordinator.GetRecentLearningChanges();
+
     public async Task<bool> UndoLearnedAdjustmentAsync(string adjustmentId)
     {
         var ok = await _coordinator.UndoLearnedAdjustmentAsync(adjustmentId).ConfigureAwait(false);

@@ -534,6 +534,9 @@ public sealed class SleepControlCoordinator : IDisposable
     /// <summary>Recent lessons Heuristic learned from your reactions, newest first.</summary>
     public IReadOnlyList<LearnedAdjustment> GetLearnedAdjustments() => _baselineTracker.GetLearnedAdjustments();
 
+    /// <summary>Recent plain-English habit and baseline updates, newest first.</summary>
+    public IReadOnlyList<LearningChangeEvent> GetRecentLearningChanges() => _baselineTracker.GetRecentLearningChanges();
+
     /// <summary>Undoes a learned lesson (and later lessons about the same thing that built on it).</summary>
     public async Task<bool> UndoLearnedAdjustmentAsync(string adjustmentId, DateTimeOffset? nowOverrideUtc = null)
     {
@@ -1245,7 +1248,8 @@ public sealed class SleepControlCoordinator : IDisposable
                 _powerController.IsHibernateAvailable(),
                 _powerController.IsModernStandbyS0ix(),
                 sevenDayOutcomes,
-                learningConfidence);
+                learningConfidence,
+                _heuristicEvaluator.LastUnifiedPosterior);
 
             var live = new SleepControlLiveState(
                 Mode: Settings.Mode,

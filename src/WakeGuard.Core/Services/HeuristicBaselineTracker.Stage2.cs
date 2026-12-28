@@ -53,7 +53,33 @@ public sealed partial class HeuristicBaselineTracker
         if (prematureOrCancelled)
         {
             var scale = Math.Clamp(regretWeight, 0.1, 1.0);
-            _state.AdaptiveLambdaOffsetByDaypart[dp] = Math.Clamp(current - 0.025 * scale, -0.10, 0.025);
+            var next = Math.Clamp(current - 0.025 * scale, -0.10, 0.025);
+            _state.AdaptiveLambdaOffsetByDaypart[dp] = next;
+            if (next < current - 0.005)
+            {
+                var recentSleepNudge = false;
+                lock (_learnedGate)
+                {
+                    recentSleepNudge = _state.RecentLearningChanges is { Count: > 0 } changes
+                        && changes.Any(c => (sleepStartUtc - c.AtUtc).Duration() <= TimeSpan.FromSeconds(10)
+                                            && c.CategoryLabel == "Wait time");
+                }
+                if (!recentSleepNudge)
+                {
+                    var dpLabel = dp switch
+                    {
+                        0 => "overnight",
+                        1 => "morning",
+                        2 => "afternoon",
+                        _ => "evening"
+                    };
+                    NoteLearningChange(
+                        "Wait time",
+                        $"Added extra patience for {dpLabel} breaks",
+                        $"You came back soon after a sleep or cancelled a countdown, so WakeGuard will wait slightly longer during {dpLabel} hours.",
+                        sleepStartUtc);
+                }
+            }
         }
         else
         {
@@ -369,6 +395,8 @@ public sealed partial class HeuristicBaselineTracker
             CultureInfo.InvariantCulture,
             $"Unified posterior ({contextLabel}): E[R] <= {sleepLambda:0.00} -> wait {sleepTarget:0.#}m (display {displayTarget:0.#}m)");
 
+        var plainSummary = BuildPlainEnglishPosteriorSummary(contextLabel, localTimeN, routineBand, sleepTarget, isSessionLocked, departureTransition);
+
         return new UnifiedAwayPosterior(
             dist,
             sleepTarget,
@@ -380,7 +408,124 @@ public sealed partial class HeuristicBaselineTracker
             ambientDiscount,
             depMult,
             contextLabel,
-            summary);
+            summary,
+            plainSummary);
+    }
+
+    private static string BuildPlainEnglishPosteriorSummary(
+        string contextLabel,
+        double localTimeEpisodes,
+        LearnedRoutineBand routineBand,
+        double sleepTarget,
+        bool isSessionLocked,
+        DepartureTransitionKind departureTransition)
+    {
+        var waitText = $"{sleepTarget:0} min";
+        if (isSessionLocked)
+        {
+            return localTimeEpisodes < 3.0
+                ? $"PC is locked (still learning your locked breaks around {contextLabel}) — sleeping after {waitText}."
+                : $"When you lock your PC around {contextLabel}, WakeGuard typically sleeps after {waitText}.";
+        }
+        if (localTimeEpisodes < 3.0)
+        {
+            var count = Math.Max(0, (int)Math.Round(localTimeEpisodes));
+            return count == 0
+                ? $"Still learning {contextLabel} (no breaks recorded yet) — using your usual pattern ({waitText} wait)."
+                : $"Still learning {contextLabel} ({count} {(count == 1 ? "break" : "breaks")} recorded) — leaning on your usual pattern ({waitText} wait).";
+        }
+        if (routineBand == LearnedRoutineBand.PeakActive)
+        {
+            return $"Around {contextLabel}, you usually return quickly — WakeGuard is being extra patient ({waitText} wait).";
+        }
+        if (routineBand == LearnedRoutineBand.QuietOffHours)
+        {
+            return $"Around {contextLabel}, you're usually away for a long stretch — sleeping sooner ({waitText} wait).";
+        }
+        if (departureTransition == DepartureTransitionKind.CleanExit)
+        {
+            return $"You stepped away after wrapping up around {contextLabel} — aiming to sleep after {waitText}.";
+        }
+        return $"Based on your usual breaks around {contextLabel}, aiming to sleep after {waitText}.";
+    }
+
+    /// <summary>Plain-English label for a Windows power-request caller class and subsystem.</summary>
+    public static string DescribeWakelockCallerClassPlain(CallerType callerClass, string? callerName, string? reason = null)
+    {
+        var name = callerName ?? string.Empty;
+        var why = reason ?? string.Empty;
+        return callerClass switch
+        {
+            CallerType.Service => "Windows service",
+            CallerType.Driver when IsGenericSharedWakelockCaller(callerClass, name) => "Windows kernel component",
+            CallerType.Driver when name.Contains("audio", StringComparison.OrdinalIgnoreCase)
+                                   || name.Contains("sonar", StringComparison.OrdinalIgnoreCase)
+                                   || name.Contains("mic", StringComparison.OrdinalIgnoreCase)
+                                   || name.Contains("realtek", StringComparison.OrdinalIgnoreCase)
+                                   || name.Contains("sound", StringComparison.OrdinalIgnoreCase)
+                                   || why.Contains("audio", StringComparison.OrdinalIgnoreCase) => "audio driver",
+            CallerType.Driver when name.Contains("srvnet", StringComparison.OrdinalIgnoreCase)
+                                   || name.Contains("smb", StringComparison.OrdinalIgnoreCase)
+                                   || name.Contains("network", StringComparison.OrdinalIgnoreCase) => "network file-share driver",
+            CallerType.Driver => "device driver",
+            _ => "app"
+        };
+    }
+
+    /// <summary>Plain-English description of what a Windows power request is trying to keep awake.</summary>
+    public static string DescribeWakelockRequestScopePlain(PowerRequestTypeFlags flags)
+    {
+        if ((flags & PowerRequestTypeFlags.System) != 0 && (flags & PowerRequestTypeFlags.Display) != 0)
+            return "keeping the PC and screen awake";
+        if ((flags & PowerRequestTypeFlags.AwayMode) != 0)
+            return "keeping the PC running in the background";
+        if ((flags & PowerRequestTypeFlags.System) != 0)
+            return "keeping the PC awake";
+        if ((flags & PowerRequestTypeFlags.Execution) != 0)
+            return "reporting ongoing background work";
+        if ((flags & PowerRequestTypeFlags.Display) != 0 || (flags & PowerRequestTypeFlags.ActiveLockScreen) != 0)
+            return "keeping only the screen on";
+        return "holding a power lock";
+    }
+
+    /// <summary>Plain-English track record of a caller's uncorroborated holds (zero alpha/beta/p_trust jargon).</summary>
+    public string DescribeWakelockTrackRecordPlain(
+        CallerType callerClass,
+        string callerKey,
+        WakelockRequestScope scope,
+        DateTimeOffset nowUtc)
+    {
+        var rec = GetWakelockPosterior(callerClass, callerKey, scope);
+        if (rec is null)
+        {
+            return "new request being observed";
+        }
+        if (rec.AutoIgnoreSuppressedByUndo)
+        {
+            return "you chose to keep respecting this lock";
+        }
+        if (rec.RegretCount > 0 && rec.LastUserRevertUtc is { } rev && nowUtc - rev <= TimeSpan.FromDays(14))
+        {
+            return "you recently reverted an ignore for this lock, so WakeGuard is being extra patient";
+        }
+        var totalEvidence = Math.Max(0.0, (rec.Alpha - WakelockPosteriorRecord.PriorAlpha) + (rec.Beta - WakelockPosteriorRecord.PriorBeta));
+        if (totalEvidence < 0.75)
+        {
+            return "still learning whether this lock tends to stay silent";
+        }
+        var pTrustRaw = rec.Alpha / Math.Max(1e-6, rec.Alpha + rec.Beta);
+        if (pTrustRaw >= 0.70)
+        {
+            return "usually resumes real work after short pauses";
+        }
+        if (pTrustRaw <= 0.30)
+        {
+            var n = Math.Max(1, rec.UncorroboratedOverrideCount);
+            return n == 1
+                ? "has stayed silent on a previous hold"
+                : $"has stayed silent on {n} previous holds";
+        }
+        return "mixed track record so far";
     }
 
     /// <summary>

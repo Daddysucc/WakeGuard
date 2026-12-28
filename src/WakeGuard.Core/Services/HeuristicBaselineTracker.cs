@@ -28,6 +28,8 @@ public sealed class SignalBaselineRecord
     public double ConsecutiveCalmQuietMinutes { get; set; }
     public bool IsPruned { get; set; }
     public double PrunedNoiseReference { get; set; }
+    public double? LastReportedQuietFloor { get; set; }
+    public DateTimeOffset? LastQuietFloorChangeReportedUtc { get; set; }
     public DateTimeOffset LastUpdatedUtc { get; set; }
 }
 
@@ -242,6 +244,8 @@ public sealed class BackgroundProcessDutyRecord
     public int SustainedBatchCount { get; set; }
     public double AwayOnlyCpuMinutes { get; set; }
     public double AttendedCpuMinutes { get; set; }
+    public double? LastReportedQuietFloor { get; set; }
+    public DateTimeOffset? LastQuietFloorChangeReportedUtc { get; set; }
     public DateTimeOffset LastUpdatedUtc { get; set; }
 }
 
@@ -307,6 +311,8 @@ public sealed class WakelockPosteriorRecord
     public bool LegacyHistorySeeded { get; set; }
     public DateTimeOffset? LastUserRevertUtc { get; set; }
     public DateTimeOffset? LastStuckVerdictUtc { get; set; }
+    public double? LastReportedQuietFloor { get; set; }
+    public DateTimeOffset? LastQuietFloorChangeReportedUtc { get; set; }
     public DateTimeOffset LastUpdatedUtc { get; set; }
 }
 
@@ -331,7 +337,8 @@ public sealed record UnifiedAwayPosterior(
     double AmbientAppDiscount,
     double DepartureMultiplier,
     string ContextLabel,
-    string Summary);
+    string Summary,
+    string PlainEnglishSummary = "");
 
 /// <summary>When an app started working while you were away (recent starts only), to spot jobs that recur.</summary>
 public sealed class RecurringJobRecord
@@ -414,6 +421,8 @@ public sealed class AppCareRecord
 
     /// <summary>Feedback in a row that went against the current verdict; enough of it means your view changed.</summary>
     public int Contradictions { get; set; }
+    public double? LastReportedQuietFloor { get; set; }
+    public DateTimeOffset? LastQuietFloorChangeReportedUtc { get; set; }
     public DateTimeOffset LastUpdatedUtc { get; set; }
 }
 
@@ -516,7 +525,9 @@ public sealed record LearningConfidenceInfo(
     string Label,
     string Detail,
     int TotalLearnedBreakCount = 0,
-    int BaselineMaturityPercent = 0);
+    int BaselineMaturityPercent = 0,
+    string PlainEnglishLabel = "",
+    string PlainEnglishDetail = "");
 
 public sealed class HeuristicBaselineState
 {
@@ -611,6 +622,9 @@ public sealed class HeuristicBaselineState
 
     /// <summary>Recent lessons from your reactions, oldest first (capped), each undoable.</summary>
     public List<LearnedAdjustment> LearnedAdjustments { get; set; } = [];
+
+    /// <summary>Bounded rolling feed of plain-English habit and baseline updates, oldest first.</summary>
+    public List<LearningChangeEvent> RecentLearningChanges { get; set; } = [];
 
     /// <summary>Compact rolling 7-day outcome buckets for passive UI observability (PrematureSleeps vs AwakeWhileAwayMinutes).</summary>
     public List<DailyOutcomeBucket> RecentDailyOutcomes { get; set; } = [];
@@ -721,6 +735,19 @@ public sealed class HeuristicBaselineState
         }
         LearnedAdjustments ??= [];
         LearnedAdjustments.RemoveAll(a => a is null);
+        RecentLearningChanges ??= [];
+        RecentLearningChanges.RemoveAll(e => e is null || string.IsNullOrWhiteSpace(e.Title));
+        if (RecentLearningChanges.Count == 0 && LearnedAdjustments.Count > 0)
+        {
+            foreach (var adj in LearnedAdjustments)
+            {
+                RecentLearningChanges.Add(HeuristicBaselineTracker.BuildLearningChangeEvent(adj));
+            }
+            if (RecentLearningChanges.Count > HeuristicBaselineTracker.MaxLearningChangeEvents)
+            {
+                RecentLearningChanges.RemoveRange(0, RecentLearningChanges.Count - HeuristicBaselineTracker.MaxLearningChangeEvents);
+            }
+        }
         RecentDailyOutcomes ??= [];
         RecentDailyOutcomes.RemoveAll(b => b is null || string.IsNullOrWhiteSpace(b.DayKey));
         foreach (var outcome in RecentDailyOutcomes)
@@ -1263,6 +1290,12 @@ public sealed partial class HeuristicBaselineTracker
                         rec.IsPruned = true;
                         adaptationEvents.Add(
                             $"Pruned noisy {signalKey} signal (weight {rec.ReliabilityWeight:F2}) after sustained uncorroborated chatter above quiet floor.");
+                        var sigName = FormatSignalFriendlyName(signalKey);
+                        NoteLearningChange(
+                            "Background sensor",
+                            $"Paused noisy {sigName} sensor",
+                            $"It kept fluctuating during quiet idle time, so WakeGuard stopped letting those small spikes delay sleep.",
+                            nowUtc);
                     }
                 }
             }
@@ -1281,7 +1314,54 @@ public sealed partial class HeuristicBaselineTracker
                         rec.PrunedNoiseReference = 0;
                         adaptationEvents.Add(
                             $"Restored {signalKey} signal (weight {rec.ReliabilityWeight:F2}) after calm quiet-window behavior.");
+                        var sigName = FormatSignalFriendlyName(signalKey);
+                        NoteLearningChange(
+                            "Background sensor",
+                            $"Restored {sigName} sensor",
+                            $"It settled back down during quiet idle time, so WakeGuard is watching it for real background work again.",
+                            nowUtc);
                     }
+                }
+            }
+        }
+
+        // Report meaningful idle-baseline shifts (debounced per signal so the feed stays readable)
+        if (!isCorroboratedByOtherWork && isWithinCalmLearnBand && rec.QuietSampleMinutes >= 10.0)
+        {
+            if (rec.LastReportedQuietFloor is null)
+            {
+                rec.LastReportedQuietFloor = rec.MedianP50;
+            }
+            else if (rec.QuietSampleMinutes >= 15.0)
+            {
+                var shiftThreshold = signalKey switch
+                {
+                    KeyCpu => 2.0,
+                    KeyGpu => 3.0,
+                    KeyDiskIo => 1.0,
+                    KeyNetworkDown or KeyNetworkUp or KeyNetwork => 50.0,
+                    _ => 2.0
+                };
+                var cooledDown = rec.LastQuietFloorChangeReportedUtc is null
+                    || (nowUtc - rec.LastQuietFloorChangeReportedUtc.Value) >= TimeSpan.FromHours(6);
+                if (cooledDown && Math.Abs(rec.MedianP50 - rec.LastReportedQuietFloor.Value) >= shiftThreshold)
+                {
+                    var oldFloor = rec.LastReportedQuietFloor.Value;
+                    var newFloor = rec.MedianP50;
+                    var dir = newFloor > oldFloor ? "rose slightly" : "dropped slightly";
+                    var sigName = FormatSignalFriendlyName(signalKey);
+                    var unitFmt = IsNetworkSignalKey(signalKey)
+                        ? $"{KeepAwakeRuleEvaluator.FormatThroughput(oldFloor)} → {KeepAwakeRuleEvaluator.FormatThroughput(newFloor)}"
+                        : signalKey == KeyDiskIo
+                            ? $"{oldFloor:0.#} MB/s → {newFloor:0.#} MB/s"
+                            : $"{oldFloor:0.#}% → {newFloor:0.#}%";
+                    NoteLearningChange(
+                        "Idle baseline",
+                        $"Idle {sigName} baseline {dir} ({unitFmt})",
+                        $"WakeGuard updated what normal quiet idle looks like for {sigName} based on recent calm periods.",
+                        nowUtc);
+                    rec.LastReportedQuietFloor = newFloor;
+                    rec.LastQuietFloorChangeReportedUtc = nowUtc;
                 }
             }
         }
@@ -4446,8 +4526,9 @@ public sealed partial class HeuristicBaselineTracker
     // ------------------------------------------------------------------------------------------------------------
 
     public const int MaxLearnedAdjustments = 40;
+    public const int MaxLearningChangeEvents = 45;
 
-    // Guards the lesson list, which the UI reads while the sleep loop adds to it
+    // Guards the lesson list and plain-English change feed, which the UI reads while the sleep loop adds to them
     private readonly object _learnedGate = new();
 
     private void NoteLearned(LearnedAdjustment adjustment)
@@ -4461,8 +4542,111 @@ public sealed partial class HeuristicBaselineTracker
             {
                 list.RemoveRange(0, list.Count - MaxLearnedAdjustments);
             }
+
+            _state.RecentLearningChanges ??= [];
+            _state.RecentLearningChanges.Add(BuildLearningChangeEvent(adjustment));
+            if (_state.RecentLearningChanges.Count > MaxLearningChangeEvents)
+            {
+                _state.RecentLearningChanges.RemoveRange(0, _state.RecentLearningChanges.Count - MaxLearningChangeEvents);
+            }
         }
     }
+
+    public void NoteLearningChange(string categoryLabel, string title, string plainReason, DateTimeOffset atUtc)
+    {
+        if (string.IsNullOrWhiteSpace(title))
+        {
+            return;
+        }
+        lock (_learnedGate)
+        {
+            _state.RecentLearningChanges ??= [];
+            _state.RecentLearningChanges.Add(new LearningChangeEvent
+            {
+                AtUtc = atUtc,
+                CategoryLabel = categoryLabel,
+                Title = title.Trim(),
+                PlainReason = plainReason.Trim()
+            });
+            if (_state.RecentLearningChanges.Count > MaxLearningChangeEvents)
+            {
+                _state.RecentLearningChanges.RemoveRange(0, _state.RecentLearningChanges.Count - MaxLearningChangeEvents);
+            }
+        }
+    }
+
+    /// <summary>Recent plain-English habit and baseline updates, newest first.</summary>
+    public IReadOnlyList<LearningChangeEvent> GetRecentLearningChanges()
+    {
+        lock (_learnedGate)
+        {
+            var list = _state.RecentLearningChanges ?? [];
+            return Enumerable.Reverse(list).ToList();
+        }
+    }
+
+    internal static LearningChangeEvent BuildLearningChangeEvent(LearnedAdjustment adj)
+    {
+        var (category, title) = adj.Kind switch
+        {
+            LearnedAdjustmentKind.AppSleepPatience => ("Wait time", $"Adjusted sleep wait for {FriendlySubject(adj.Subject)}"),
+            LearnedAdjustmentKind.AppDisplayPatience => ("Screen timer", $"Adjusted screen-off wait for {FriendlySubject(adj.Subject)}"),
+            LearnedAdjustmentKind.ActivityDisplayPatience => ("Screen timer", $"Adjusted screen-off wait during {adj.Subject.ToLowerInvariant()}"),
+            LearnedAdjustmentKind.MediaPatience => ("Media", "Adjusted patience for media playback"),
+            LearnedAdjustmentKind.HibernateCaution => ("Battery", "Adjusted hibernate caution on battery"),
+            LearnedAdjustmentKind.AppActivity => ("Recognized app", $"Recognized {FriendlySubject(adj.Subject)}"),
+            LearnedAdjustmentKind.AppCare => ("Background app", $"Updated priority for {FriendlySubject(adj.Subject)}"),
+            LearnedAdjustmentKind.SignalTrust => ("Background sensor", $"Adjusted trust for {FormatSignalFriendlyName(adj.Subject)}"),
+            LearnedAdjustmentKind.WakelockAutoIgnore => ("Ignored lock", $"Started ignoring silent lock from {FriendlySubject(adj.WakelockCanonicalKey ?? adj.Subject)}"),
+            _ => ("Habit update", "Updated learned habit")
+        };
+
+        return new LearningChangeEvent
+        {
+            Id = $"adj:{adj.Id}",
+            AtUtc = adj.AtUtc,
+            CategoryLabel = category,
+            Title = title,
+            PlainReason = adj.Description.TrimEnd('.') + ".",
+            ReversibleAdjustmentId = adj.Id,
+            IsIgnoreAction = adj.Kind == LearnedAdjustmentKind.AppActivity
+        };
+    }
+
+    private static string FriendlySubject(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return "this app";
+        }
+        var trimmed = raw.Trim();
+        var colon = trimmed.IndexOf(':');
+        if (colon >= 0 && colon + 1 < trimmed.Length)
+        {
+            trimmed = trimmed[(colon + 1)..];
+        }
+        var slash = trimmed.LastIndexOfAny(['\\', '/']);
+        if (slash >= 0 && slash + 1 < trimmed.Length)
+        {
+            trimmed = trimmed[(slash + 1)..];
+        }
+        if (trimmed.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) && trimmed.Length > 4)
+        {
+            trimmed = trimmed[..^4];
+        }
+        return trimmed;
+    }
+
+    private static string FormatSignalFriendlyName(string key) => key switch
+    {
+        KeyCpu => "CPU",
+        KeyGpu => "GPU",
+        KeyDiskIo => "Disk",
+        KeyNetworkDown => "Download",
+        KeyNetworkUp => "Upload",
+        KeyNetwork => "Network",
+        _ => key
+    };
 
     /// <summary>Recent lessons learned from your reactions, newest first.</summary>
     public IReadOnlyList<LearnedAdjustment> GetLearnedAdjustments()
@@ -4496,6 +4680,11 @@ public sealed partial class HeuristicBaselineTracker
                 .Where(a => a.Kind == target.Kind && string.Equals(a.Subject, target.Subject, StringComparison.OrdinalIgnoreCase))
                 .ToList();
             list.RemoveAll(undone.Contains);
+            if (_state.RecentLearningChanges is { Count: > 0 } changes)
+            {
+                var undoneIds = new HashSet<string>(undone.Select(u => u.Id), StringComparer.OrdinalIgnoreCase);
+                changes.RemoveAll(e => e.ReversibleAdjustmentId is not null && undoneIds.Contains(e.ReversibleAdjustmentId));
+            }
         }
 
         switch (target.Kind)
@@ -5049,8 +5238,40 @@ public sealed partial class HeuristicBaselineTracker
             detail = $"{dominantFlag} breaks (prior n0={target})";
         }
 
-        return new LearningConfidenceInfo(stillLearning, localBreaks, target, label, detail, totalBreaks, maturityPct);
+        string plainLabel;
+        string plainDetail;
+        if (localBreaks >= target)
+        {
+            plainLabel = $"Well calibrated ({localBreaks} breaks learned)";
+            plainDetail = $"Tailored to your {FriendlyActivityLabel(dominantFlag).ToLowerInvariant()} habits";
+        }
+        else if (totalBreaks > localBreaks)
+        {
+            plainLabel = maturityPct >= 100
+                ? $"Using your overall habits ({totalBreaks} breaks learned)"
+                : $"Still learning {FriendlyActivityLabel(dominantFlag).ToLowerInvariant()} ({totalBreaks} breaks seen overall)";
+            plainDetail = $"{localBreaks} of {target} {FriendlyActivityLabel(dominantFlag).ToLowerInvariant()} breaks recorded so far";
+        }
+        else
+        {
+            plainLabel = $"Still learning ({localBreaks} of {target} breaks)";
+            plainDetail = $"Refines automatically as you step away";
+        }
+
+        return new LearningConfidenceInfo(stillLearning, localBreaks, target, label, detail, totalBreaks, maturityPct, plainLabel, plainDetail);
     }
+
+    private static string FriendlyActivityLabel(ActivityFlags flag) => flag switch
+    {
+        ActivityFlags.Gaming => "gaming",
+        ActivityFlags.WatchingVideo => "video",
+        ActivityFlags.ListeningAudio => "listening",
+        ActivityFlags.Creating => "creative work",
+        ActivityFlags.Remote => "remote session",
+        ActivityFlags.Call => "call",
+        ActivityFlags.Locked => "locked PC",
+        _ => "everyday"
+    };
 
     private DailyOutcomeBucket GetOrCreateOutcomeBucket(DateTimeOffset nowUtc)
     {

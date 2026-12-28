@@ -653,6 +653,7 @@ public sealed partial class UserLearnedProfileStore
         var cloned = CloneState(baseline);
         cloned.PendingAway = null;
         cloned.RecentDailyOutcomes = [];
+        cloned.RecentLearningChanges = [];
         cloned.SchemaVersion = HeuristicBaselineState.CurrentSchemaVersion;
 
         var doc = new LearnedProfileExportDocument(
@@ -668,7 +669,8 @@ public sealed partial class UserLearnedProfileStore
         string json,
         DateTimeOffset importedUtc,
         string? currentHardwareHash = null,
-        IReadOnlyList<DailyOutcomeBucket>? preserveLocalOutcomes = null)
+        IReadOnlyList<DailyOutcomeBucket>? preserveLocalOutcomes = null,
+        IReadOnlyList<LearningChangeEvent>? preserveLocalLearningChanges = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(json);
         var doc = JsonSerializer.Deserialize<LearnedProfileExportDocument>(json, JsonOptions)
@@ -710,6 +712,13 @@ public sealed partial class UserLearnedProfileStore
                         ? b.AwakeWhileAwayMinutes
                         : 0.0
                 })
+                .ToList();
+        }
+        if (preserveLocalLearningChanges is not null)
+        {
+            migrated.RecentLearningChanges = preserveLocalLearningChanges
+                .Where(e => e is not null && !string.IsNullOrWhiteSpace(e.Title))
+                .Select(e => e with { })
                 .ToList();
         }
         var tracker = new HeuristicBaselineTracker(migrated, importedUtc);

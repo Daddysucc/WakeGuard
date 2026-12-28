@@ -78,7 +78,8 @@ public sealed class Phase1AUiStabilityTests(AvaloniaHeadlessFixture fx)
                      {
                          "ActiveMitigationsScrollViewer",
                          "RecentGhostWakesScrollViewer",
-                         "LearnedFromYouScrollViewer"
+                         "LearnedFromYouScrollViewer",
+                         "WaitFactorsScrollViewer"
                      })
             {
                 var sv = Assert.IsType<ScrollViewer>(heuristic.FindControl<ScrollViewer>(scrollName));
@@ -797,6 +798,136 @@ public sealed class Phase1AUiStabilityTests(AvaloniaHeadlessFixture fx)
                             Assert.IsType<Grid>(Assert.IsType<HeuristicView>(themeHost.Content).FindControl<Grid>("SignalTableGrid")),
                             Assert.IsType<ListBox>(Assert.IsType<HeuristicView>(themeHost.Content).FindControl<ListBox>("SignalRowsListBox")));
                         themeHost.Close();
+                    }
+                });
+            }
+            finally
+            {
+                fx.RunOnUi(() => fx.App.RequestedThemeVariant = originalTheme);
+            }
+        }
+        finally
+        {
+            try { if (File.Exists(dbPath)) File.Delete(dbPath); } catch { }
+            try { if (File.Exists(profilePath)) File.Delete(profilePath); } catch { }
+        }
+    }
+
+    [Fact]
+    public void Stage3_PlainEnglishHeuristicView_HidesJargon_RendersUnjudgedRows_AndBoundsNarrowLayout()
+    {
+        var dbPath = Path.Combine(Path.GetTempPath(), $"wg-stage3-ui-{Guid.NewGuid():N}.db");
+        var profilePath = Path.Combine(Path.GetTempPath(), $"wg-stage3-prof-{Guid.NewGuid():N}.json");
+        try
+        {
+            var db = new WakeGuardDatabase(dbPath, disablePooling: true);
+            db.Initialize();
+            var store = new WakeGuardStore(db);
+            var configStore = new SleepControlConfigStore(store, new UserLearnedProfileStore(profilePath));
+            var dialogs = new DialogService(store);
+            using var sleepControl = new SleepControlService(
+                configStore, store, new StubTelemetry(), new StubPower(hibernateAvailable: true),
+                () => false, () => [], () => new ActivePowerPlanInfo(PowerBroadcastConstants.SchemeBalanced, "Balanced", 600, 1800));
+
+            var originalTheme = fx.App.RequestedThemeVariant;
+            try
+            {
+                fx.RunOnUi(() =>
+                {
+                    var heurVm = new HeuristicViewModel(sleepControl, dialogs, (_, _) => { })
+                    {
+                        NarrativeYourActivityText = "Away for 6 min. Last active app: Vivaldi (idle).",
+                        NarrativeBackgroundActivityText = "No active jobs. Ignoring SteelSeries Sonar's audio lock because no sound is playing.",
+                        NarrativeYourRoutineText = "Around Sunday evening, you usually return quickly — WakeGuard is being extra patient.",
+                        WaitReceiptPlanText = "Turn off displays at 5 min → Sleep at 13 min",
+                        LearningConfidencePlainText = "Still learning (2 of 6 breaks)",
+                        LearningConfidencePlainDetailText = "Refines automatically as you step away",
+                        HasLearningChanges = true,
+                        HasNoLearningChanges = false
+                    };
+                    heurVm.WaitTimeFactors.Add(new WaitTimeFactor("Typical break (Sunday evening)", "11 min", "Learned from your usual evening breaks."));
+                    heurVm.WaitTimeFactors.Add(new WaitTimeFactor("Recent quick-wake patience", "+2 min", "Extra buffer after you returned quickly."));
+                    heurVm.LearningChanges.Add(new LearningChangeRowViewModel(new LearningChangeEvent
+                    {
+                        AtUtc = DateTimeOffset.UtcNow,
+                        CategoryLabel = "Wait time",
+                        Title = "Added extra wait time (+2 min)",
+                        PlainReason = "You came back 3 min after sleep.",
+                        ReversibleAdjustmentId = "adj-1",
+                        IsIgnoreAction = false
+                    }));
+                    heurVm.LearningChanges.Add(new LearningChangeRowViewModel(new LearningChangeEvent
+                    {
+                        AtUtc = DateTimeOffset.UtcNow,
+                        CategoryLabel = "Recognized app",
+                        Title = "Recognized wow as a Game",
+                        PlainReason = "Detected across 4 heavy 3D sessions.",
+                        ReversibleAdjustmentId = "adj-2",
+                        IsIgnoreAction = true
+                    }));
+
+                    var unjudgedWakelock = new HeuristicSignalRowViewModel
+                    {
+                        Score = new HeuristicSignalScore(
+                            "ExternalSystemReq", "Wakelocks", "Spotify", "Stuck after 30m idle", 0.0, 0.0, 0.0,
+                            SignalReliabilityStatus.Active, false, "not judged while you're using the PC", IsUnjudged: true)
+                    };
+                    var unjudgedScreen = new HeuristicSignalRowViewModel
+                    {
+                        Score = new HeuristicSignalScore(
+                            HeuristicAutoSleepEvaluator.ContextRowPrefix + "Screen", "Screen", "Vivaldi", "Stuck after 45m idle", 0.0, 0.0, 0.0,
+                            SignalReliabilityStatus.DownWeighted, false, "not judged while you're using the PC", IsUnjudged: true)
+                    };
+                    Assert.Equal("—", unjudgedWakelock.WeightText);
+                    Assert.Equal("—", unjudgedWakelock.ScoreText);
+                    Assert.Equal("Unjudged", unjudgedWakelock.ShortStatusText);
+                    Assert.False(unjudgedWakelock.IsStatusOk);
+                    Assert.Equal("—", unjudgedScreen.WeightText);
+                    Assert.Equal("—", unjudgedScreen.ScoreText);
+                    Assert.Equal("Unjudged", unjudgedScreen.ShortStatusText);
+                    Assert.False(unjudgedScreen.IsStatusOk);
+                    Assert.False(unjudgedScreen.IsStatusWarn);
+                    heurVm.SignalRows.Add(unjudgedWakelock);
+                    heurVm.SignalRows.Add(unjudgedScreen);
+
+                    var heurView = new HeuristicView { DataContext = heurVm };
+                    var expander = Assert.IsType<Expander>(heurView.FindControl<Expander>("TechnicalDetailsExpander"));
+                    Assert.False(expander.IsExpanded);
+
+                    foreach (var variant in new[] { ThemeVariant.Dark, ThemeVariant.Light })
+                    {
+                        fx.App.RequestedThemeVariant = variant;
+                        foreach (var (w, h) in new[] { (780, 640), (1000, 760) })
+                        {
+                            var host = new Window { Width = w, Height = h, Content = heurView };
+                            host.Show();
+                            host.UpdateLayout();
+
+                            Assert.NotNull(heurView.FindControl<Border>("DrivingNowCard"));
+                            Assert.NotNull(heurView.FindControl<Border>("WaitTimeReceiptCard"));
+                            Assert.NotNull(heurView.FindControl<Border>("WhatChangedCard"));
+                            Assert.False(expander.IsExpanded);
+
+                            // No raw CS/math jargon visible anywhere outside the collapsed Technical Details expander
+                            var forbidden = new[] { "E[R]", "WorkP50", "LocalEpisodes", "prior n0=", "p_trust", "ES_CONTINUOUS", "lambda" };
+                            foreach (var tb in heurView.GetVisualDescendants().OfType<TextBlock>())
+                            {
+                                if (!tb.IsEffectivelyVisible || string.IsNullOrWhiteSpace(tb.Text)) continue;
+                                if (tb.GetVisualAncestors().Contains(expander)) continue;
+                                foreach (var bad in forbidden)
+                                {
+                                    Assert.DoesNotContain(bad, tb.Text, StringComparison.OrdinalIgnoreCase);
+                                }
+                            }
+
+                            var waitScroll = Assert.IsType<ScrollViewer>(heurView.FindControl<ScrollViewer>("WaitFactorsScrollViewer"));
+                            var learnedScroll = Assert.IsType<ScrollViewer>(heurView.FindControl<ScrollViewer>("LearnedFromYouScrollViewer"));
+                            Assert.True(waitScroll.Extent.Width <= waitScroll.Viewport.Width + 1.0, $"WaitFactorsScrollViewer overflows at {w}x{h} ({variant})");
+                            Assert.True(learnedScroll.Extent.Width <= learnedScroll.Viewport.Width + 1.0, $"LearnedFromYouScrollViewer overflows at {w}x{h} ({variant})");
+
+                            host.Content = null;
+                            host.Close();
+                        }
                     }
                 });
             }

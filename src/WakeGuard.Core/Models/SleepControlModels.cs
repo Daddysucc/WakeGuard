@@ -857,7 +857,37 @@ public sealed record HeuristicSignalScore(
     // What this row is, in plain words, and (for rows that aren't one of the learned CPU / GPU / Network / Disk
     // signals) one line per thing behind it: what it is and what's happening to it right now.
     string? Description = null,
-    IReadOnlyList<string>? DetailLines = null);
+    IReadOnlyList<string>? DetailLines = null,
+    bool IsUnjudged = false);
+
+/// <summary>Live 3-line plain-English explanation of what is driving WakeGuard right now.</summary>
+public sealed record HeuristicNarrativeSummary(
+    string YourActivity,
+    string BackgroundActivity,
+    string YourRoutine);
+
+/// <summary>One plain-English factor explaining how the current wait time was reached.</summary>
+public sealed record WaitTimeFactor(
+    string Label,
+    string ValueText,
+    string PlainReason);
+
+/// <summary>Non-math receipt showing the factors that produce the current display-off and sleep targets.</summary>
+public sealed record WaitTimeReceipt(
+    IReadOnlyList<WaitTimeFactor> Factors,
+    string ResultingPlanText);
+
+/// <summary>One timestamped plain-English habit or baseline change for the "What Changed &amp; Why" feed.</summary>
+public sealed record LearningChangeEvent
+{
+    public string Id { get; init; } = Guid.NewGuid().ToString("N");
+    public DateTimeOffset AtUtc { get; init; }
+    public string CategoryLabel { get; init; } = string.Empty;
+    public string Title { get; init; } = string.Empty;
+    public string PlainReason { get; init; } = string.Empty;
+    public string? ReversibleAdjustmentId { get; init; }
+    public bool IsIgnoreAction { get; init; }
+}
 
 public sealed record HeuristicEvaluationResult(
     HeuristicPhase Phase,
@@ -903,7 +933,9 @@ public sealed record HeuristicEvaluationResult(
     DepartureTransitionKind DepartureTransition = DepartureTransitionKind.MidTask,
     bool IsEmergencyHibernateActive = false,
     string? EmergencyHibernateReason = null,
-    string? DecisionReason = null);
+    string? DecisionReason = null,
+    HeuristicNarrativeSummary? Narrative = null,
+    WaitTimeReceipt? WaitReceipt = null);
 
 /// <summary>A wakelock described for people: its readable name, a one-line summary, and the full explanation.</summary>
 public sealed record WakelockNote(string Name, string Summary, string Full);

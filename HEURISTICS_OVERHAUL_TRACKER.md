@@ -6,11 +6,11 @@
 
 | Field | Value |
 | :--- | :--- |
-| **Current Stage** | Stage 2 Complete (**Checkpoint 2**) |
-| **Status** | `Awaiting User Review` |
-| **Next Concrete Action** | Pause for user review of Checkpoint 2 frozen Stage 1 vs. Stage 2 replay metrics (including Explorer-masked & 1 premature sleep in `ColdExplorerMasked`) and test counts; after approval, begin **Stage 3** (Plain-English Explainability & Learning Transparency in `HeuristicView`). |
+| **Current Stage** | **Stage 3 Complete (All 3 Stages Complete)** |
+| **Status** | `Complete — Verified` |
+| **Next Concrete Action** | Ready for user review or local git commit of Stage 3 changes (Stage 1 committed at `ab60559`, Stage 2 committed at `6d175fa`). |
 | **Release Build** | `dotnet build -c Release -v:q` — **0 Warning(s), 0 Error(s)** |
-| **Test Suite (`Release`)** | `WakeGuard.Tests`: **559 passed, 0 failed, 0 skipped** · `WakeGuard.App.Tests`: **103 passed, 0 failed, 0 skipped** · **Total: 662 passed, 0 failed** |
+| **Test Suite (`Release`)** | `WakeGuard.Tests`: **563 passed, 0 failed, 0 skipped** · `WakeGuard.App.Tests`: **104 passed, 0 failed, 0 skipped** · **Total: 667 passed, 0 failed** |
 | **SQLite Schema Version** | `WakeGuardDatabase.CurrentSchemaVersion = 3` (`PRAGMA user_version = 3`) |
 | **Learned Profile JSON Schema** | `HeuristicBaselineState.CurrentSchemaVersion = 3` (migrated from v2 via `SanitizeV2ToV3`) |
 | **Theme Invariant** | `git diff -- src/WakeGuard.App/Styles/AfterglowTheme.axaml` — **empty (100% untouched)** |
@@ -103,21 +103,21 @@
 
 ## Stage 3: Plain-English Explainability & Learning Transparency in `HeuristicView`
 
-**Status:** `[ ]` Not Started (awaiting Checkpoint 2 approval).
+**Status:** `[x]` Complete — verified (Stage 2 committed at `6d175fa`).
 
-- [ ] Add structured core explanation records (`HeuristicNarrativeSummary`, `WaitTimeFactor`, `LearningChangeEvent`) populated directly during evaluation and learning updates.
-- [ ] Persist bounded rolling feed of recent meaningful learning changes (last 30–50 events, stripped from portable exports if transient) with optional Undo/Ignore handles backed by `LearnedAdjustmentKind`.
-- [ ] Implement three plain-English sections in `src/WakeGuard.App/Views/HeuristicView.axaml`:
-  - [ ] *"What's Driving WakeGuard Right Now"* (Your activity / Background activity / Your routine).
-  - [ ] *"Why This Wait Time?"* (plain-English receipt from base routine, patience adjustments, holds/cooldowns, display-off → sleep plan).
-  - [ ] *"What Changed & Why"* (bounded scrollable feed with inline Undo/Ignore controls).
-- [ ] **Active-Use & Plain-English Wakelock Transparency:**
-  - [ ] While actively using the PC ("not judged while you're using the PC"), display `—` (unjudged) and neutral status for both `Wakelocks` and `Screen` rows instead of `1.00` / `Holding`.
-  - [ ] Emit plain-English explanations directly from each caller's class, request type, and track record in the live "Background activity" narrative and "What Changed & Why" feed (covering processes, services, drivers, and screen locks equally clearly), keeping raw `alpha`/`beta`, `p_trust`, and survival metrics inside the collapsed `"Technical Details"` expander.
-- [ ] Place all raw math/engineering telemetry inside a collapsed-by-default `"Technical Details"` expander.
-- [ ] Verify plain-English readability outside `"Technical Details"`, zero `AfterglowTheme.axaml` edits, `SizeToContent="Manual"`, `MinWidth="780"`, `MinHeight="640"`, bounded scroll containers, and zero unsolicited popups/toasts.
-- [ ] Add headless UI tests in `Phase1AUiStabilityTests.cs` + unit tests for non-empty plain-English explanations across all evaluation paths.
-- [ ] Final `dotnet build -c Release` (0 warnings, 0 errors) and full `dotnet test`.
+- [x] Add structured core explanation records (`HeuristicNarrativeSummary`, `WaitTimeFactor`, `WaitTimeReceipt`, `LearningChangeEvent`) populated directly during evaluation and learning updates (`src/WakeGuard.Core/Models/SleepControlModels.cs`, `src/WakeGuard.Core/Services/HeuristicAutoSleepEvaluator.Explainability.cs`, `src/WakeGuard.Core/Services/HeuristicAutoSleepEvaluator.cs`).
+- [x] Persist bounded rolling feed `RecentLearningChanges` (last 45 events, auto-backfilled from `LearnedAdjustments`, stripped from portable exports in `UserLearnedProfileStore.ExportToJson`, local feed preserved on import) with inline Undo/Ignore handles backed by `LearnedAdjustmentKind` including sticky `WakelockAutoIgnore` undo (`src/WakeGuard.Core/Services/HeuristicBaselineTracker.cs`, `src/WakeGuard.Core/Services/HeuristicBaselineTracker.Stage2.cs`, `src/WakeGuard.Core/Storage/UserLearnedProfileStore.cs`, `src/WakeGuard.Core/Services/SleepControlConfigStore.cs`, `src/WakeGuard.Core/Services/SleepControlCoordinator.cs`, `src/WakeGuard.App/Services/SleepControlService.cs`).
+- [x] Implement three plain-English sections in `src/WakeGuard.App/Views/HeuristicView.axaml` (via `src/WakeGuard.App/ViewModels/HeuristicViewModel.cs`):
+  - [x] *"What's Driving WakeGuard Right Now"* (`DrivingNowCard`: Your activity / Background activity / Your routine).
+  - [x] *"Why This Wait Time?"* (`WaitTimeReceiptCard`: bounded `WaitFactorsScrollViewer` `MaxHeight="220"` + display-off → sleep plan banner, keyed by full record content so live changes update immediately).
+  - [x] *"What Changed & Why"* (`WhatChangedCard`: bounded `LearnedFromYouScrollViewer` `MaxHeight="260"` with inline Undo/Ignore controls).
+- [x] **Active-Use & Plain-English Wakelock Transparency:**
+  - [x] While actively using the PC ("not judged while you're using the PC"), display `—` (unjudged) and neutral status chip (`Unjudged`) for both `Wakelocks` (`ExternalSystemReq`) and `Screen` (`Ctx.Screen`) rows instead of `1.00` / `Holding` (`IsUnjudged` on `HeuristicSignalScore`, `HeuristicAutoSleepEvaluator.cs`, `HeuristicContextRows.cs`, `HeuristicViewModel.cs`).
+  - [x] Emit plain-English explanations directly from each caller's class (`PROCESS`/`SERVICE`/`DRIVER`), request type (`SYSTEM`/`AWAYMODE`/`EXECUTION`/`DISPLAY`/`ACTIVELOCKSCREEN`), and track record in the live "Background activity" narrative and "What Changed & Why" feed, keeping raw `alpha`/`beta`, `p_trust`, `MAD`, `E[R]`, `lambda`, `LocalEpisodes`, and raw caller IDs inside the collapsed `"Technical Details"` expander (`SleepControlTechnicalDetailsFormatter.cs`).
+- [x] Place all raw math/engineering telemetry (`BackgroundWorkScoreTitleBlock`, `DecisionReasonTextBlock`, `ExecutionStateBadge`, raw learning confidence, monospace diagnostics) inside a collapsed-by-default `"Technical Details"` `Expander` (`TechnicalDetailsExpander`).
+- [x] Verified plain-English readability outside `"Technical Details"`, zero `AfterglowTheme.axaml` edits, `SizeToContent="Manual"`, `MinWidth="780"`, `MinHeight="640"`, bounded scroll containers, zero horizontal overflow at `780×640` & `1000×760` in Dark & Light themes, and zero unsolicited popups/toasts.
+- [x] Added headless UI test `Stage3_PlainEnglishHeuristicView_HidesJargon_RendersUnjudgedRows_AndBoundsNarrowLayout` in `tests/WakeGuard.App.Tests/Phase1AUiStabilityTests.cs` + unit tests in `tests/WakeGuard.Tests/Stage3PlainEnglishExplainabilityTests.cs`.
+- [x] Final `dotnet build -c Release` (**0 warnings, 0 errors**), full `dotnet test -c Release` (**667/667 passed**), and frozen Stage 3 replay verified **identical** to Stage 2 across all decision metrics.
 
 ---
 
@@ -178,4 +178,6 @@
 - **Decision (Stage 2 signal scorer — `K_1/2`-Hill vs. Bimodal Gaussian log-odds):** Benchmarked across `7,217` frozen away ticks (`Gpu`: 0 diff, `Disk`: 10 diff, `NetDown`: 3 diff, `NetUp`: 2 diff, `Cpu`: 282 extra holds under Bimodal Gaussian due to wider Work variance `sd_w` triggering on moderate background chatter). Kept hardware-scaled `K_1/2`-Hill scoring with Empirical-Bayes cold-start work priors (`1 / N_cores`) and variance floors.
 - **Note (1 premature sleep in `ColdExplorerMasked` only):** With zero prior profile history and masked Explorer copies, Stage 2 Cold fired 6 sleeps (+1 premature on a brief return right after an earlier aggressive cold `CleanExit` sleep). Seeded (v2 → v3 sanitized) and unmasked Cold both achieved **0 premature sleeps** with +58% to +257% more sleep minutes.
 - **Stage 2 Files Added/Modified:** `src/WakeGuard.Core/Services/HeuristicBaselineTracker.Stage2.cs` (new), `tests/WakeGuard.Tests/Stage2BayesianDecisionAndWakelockTests.cs` (new), `src/WakeGuard.Core/Models/SleepControlModels.cs`, `src/WakeGuard.Core/Services/ActivityClassifier.cs`, `src/WakeGuard.Core/Services/HeuristicBaselineTracker.cs`, `src/WakeGuard.Core/Services/HeuristicAutoSleepEvaluator.cs`, `src/WakeGuard.Core/Services/HeuristicContextRows.cs`, `src/WakeGuard.Core/Services/SleepControlCoordinator.cs`, `src/WakeGuard.Core/Storage/UserLearnedProfileStore.cs`, `tests/WakeGuard.Tests/HeuristicMitigationAndGhostWakeTests.cs`.
+- **Stage 3 Replay Verification:** `stage3_frozen_replay.json` vs. `stage2_frozen_replay.json` (`WAKEGUARD_REPLAY_MAX_UTC=2026-12-28T15:58:05.6214731+00:00`, `10,042` entries / `102.56h`) produced **0 metric differences** across all 4 modes (only `CapturedUtc` differed).
+- **Stage 3 Files Added/Modified:** `src/WakeGuard.Core/Services/HeuristicAutoSleepEvaluator.Explainability.cs` (new), `tests/WakeGuard.Tests/Stage3PlainEnglishExplainabilityTests.cs` (new), `src/WakeGuard.Core/Models/SleepControlModels.cs`, `src/WakeGuard.Core/Services/HeuristicBaselineTracker.cs`, `src/WakeGuard.Core/Services/HeuristicBaselineTracker.Stage2.cs`, `src/WakeGuard.Core/Services/HeuristicAutoSleepEvaluator.cs`, `src/WakeGuard.Core/Services/HeuristicContextRows.cs`, `src/WakeGuard.Core/Services/SleepControlTechnicalDetailsFormatter.cs`, `src/WakeGuard.Core/Services/SleepControlConfigStore.cs`, `src/WakeGuard.Core/Services/SleepControlCoordinator.cs`, `src/WakeGuard.Core/Storage/UserLearnedProfileStore.cs`, `src/WakeGuard.App/Services/SleepControlService.cs`, `src/WakeGuard.App/ViewModels/HeuristicViewModel.cs`, `src/WakeGuard.App/Views/HeuristicView.axaml`, `tests/WakeGuard.App.Tests/Phase1AUiStabilityTests.cs`.
 - **Open Issue (`IsAudioDriverRequest` caller type):** Preserved `r.IsSilentAudioDriverRequest || (r.CallerType == CallerType.Driver && ...)` so callers explicitly flagged `IsSilentAudioDriverRequest` are handled consistently even when `CallerType` defaults to `Process` in test fixtures.

@@ -223,10 +223,13 @@ public sealed class SleepControlConfigStore
         string json,
         DateTimeOffset importedUtc,
         string? currentHardwareHash = null,
-        IReadOnlyList<DailyOutcomeBucket>? preserveLocalOutcomes = null)
+        IReadOnlyList<DailyOutcomeBucket>? preserveLocalOutcomes = null,
+        IReadOnlyList<LearningChangeEvent>? preserveLocalLearningChanges = null)
     {
-        var outcomesToPreserve = preserveLocalOutcomes ?? LoadHeuristicBaseline()?.RecentDailyOutcomes;
-        var result = UserLearnedProfileStore.ImportFromJson(json, importedUtc, currentHardwareHash, outcomesToPreserve);
+        var existing = LoadHeuristicBaseline();
+        var outcomesToPreserve = preserveLocalOutcomes ?? existing?.RecentDailyOutcomes;
+        var changesToPreserve = preserveLocalLearningChanges ?? existing?.RecentLearningChanges;
+        var result = UserLearnedProfileStore.ImportFromJson(json, importedUtc, currentHardwareHash, outcomesToPreserve, changesToPreserve);
         SaveHeuristicBaseline(result.Baseline, importedUtc);
         return result;
     }

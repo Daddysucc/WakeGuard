@@ -28,23 +28,30 @@ public sealed class HeuristicSignalRowViewModel : ObservableObject
     public string FloorEdgeText => FormatFloorEdge(Score.BaselineText);
     /// <summary>Media, calls, screen, game, remote, Allowed, scheduled job: rows that explain, with no weight or score.</summary>
     public bool IsContextRow => Score.SignalKey.StartsWith(HeuristicAutoSleepEvaluator.ContextRowPrefix, StringComparison.Ordinal);
-    public string WeightText => IsContextRow ? "—" : $"{Score.ReliabilityWeight:F2}";
-    public string ScoreText => IsContextRow ? "—" : Score.IsRelativeSurge ? $"{Score.ActivityScore:F2}*" : $"{Score.ActivityScore:F2}";
-    public string StatusText => !IsLearnedLoadSignal(Score.SignalKey)
-        ? Score.Status == SignalReliabilityStatus.Active ? "Keeping the PC awake" : "Present, not keeping the PC awake"
-        : Score.Status switch
-    {
-        SignalReliabilityStatus.WarmingUp => "Learning",
-        SignalReliabilityStatus.Active => "Active",
-        SignalReliabilityStatus.DownWeighted => "Down-Weighted",
-        SignalReliabilityStatus.Pruned => "Pruned (Noisy)",
-        SignalReliabilityStatus.Unavailable => "Unavailable",
-        _ => Score.Status.ToString()
-    };
+    public bool IsUnjudged => Score.IsUnjudged;
+    public string WeightText => IsContextRow || Score.IsUnjudged ? "—" : $"{Score.ReliabilityWeight * 100:F0}%";
+    public string ScoreText => IsContextRow || Score.IsUnjudged ? "—" : Score.IsRelativeSurge ? $"{Score.ActivityScore * 100:F0}%*" : $"{Score.ActivityScore * 100:F0}%";
+    public string StatusText => Score.IsUnjudged
+        ? "Not judged while you're using the PC"
+        : !IsLearnedLoadSignal(Score.SignalKey)
+            ? Score.Status == SignalReliabilityStatus.Active ? "Keeping the PC awake" : "Present, not keeping the PC awake"
+            : Score.Status switch
+            {
+                SignalReliabilityStatus.WarmingUp => "Learning",
+                SignalReliabilityStatus.Active => "Active",
+                SignalReliabilityStatus.DownWeighted => "Reduced",
+                SignalReliabilityStatus.Pruned => "Ignored (noisy)",
+                SignalReliabilityStatus.Unavailable => "Off",
+                _ => Score.Status.ToString()
+            };
     public string ShortStatusText
     {
         get
         {
+            if (Score.IsUnjudged)
+            {
+                return "Unjudged";
+            }
             if (!IsLearnedLoadSignal(Score.SignalKey))
             {
                 return Score.Status == SignalReliabilityStatus.Active ? "Holding" : "Ignored";
@@ -52,18 +59,22 @@ public sealed class HeuristicSignalRowViewModel : ObservableObject
             return Score.Status switch
             {
                 SignalReliabilityStatus.Active => "Active",
-                SignalReliabilityStatus.DownWeighted => "Down-Wt",
-                SignalReliabilityStatus.Pruned => "Pruned",
+                SignalReliabilityStatus.DownWeighted => "Reduced",
+                SignalReliabilityStatus.Pruned => "Ignored",
                 SignalReliabilityStatus.Unavailable => "Off",
                 _ => StatusText
             };
         }
     }
-    public bool IsStatusOk => Score.Status == SignalReliabilityStatus.Active;
-    public bool IsStatusAccent => Score.Status == SignalReliabilityStatus.WarmingUp;
-    public bool IsStatusWarn => Score.Status == SignalReliabilityStatus.DownWeighted;
-    public bool IsStatusBad => Score.Status == SignalReliabilityStatus.Pruned;
-    public string ReasonText => Score.ReasonText;
+    public bool IsStatusOk => !Score.IsUnjudged && Score.Status == SignalReliabilityStatus.Active;
+    public bool IsStatusAccent => !Score.IsUnjudged && Score.Status == SignalReliabilityStatus.WarmingUp;
+    public bool IsStatusWarn => !Score.IsUnjudged && Score.Status == SignalReliabilityStatus.DownWeighted;
+    public bool IsStatusBad => !Score.IsUnjudged && Score.Status == SignalReliabilityStatus.Pruned;
+    public string ReasonText => string.IsNullOrWhiteSpace(Score.ReasonText)
+        ? string.Empty
+        : Score.ReasonText
+            .Replace("Overridden (TTL)", "Temporarily ignored", StringComparison.Ordinal)
+            .Replace(" (score ", " (", StringComparison.Ordinal);
 
     public string RowToolTipText
     {
@@ -156,8 +167,36 @@ public sealed class LearnedAdjustmentRowViewModel(LearnedAdjustment adjustment)
         LearnedAdjustmentKind.MediaPatience => "Media",
         LearnedAdjustmentKind.HibernateCaution => "Hibernate caution",
         LearnedAdjustmentKind.AppActivity => "Recognised app",
+        LearnedAdjustmentKind.WakelockAutoIgnore => "Ignored power lock",
         _ => adjustment.Kind.ToString()
     };
+}
+
+/// <summary>One timestamped plain-English entry in the "What Changed &amp; Why" feed.</summary>
+public sealed class LearningChangeRowViewModel(LearningChangeEvent evt)
+{
+    public string Id => evt.Id;
+    public string CategoryLabel => string.IsNullOrWhiteSpace(evt.CategoryLabel) ? "Habit update" : evt.CategoryLabel;
+    public string Title => evt.Title;
+    public string PlainReason => evt.PlainReason;
+    public string WhenText => FormatWhen(evt.AtUtc);
+    public string? ReversibleAdjustmentId => evt.ReversibleAdjustmentId;
+    public bool CanUndo => !string.IsNullOrWhiteSpace(evt.ReversibleAdjustmentId);
+    public string ActionLabel => evt.IsIgnoreAction ? "Ignore" : "Undo";
+    public string ActionToolTip => evt.IsIgnoreAction
+        ? "Stop recognizing this app automatically"
+        : "Put back how WakeGuard behaved before this change";
+
+    private static string FormatWhen(DateTimeOffset atUtc)
+    {
+        var local = atUtc.ToLocalTime();
+        var today = DateTimeOffset.Now.Date;
+        if (local.Date == today)
+            return $"Today {local:h:mm tt}";
+        if (local.Date == today.AddDays(-1))
+            return $"Yesterday {local:h:mm tt}";
+        return local.ToString("MMM d, h:mm tt");
+    }
 }
 
 public sealed class HeuristicMitigationRowViewModel : ObservableObject
@@ -194,7 +233,7 @@ public sealed class HeuristicMitigationRowViewModel : ObservableObject
             {
                 return $"Probe remaining: {KeepAwakeRuleEvaluator.FormatTimeSpanCompact(Record.ProbeEndsUtc.Value - now)}";
             }
-            return $"TTL remaining: {KeepAwakeRuleEvaluator.FormatTimeSpanCompact(Record.ExpiresUtc - now)} (repeats: {Record.RepeatCount})";
+            return $"Time remaining: {KeepAwakeRuleEvaluator.FormatTimeSpanCompact(Record.ExpiresUtc - now)} (seen {Record.RepeatCount}×)";
         }
     }
     public string EvidenceSummary => Record.EvidenceSummary;
@@ -297,7 +336,17 @@ public sealed partial class HeuristicViewModel : ObservableObject
     public ObservableCollection<HeuristicMitigationRowViewModel> ActiveMitigations { get; } = [];
     public ObservableCollection<GhostWakeIncident> RecentGhostWakes { get; } = [];
     public ObservableCollection<LearnedAdjustmentRowViewModel> LearnedFromYou { get; } = [];
+    public ObservableCollection<LearningChangeRowViewModel> LearningChanges { get; } = [];
+    public ObservableCollection<WaitTimeFactor> WaitTimeFactors { get; } = [];
     [ObservableProperty] private bool _hasLearnedFromYou;
+    [ObservableProperty] private bool _hasLearningChanges;
+    [ObservableProperty] private bool _hasNoLearningChanges = true;
+    [ObservableProperty] private string _narrativeYourActivityText = "Turn on Heuristic Auto-Sleep to see live plain-English explanations of what WakeGuard notices.";
+    [ObservableProperty] private string _narrativeBackgroundActivityText = "No background jobs are being tracked while another mode is active.";
+    [ObservableProperty] private string _narrativeYourRoutineText = "Your learned schedule will appear here once Heuristic Auto-Sleep is active.";
+    [ObservableProperty] private string _waitReceiptPlanText = "Select Heuristic Auto-Sleep to build a sleep plan.";
+    [ObservableProperty] private string _learningConfidencePlainText = "Still learning your habits";
+    [ObservableProperty] private string _learningConfidencePlainDetailText = "Refines automatically as you step away";
 
     [ObservableProperty] private SleepControlMode _currentMode;
     [ObservableProperty] private string _modeBannerTitle = "Heuristic Auto-Sleep — Inactive";
@@ -744,6 +793,12 @@ public sealed partial class HeuristicViewModel : ObservableObject
         {
             LearningConfidenceText = confidence.Label;
             LearningConfidenceDetailText = confidence.Detail;
+            LearningConfidencePlainText = string.IsNullOrWhiteSpace(confidence.PlainEnglishLabel)
+                ? (confidence.IsStillLearning ? $"Still learning ({confidence.LocalBreakCount} of {confidence.TargetBreakCount} breaks)" : $"Well calibrated ({confidence.LocalBreakCount} breaks learned)")
+                : confidence.PlainEnglishLabel;
+            LearningConfidencePlainDetailText = string.IsNullOrWhiteSpace(confidence.PlainEnglishDetail)
+                ? "Refines automatically as you step away"
+                : confidence.PlainEnglishDetail;
         }
 
         if (live.HeuristicEval is { } eval)
@@ -803,6 +858,35 @@ public sealed partial class HeuristicViewModel : ObservableObject
             HasRoutineStatusBanner = routineParts.Count > 0;
             RoutineStatusBannerText = string.Join(" · ", routineParts);
 
+            if (eval.Narrative is { } narrative)
+            {
+                NarrativeYourActivityText = narrative.YourActivity;
+                NarrativeBackgroundActivityText = narrative.BackgroundActivity;
+                NarrativeYourRoutineText = narrative.YourRoutine;
+            }
+            else
+            {
+                NarrativeYourActivityText = eval.PlainEnglishSummary;
+                NarrativeBackgroundActivityText = eval.HoldOrQuietReason;
+                NarrativeYourRoutineText = eval.RoutineWindowNote ?? "Using your starting wait times while WakeGuard learns your routine.";
+            }
+
+            if (eval.WaitReceipt is { } receipt)
+            {
+                CollectionSync.Sync(
+                    WaitTimeFactors, receipt.Factors,
+                    f => $"{f.Label}|{f.ValueText}|{f.PlainReason}",
+                    f => $"{f.Label}|{f.ValueText}|{f.PlainReason}",
+                    f => f,
+                    (_, _) => { });
+                WaitReceiptPlanText = receipt.ResultingPlanText;
+            }
+            else
+            {
+                WaitTimeFactors.Clear();
+                WaitReceiptPlanText = $"Sleep at {KeepAwakeRuleEvaluator.FormatTimeSpanCompact(eval.QuietTarget)}";
+            }
+
             // Update rows in place (not Clear + Add) so tooltips stay open across refreshes
             CollectionSync.Sync(
                 SignalRows, eval.Signals,
@@ -854,6 +938,11 @@ public sealed partial class HeuristicViewModel : ObservableObject
             RoutineStatusBannerText = string.Empty;
             HasActiveMitigations = false;
             HasRecentGhostWakes = false;
+            NarrativeYourActivityText = "Heuristic Auto-Sleep is paused while another mode is active.";
+            NarrativeBackgroundActivityText = "Background holds and power locks aren't judged right now.";
+            NarrativeYourRoutineText = "Your learned schedule is saved and ready whenever you switch back.";
+            WaitTimeFactors.Clear();
+            WaitReceiptPlanText = "Switch to Heuristic Auto-Sleep to see your live wait-time plan.";
         }
 
         // Lessons stay listed (and undoable) while Heuristic is paused
@@ -863,6 +952,14 @@ public sealed partial class HeuristicViewModel : ObservableObject
             a => new LearnedAdjustmentRowViewModel(a),
             (_, _) => { });
         HasLearnedFromYou = LearnedFromYou.Count > 0;
+
+        CollectionSync.Sync(
+            LearningChanges, _sleepControl.GetRecentLearningChanges(),
+            e => e.Id, r => r.Id,
+            e => new LearningChangeRowViewModel(e),
+            (_, _) => { });
+        HasLearningChanges = LearningChanges.Count > 0;
+        HasNoLearningChanges = LearningChanges.Count == 0;
 
         UpdateHibernateWarningBanner();
         OnPropertyChanged(nameof(HasAnySituationalBanner));

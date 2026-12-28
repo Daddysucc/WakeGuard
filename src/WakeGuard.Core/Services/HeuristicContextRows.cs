@@ -266,7 +266,7 @@ public sealed partial class HeuristicAutoSleepEvaluator
 
     private static HeuristicSignalScore ContextRow(
         string key, string name, string reading, string limit, bool holding, string notes, string description,
-        IReadOnlyList<string> details) =>
+        IReadOnlyList<string> details, bool isUnjudged = false) =>
         new(
             SignalKey: ContextRowPrefix + key,
             DisplayName: name,
@@ -279,7 +279,8 @@ public sealed partial class HeuristicAutoSleepEvaluator
             IsRelativeSurge: false,
             ReasonText: notes,
             Description: description,
-            DetailLines: details);
+            DetailLines: details,
+            IsUnjudged: isUnjudged);
 
     private static string Names(IEnumerable<string> apps)
     {
@@ -447,6 +448,7 @@ public sealed partial class HeuristicAutoSleepEvaluator
         // ---- Screen: presentation mode, other fullscreen apps, screen wakelocks
         var screen = new List<string>();
         var screenHolding = false;
+        var screenUnjudged = false;
         if (string.Equals(t.UserNotificationStateText, "PresentationMode", StringComparison.Ordinal))
         {
             var activePresenting = !t.IsSessionLocked;
@@ -459,7 +461,10 @@ public sealed partial class HeuristicAutoSleepEvaluator
         {
             var vs = VisualState();
             screen.Add($"{FriendlyAppName(fullscreen)}: fullscreen · {vs}");
-            screenHolding |= vs.StartsWith("keeps", StringComparison.Ordinal);
+            if (vs.StartsWith("keeps", StringComparison.Ordinal))
+                screenHolding = true;
+            else if (atPc)
+                screenUnjudged = true;
         }
         foreach (var dr in f.DisplayRequests)
         {
@@ -472,12 +477,16 @@ public sealed partial class HeuristicAutoSleepEvaluator
             else if (veto is not null)
             {
                 state = atPc ? "not judged while you're using the PC" : $"not judged while something else keeps the PC awake ({veto})";
-                screenHolding = true;
+                screenUnjudged = true;
             }
             else if (_perCallerDisplayQuietElapsed.TryGetValue(key, out var quiet) && quiet > TimeSpan.Zero)
             {
-                var cutoff = Math.Clamp(f.Config.StuckDisplayRequestThresholdMinutes, 15, 240);
-                state = $"idle for {quiet.TotalMinutes:F0} of {cutoff} min: the screen stays on, and it's judged stuck at {cutoff} min unless it does something";
+                var baseDispCutoff = Math.Clamp(f.Config.StuckDisplayRequestThresholdMinutes, 15, 240);
+                var wlDisp = _tracker.EvaluateWakelockScore(
+                    dr, key, WakelockRequestScope.DisplayOnly, quiet.TotalMinutes, baseDispCutoff, 0, quiet.TotalMinutes, f.NowUtc);
+                var effCutoff = Math.Max(1.0, wlDisp.EffectiveHorizonMinutes);
+                var trackDisp = _tracker.DescribeWakelockTrackRecordPlain(dr.CallerType, key, WakelockRequestScope.DisplayOnly, f.NowUtc);
+                state = $"idle for {quiet.TotalMinutes:F0} of {effCutoff:F0} min ({trackDisp}): the screen stays on until released or ignored";
                 screenHolding = true;
             }
             else
@@ -498,8 +507,9 @@ public sealed partial class HeuristicAutoSleepEvaluator
                 "Screen", "Screen", string.Join(", ", names.Distinct(StringComparer.OrdinalIgnoreCase).Take(2)) + (names.Count > 2 ? $" +{names.Count - 2}" : string.Empty),
                 $"Stuck after {visualCutoff}m idle", screenHolding,
                 screen[0] + (screen.Count > 1 ? $" (+{screen.Count - 1} more; hover for details)" : string.Empty),
-                "Things keeping the screen on: presentation mode, a fullscreen app, or an app asking Windows to keep the display on. They're respected while something is happening; left alone long enough, they're judged stuck.",
-                screen));
+                "Things keeping the screen on: presentation mode, a fullscreen app, or an app asking Windows to keep the display on. They're respected while something is happening; left alone long enough, they're ignored so your screen can turn off.",
+                screen,
+                isUnjudged: !screenHolding && screenUnjudged));
         }
 
         // ---- Game

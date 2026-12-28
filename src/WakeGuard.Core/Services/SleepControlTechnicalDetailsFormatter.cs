@@ -86,7 +86,8 @@ public static class SleepControlTechnicalDetailsFormatter
         bool hibernateAvailable = true,
         bool isModernStandbyS0ix = false,
         OutcomeWindowSummary? sevenDayOutcomes = null,
-        LearningConfidenceInfo? learningConfidence = null)
+        LearningConfidenceInfo? learningConfidence = null,
+        UnifiedAwayPosterior? unifiedPosterior = null)
     {
         var sb = new StringBuilder();
         sb.AppendLine($"Session Mode:       {settings.Mode}");
@@ -123,6 +124,33 @@ public static class SleepControlTechnicalDetailsFormatter
         sb.AppendLine($"Top Network App:    {(string.IsNullOrWhiteSpace(telemetry.TopNetworkProcessName) ? "None" : $"{telemetry.TopNetworkProcessName} ({telemetry.TopNetworkKBps:0} KB/s)")}");
         sb.AppendLine($"Top Disk App:       {(string.IsNullOrWhiteSpace(telemetry.TopDiskProcessName) ? "None" : $"{telemetry.TopDiskProcessName} ({telemetry.TopDiskKBps:0} KB/s)")}");
         sb.AppendLine($"Network Up / Down:  {telemetry.NetworkUploadKBps:0.#} / {telemetry.NetworkDownloadKBps:0.#} KB/s");
+        if (telemetry.ExternalRequests is { Count: > 0 } extReqs)
+        {
+            sb.AppendLine("Raw Power Requests:");
+            foreach (var r in extReqs)
+            {
+                sb.AppendLine($"  • [{r.CallerType.ToPowerCfgToken()}] {r.CallerName} | Flags={r.RequestFlags} | Key={r.CanonicalKey ?? "n/a"} | Reason={r.Reason ?? "none"}");
+            }
+        }
+        if (tracker.State.WakelockPosteriors.Count > 0)
+        {
+            sb.AppendLine("Bayesian Wakelock Posteriors:");
+            foreach (var kv in tracker.State.WakelockPosteriors.OrderBy(k => k.Key, StringComparer.OrdinalIgnoreCase).Take(25))
+            {
+                var wp = kv.Value;
+                var rawTrust = wp.Alpha / Math.Max(1e-6, wp.Alpha + wp.Beta);
+                var mappedTrust = wp.AutoIgnoreSuppressedByUndo ? Math.Max(0.60, rawTrust) : Math.Clamp((rawTrust - 0.15) / 0.70, 0.0, 1.0);
+                sb.AppendLine($"  • {kv.Key} | alpha={wp.Alpha:F2} beta={wp.Beta:F2} p_trust={mappedTrust:F2} | overrides={wp.UncorroboratedOverrideCount} regrets={wp.RegretCount} undoSuppressed={wp.AutoIgnoreSuppressedByUndo}");
+            }
+        }
+        if (unifiedPosterior is { } up)
+        {
+            sb.AppendLine($"Unified Posterior:  {up.Summary} | LocalEpisodes={up.LocalTimeEpisodes:F1} | Confidence={up.Confidence:P0} | AmbientAppDiscount={up.AmbientAppDiscount:F2}");
+        }
+        if (tracker.State.AdaptiveLambdaOffsetByDaypart is { Length: 4 } dpOffsets)
+        {
+            sb.AppendLine($"Lambda Dayparts:    00-06={dpOffsets[0]:+0.000;-0.000;0.000} | 06-12={dpOffsets[1]:+0.000;-0.000;0.000} | 12-18={dpOffsets[2]:+0.000;-0.000;0.000} | 18-24={dpOffsets[3]:+0.000;-0.000;0.000}");
+        }
         if (sevenDayOutcomes is not null)
         {
             sb.AppendLine($"7-Day Outcomes:     {sevenDayOutcomes.PrematureSleeps} premature sleeps ({sevenDayOutcomes.Sleeps} total) | {sevenDayOutcomes.AwakeWhileAwayMinutes:F0}m awake while away");
@@ -163,10 +191,16 @@ public static class SleepControlTechnicalDetailsFormatter
             sb.AppendLine("Signals & Learned Baselines:");
             foreach (var s in eval.Signals)
             {
-                var workSuffix = tracker.State.Signals.TryGetValue(s.SignalKey, out var rec) && rec.WorkSampleMinutes >= 15.0
-                    ? $" | WorkP50={rec.WorkP50:F1}, WorkP85={rec.WorkP85:F1}"
-                    : string.Empty;
-                sb.AppendLine($"  • {s.DisplayName,-13} | {s.Status,-12} | Wt={s.ReliabilityWeight:F2} | Score={s.ActivityScore:F2} | Now={s.CurrentReadingText} | {s.BaselineText} ({s.ReasonText}){workSuffix}");
+                var detailSuffix = string.Empty;
+                if (tracker.State.Signals.TryGetValue(s.SignalKey, out var rec))
+                {
+                    detailSuffix = $" | MAD={rec.MadSpread:F2}";
+                    if (rec.WorkSampleMinutes >= 15.0)
+                    {
+                        detailSuffix += $" | WorkP50={rec.WorkP50:F1}, WorkP85={rec.WorkP85:F1}";
+                    }
+                }
+                sb.AppendLine($"  • {s.DisplayName,-13} | {s.Status,-12} | Wt={s.ReliabilityWeight:F2} | Score={s.ActivityScore:F2} | Now={s.CurrentReadingText} | {s.BaselineText} ({s.ReasonText}){detailSuffix}");
             }
 
             if (eval.ActiveMitigations is { Count: > 0 } mits)
