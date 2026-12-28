@@ -456,7 +456,7 @@ public sealed partial class WindowsSystemPowerController : ISystemPowerControlle
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool ShutdownBlockReasonDestroy(IntPtr hWnd);
 
-    [LibraryImport("user32.dll", SetLastError = true)]
+    [LibraryImport("user32.dll", EntryPoint = "PostMessageW", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool PostMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
 

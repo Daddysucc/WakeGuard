@@ -113,6 +113,7 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
     private const double TopCpuMinMsPerSecond = 40.0;
     private static readonly TimeSpan LiveResourceInterval = TimeSpan.FromSeconds(3);
     private volatile bool _liveUiActive;
+    private volatile bool _preSleepStepUpActive;
     private DateTimeOffset _lastResourceSampleUtc = DateTimeOffset.MinValue;
     private long _lastResourceCompletedUtcTicks = DateTimeOffset.MinValue.Ticks;
     private double _cachedGpuPercent;
@@ -192,6 +193,13 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
     {
         get => _liveUiActive;
         set => _liveUiActive = value;
+    }
+
+    /// <summary>Whether WakeGuard is inside the pre-sleep step-up window and wants faster resource refresh even in tray.</summary>
+    public bool PreSleepStepUpActive
+    {
+        get => _preSleepStepUpActive;
+        set => _preSleepStepUpActive = value;
     }
 
     public void NotifySystemResumed()
@@ -316,15 +324,16 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
         if (pollSystemResources)
         {
             // Both counters are averages over the time since they were last read, so reading them less often loses only
-            // promptness: every 30 s, or every 3 s while a window shows them live
-            var resourceInterval = _liveUiActive ? LiveResourceInterval : ResourceInterval;
+            // promptness: every 30 s, or every 3 s while a window shows them live or sleep is imminent
+            var fastPoll = _liveUiActive || _preSleepStepUpActive;
+            var resourceInterval = fastPoll ? LiveResourceInterval : ResourceInterval;
             if (nowUtc - _lastResourceSampleUtc >= resourceInterval
                 && _resourceRefresher.TryStart(() => SampleSystemResources(nowUtc)))
             {
                 _lastResourceSampleUtc = nowUtc;
             }
             // CPU time used since the last reading, so a longer interval still covers all of it
-            if (cpu >= 8.0 && nowUtc - _lastTopCpuSampleUtc >= (_liveUiActive ? LiveTopCpuInterval : TopCpuInterval))
+            if (cpu >= 8.0 && nowUtc - _lastTopCpuSampleUtc >= (fastPoll ? LiveTopCpuInterval : TopCpuInterval))
             {
                 var previousSampleUtc = _lastTopCpuSampleUtc;
                 if (_topCpuRefresher.TryStart(() =>
@@ -353,7 +362,7 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
             if (totalNetKBps >= 100.0 || diskMBps >= 1.0)
             {
                 // Bytes moved since the last reading, so a longer interval still covers all of it
-                if (nowUtc - _lastTopIoSampleUtc >= (_liveUiActive ? LiveTopIoInterval : TopIoInterval)
+                if (nowUtc - _lastTopIoSampleUtc >= (fastPoll ? LiveTopIoInterval : TopIoInterval)
                     && _topIoRefresher.TryStart(() => _topIoSampler.Sample(nowUtc)))
                 {
                     _lastTopIoSampleUtc = nowUtc;
@@ -959,6 +968,18 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
                             && !s.IsSystemSounds
                             && s.ProcessId != 0
                             && !string.Equals(s.ProcessName, "System Sounds", StringComparison.OrdinalIgnoreCase))
+                .ToList();
+
+            var hasRealClientAudio = playing.Any(s =>
+                !string.Equals(s.ProcessName, "audiodg", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(s.ProcessName, "audiodg.exe", StringComparison.OrdinalIgnoreCase));
+            playing = playing
+                .Where(s =>
+                {
+                    var isAudiodg = string.Equals(s.ProcessName, "audiodg", StringComparison.OrdinalIgnoreCase)
+                                    || string.Equals(s.ProcessName, "audiodg.exe", StringComparison.OrdinalIgnoreCase);
+                    return !isAudiodg || (!hasRealClientAudio && s.PeakLevel >= 0.01f);
+                })
                 .ToList();
 
             if (playing.Count > 0)

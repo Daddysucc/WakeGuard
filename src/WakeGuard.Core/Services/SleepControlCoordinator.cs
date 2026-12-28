@@ -434,12 +434,13 @@ public sealed class SleepControlCoordinator : IDisposable
 
         if (Settings.Heuristic.EnableAdaptiveRoutineLearning)
         {
+            var isKnownSuspend = _lastSuspendUtc.HasValue;
             var gapStart = _lastSuspendUtc
                 ?? (_baselineTracker.State.LastSavedUtc != default ? _baselineTracker.State.LastSavedUtc : DateTimeOffset.MinValue);
             _lastSuspendUtc = null;
             if (gapStart != DateTimeOffset.MinValue)
             {
-                var resumeGapMinutes = _baselineTracker.ObserveOfflineOrSleepGap(gapStart, now);
+                var resumeGapMinutes = _baselineTracker.ObserveOfflineOrSleepGap(gapStart, now, isKnownSystemSuspend: isKnownSuspend);
                 if (resumeGapMinutes > 0)
                 {
                     try

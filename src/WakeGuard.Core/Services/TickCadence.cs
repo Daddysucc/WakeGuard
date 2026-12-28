@@ -34,6 +34,23 @@ public static class TickCadence
     public static readonly TimeSpan WakelockScanWhileViolation = TimeSpan.FromSeconds(15);
 
     public static readonly TimeSpan PreSleepStepUpWindow = TimeSpan.FromSeconds(15);
+    public static readonly TimeSpan ResourceStepUpWindow = TimeSpan.FromSeconds(30);
+
+    /// <summary>True when sleep is imminent so GPU/Disk/I/O counters should refresh at live cadence even while hidden in tray.</summary>
+    public static bool ShouldStepUp(SleepControlLiveState? state)
+    {
+        if (state?.HeuristicEval is { } h
+            && (h.Phase == HeuristicPhase.PreSleepCountdown
+                || (h.SleepRemaining is { } sr && sr <= ResourceStepUpWindow)))
+        {
+            return true;
+        }
+        if (state?.AutoSleepEval is { SleepRemaining: { } asr } && asr <= ResourceStepUpWindow)
+        {
+            return true;
+        }
+        return state?.KeepAwakeEval is { RemainingTimer: { } kr } && kr <= ResourceStepUpWindow;
+    }
 
     public static TimeSpan WakelockScanInterval(
         TimeSpan inputIdle,

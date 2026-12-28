@@ -18,7 +18,9 @@ internal sealed class WindowsSystemHoldProvider : ISystemHoldProvider
     private static readonly TimeSpan MinSampleInterval = TimeSpan.FromSeconds(10);
     private const int BytesWrittenOffsetInDiskPerformance = 8;
     private const double MinRemovableWriteKBps = 64.0;
-    private const double InstallerMinCpuPercentOfMachine = 1.5;
+    private const double ExplorerCopyMinIoKBps = 64.0;
+    private static readonly TimeSpan ExplorerCopyIoGrace = TimeSpan.FromSeconds(45);
+    private const int DwmwaCloaked = 14;
     private const double InstallerMinIoKBps = 256.0;
 
     private static readonly HashSet<string> InstallerProcessNames = new(StringComparer.OrdinalIgnoreCase)
@@ -34,6 +36,9 @@ internal sealed class WindowsSystemHoldProvider : ISystemHoldProvider
     private readonly Dictionary<string, (long BytesWritten, DateTimeOffset TimestampUtc)> _prevRemovableWrites = new(StringComparer.OrdinalIgnoreCase);
     private IReadOnlyDictionary<int, ProcessCounters> _prevInstallerSnapshot = new Dictionary<int, ProcessCounters>();
     private DateTimeOffset _prevInstallerUtc = DateTimeOffset.MinValue;
+    private ulong _prevExplorerReadWriteBytes;
+    private DateTimeOffset _prevExplorerUtc = DateTimeOffset.MinValue;
+    private DateTimeOffset _lastActiveExplorerCopyIoUtc = DateTimeOffset.MinValue;
     private DateTimeOffset _lastSampleUtc = DateTimeOffset.MinValue;
     private SafeIoHoldSnapshot _cachedSnapshot = SafeIoHoldSnapshot.Empty;
 
@@ -51,7 +56,7 @@ internal sealed class WindowsSystemHoldProvider : ISystemHoldProvider
             var (remWrite, remLabel) = SampleRemovableDriveWrite(nowUtc);
             var (inbound, inboundLabel) = SampleInboundSmbOrMediaServer(nowUtc);
             var (printActive, printCount) = SamplePrintSpoolerJobs();
-            var explorerCopy = SampleExplorerCopyDialog();
+            var explorerCopy = SampleExplorerCopyDialog(nowUtc);
             var (installerActive, installerName) = SampleActiveInstallerOrUpdate(nowUtc);
 
             _cachedSnapshot = new SafeIoHoldSnapshot(
@@ -234,16 +239,95 @@ internal sealed class WindowsSystemHoldProvider : ISystemHoldProvider
         }
     }
 
-    private static bool SampleExplorerCopyDialog()
+    internal static bool HasActiveExplorerCopyFromSignals(
+        bool hasVisibleUncloakedDialog,
+        double explorerIoKBps,
+        DateTimeOffset nowUtc,
+        ref DateTimeOffset lastActiveIoUtc)
+    {
+        if (!hasVisibleUncloakedDialog)
+        {
+            lastActiveIoUtc = DateTimeOffset.MinValue;
+            return false;
+        }
+
+        if (explorerIoKBps >= ExplorerCopyMinIoKBps)
+        {
+            lastActiveIoUtc = nowUtc;
+            return true;
+        }
+
+        if (lastActiveIoUtc != DateTimeOffset.MinValue
+            && nowUtc >= lastActiveIoUtc
+            && nowUtc - lastActiveIoUtc <= ExplorerCopyIoGrace)
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool HasVisibleUncloakedOperationStatusWindow()
+    {
+        var hwnd = IntPtr.Zero;
+        while ((hwnd = FindWindowExW(IntPtr.Zero, hwnd, "OperationStatusWindow", null)) != IntPtr.Zero)
+        {
+            if (!IsWindowVisible(hwnd) || IsIconic(hwnd))
+            {
+                continue;
+            }
+
+            if (DwmGetWindowAttribute(hwnd, DwmwaCloaked, out int cloaked, sizeof(int)) == 0 && cloaked != 0)
+            {
+                continue;
+            }
+
+            return true;
+        }
+
+        return false;
+    }
+
+    private bool SampleExplorerCopyDialog(DateTimeOffset nowUtc)
     {
         try
         {
-            return FindWindowExW(IntPtr.Zero, IntPtr.Zero, "OperationStatusWindow", null) != IntPtr.Zero;
+            var hasDialog = HasVisibleUncloakedOperationStatusWindow();
+            var explorerIoKBps = SampleExplorerReadWriteKBps(nowUtc);
+            return HasActiveExplorerCopyFromSignals(hasDialog, explorerIoKBps, nowUtc, ref _lastActiveExplorerCopyIoUtc);
         }
         catch
         {
             return false;
         }
+    }
+
+    private double SampleExplorerReadWriteKBps(DateTimeOffset nowUtc)
+    {
+        if (!ProcessSnapshot.TryReadCached(nowUtc, out var current, out _))
+        {
+            return 0.0;
+        }
+
+        ulong totalBytes = 0;
+        foreach (var proc in current.Values)
+        {
+            if (string.Equals(proc.Name, "explorer", StringComparison.OrdinalIgnoreCase))
+            {
+                totalBytes += proc.ReadWrite;
+            }
+        }
+
+        double ioKBps = 0.0;
+        var elapsedSec = _prevExplorerUtc == DateTimeOffset.MinValue ? 0.0 : (nowUtc - _prevExplorerUtc).TotalSeconds;
+        if (elapsedSec is >= 0.5 and <= 120.0 && totalBytes >= _prevExplorerReadWriteBytes)
+        {
+            ioKBps = (totalBytes - _prevExplorerReadWriteBytes) / 1024.0 / elapsedSec;
+        }
+
+        _prevExplorerReadWriteBytes = totalBytes;
+        _prevExplorerUtc = nowUtc;
+        return ioKBps;
     }
 
     private (bool Active, string? ProcessName) SampleActiveInstallerOrUpdate(DateTimeOffset nowUtc)
@@ -261,6 +345,7 @@ internal sealed class WindowsSystemHoldProvider : ISystemHoldProvider
             if (elapsedSec is >= 0.5 and <= 120.0)
             {
                 var totalCores = Math.Max(1, Environment.ProcessorCount);
+                var minCpuPct = Math.Clamp(24.0 / totalCores, 0.5, 6.0);
                 foreach (var (pid, cur) in current)
                 {
                     if (!InstallerProcessNames.Contains(cur.Name)
@@ -277,7 +362,7 @@ internal sealed class WindowsSystemHoldProvider : ISystemHoldProvider
                         ? (cur.ReadWrite - prev.ReadWrite) / 1024.0 / elapsedSec
                         : 0.0;
 
-                    if (cpuPct >= InstallerMinCpuPercentOfMachine || ioKBps >= InstallerMinIoKBps)
+                    if (cpuPct >= minCpuPct || ioKBps >= InstallerMinIoKBps)
                     {
                         activeInstaller = cur.Name;
                         break;
@@ -376,4 +461,13 @@ internal sealed class WindowsSystemHoldProvider : ISystemHoldProvider
         IntPtr hwndChildAfter,
         string? lpszClass,
         string? lpszWindow);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsIconic(IntPtr hWnd);
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
 }

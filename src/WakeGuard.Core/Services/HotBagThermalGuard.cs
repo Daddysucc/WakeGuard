@@ -24,6 +24,8 @@ public sealed class HotBagThermalGuard
     public const double MinWarmTemperatureCelsius = 55.0;
     public const double CriticalTemperatureCelsius = 75.0;
     public const double CriticalMinRiseCelsius = 2.0;
+    public const double SustainedAbsoluteCeilingCelsius = 80.0;
+    public static readonly TimeSpan SustainedCeilingDuration = TimeSpan.FromSeconds(60);
 
     private readonly Queue<(DateTimeOffset AtUtc, int BatteryPercent)> _batterySamples = new();
     private readonly Queue<(DateTimeOffset AtUtc, double ThermalCelsius)> _thermalSamples = new();
@@ -135,6 +137,35 @@ public sealed class HotBagThermalGuard
                     drain,
                     rise,
                     t);
+            }
+        }
+
+        if (currentThermal is >= SustainedAbsoluteCeilingCelsius && combinedInputIdle >= SustainedCeilingDuration)
+        {
+            var hasSpan = false;
+            var allAboveCeiling = true;
+            var ceilingStart = nowUtc - SustainedCeilingDuration;
+            foreach (var (atUtc, sampleT) in _thermalSamples)
+            {
+                if (nowUtc - atUtc >= SustainedCeilingDuration)
+                {
+                    hasSpan = true;
+                }
+                if (atUtc >= ceilingStart && sampleT < SustainedAbsoluteCeilingCelsius)
+                {
+                    allAboveCeiling = false;
+                    break;
+                }
+            }
+
+            if (hasSpan && allAboveCeiling)
+            {
+                return new HotBagAssessment(
+                    true,
+                    $"Lid-closed thermal emergency: temperature sustained at {currentThermal.Value:0.#}°C while idle on battery",
+                    drain,
+                    thermalRise ?? 0.0,
+                    currentThermal);
             }
         }
 

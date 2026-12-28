@@ -213,7 +213,7 @@ public sealed partial class HeuristicAutoSleepEvaluator
         else if (t.RequestOwnerActivity is { } owners && owners.TryGetValue(GetCallerKey(r), out var own))
         {
             if (own.IoKBps >= OwnerBusyIoKBps) found.Add($"reading or writing data ({KeepAwakeRuleEvaluator.FormatThroughput(own.IoKBps)})");
-            else if (own.CpuPercent >= OwnerBusyCpuPercent) found.Add($"busy ({own.CpuPercent:0.#}% CPU)");
+            else if (own.CpuPercent >= GetOwnerBusyCpuThreshold()) found.Add($"busy ({own.CpuPercent:0.#}% CPU)");
         }
         else if (t.CpuUsagePercent >= 10.0 && Same(t.TopCpuProcessName))
         {

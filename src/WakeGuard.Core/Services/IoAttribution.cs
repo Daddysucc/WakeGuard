@@ -51,9 +51,26 @@ public sealed class IoAttribution
     /// <summary>Samples in a row an app must beat the disk before it's excluded (one could be a write-cache burst).</summary>
     public const int StrikesToExclude = 2;
 
+    private readonly struct PidProcessKey(int pid, string name) : IEquatable<PidProcessKey>
+    {
+        public int Pid { get; } = pid;
+        public string Name { get; } = name ?? string.Empty;
+
+        public bool Equals(PidProcessKey other) =>
+            Pid == other.Pid && string.Equals(Name, other.Name, StringComparison.OrdinalIgnoreCase);
+
+        public override bool Equals(object? obj) => obj is PidProcessKey other && Equals(other);
+
+        public override int GetHashCode() =>
+            HashCode.Combine(Pid, StringComparer.OrdinalIgnoreCase.GetHashCode(Name));
+    }
+
+    private const int MaxMissedPassesBeforeEvict = 12;
+
     private readonly object _gate = new();
-    private readonly Dictionary<string, int> _strikes = new(StringComparer.OrdinalIgnoreCase);
-    private readonly HashSet<string> _notDisk = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<PidProcessKey, int> _strikes = new();
+    private readonly HashSet<PidProcessKey> _notDisk = new();
+    private readonly Dictionary<PidProcessKey, int> _missedPasses = new();
 
     /// <summary>Apps seen moving more data than the disk could have, so their reads and writes aren't disk I/O.</summary>
     public IReadOnlyCollection<string> NotDiskApps
@@ -62,7 +79,7 @@ public sealed class IoAttribution
         {
             lock (_gate)
             {
-                return _notDisk.ToArray();
+                return _notDisk.Select(k => k.Name).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
             }
         }
     }
@@ -71,7 +88,15 @@ public sealed class IoAttribution
     {
         lock (_gate)
         {
-            return _notDisk.Contains(name);
+            return _notDisk.Any(k => string.Equals(k.Name, name, StringComparison.OrdinalIgnoreCase));
+        }
+    }
+
+    public bool IsNotDisk(int pid, string name)
+    {
+        lock (_gate)
+        {
+            return _notDisk.Contains(new PidProcessKey(pid, name));
         }
     }
 
@@ -83,30 +108,64 @@ public sealed class IoAttribution
     {
         lock (_gate)
         {
+            if (samples.Count > 0)
+            {
+                var seen = new HashSet<PidProcessKey>();
+                foreach (var s in samples)
+                {
+                    var key = new PidProcessKey(s.Pid, s.Name);
+                    seen.Add(key);
+                    _missedPasses.Remove(key);
+                }
+
+                var tracked = new HashSet<PidProcessKey>(_strikes.Keys);
+                tracked.UnionWith(_notDisk);
+                foreach (var key in tracked)
+                {
+                    if (seen.Contains(key))
+                    {
+                        continue;
+                    }
+
+                    var missed = _missedPasses.GetValueOrDefault(key) + 1;
+                    if (missed > MaxMissedPassesBeforeEvict)
+                    {
+                        _missedPasses.Remove(key);
+                        _strikes.Remove(key);
+                        _notDisk.Remove(key);
+                    }
+                    else
+                    {
+                        _missedPasses[key] = missed;
+                    }
+                }
+            }
+
             foreach (var s in samples)
             {
-                if (s.ReadWriteKBps < ImpossibleMinKBps || _notDisk.Contains(s.Name))
+                var key = new PidProcessKey(s.Pid, s.Name);
+                if (s.ReadWriteKBps < ImpossibleMinKBps || _notDisk.Contains(key))
                 {
                     continue;
                 }
 
                 if (s.ReadWriteKBps > Math.Max(0.0, diskKBps) * ImpossibleRatio + ImpossibleSlackKBps)
                 {
-                    var strikes = _strikes.GetValueOrDefault(s.Name) + 1;
+                    var strikes = _strikes.GetValueOrDefault(key) + 1;
                     if (strikes >= StrikesToExclude)
                     {
-                        _strikes.Remove(s.Name);
-                        _notDisk.Add(s.Name);
+                        _strikes.Remove(key);
+                        _notDisk.Add(key);
                     }
                     else
                     {
-                        _strikes[s.Name] = strikes;
+                        _strikes[key] = strikes;
                     }
                 }
                 else
                 {
                     // A busy sample the disk could account for: any earlier strike was a burst, not a pattern
-                    _strikes.Remove(s.Name);
+                    _strikes.Remove(key);
                 }
             }
 
@@ -114,6 +173,7 @@ public sealed class IoAttribution
             double netKBps = 0, diskTopKBps = 0;
             foreach (var s in samples)
             {
+                var key = new PidProcessKey(s.Pid, s.Name);
                 if (s.HasNetworkConnection)
                 {
                     var total = s.ReadWriteKBps + s.OtherKBps;
@@ -124,7 +184,7 @@ public sealed class IoAttribution
                     }
                 }
 
-                if (!_notDisk.Contains(s.Name) && s.ReadWriteKBps > diskTopKBps)
+                if (!_notDisk.Contains(key) && s.ReadWriteKBps > diskTopKBps)
                 {
                     diskTopKBps = s.ReadWriteKBps;
                     diskName = s.Name;
@@ -150,6 +210,6 @@ public sealed class IoAttribution
         {
             return s.ReadWriteKBps + s.OtherKBps;
         }
-        return IsNotDisk(s.Name) ? 0.0 : s.ReadWriteKBps;
+        return IsNotDisk(s.Pid, s.Name) ? 0.0 : s.ReadWriteKBps;
     }
 }

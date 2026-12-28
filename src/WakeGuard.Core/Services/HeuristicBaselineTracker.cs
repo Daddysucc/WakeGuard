@@ -1,3 +1,4 @@
+using System.Numerics;
 using System.Text.Json.Serialization;
 using WakeGuard.Core.Models;
 
@@ -206,6 +207,8 @@ public sealed class PendingAwayEpisode
     public bool WasLocked { get; set; }
     public bool StartedInGame { get; set; }
     public bool HadMedia { get; set; }
+    public double ObservedAwayMinutes { get; set; }
+    public double MediaAwayMinutes { get; set; }
     /// <summary>A call or remote session ran during the absence: the user may have been there without input.</summary>
     public bool HadPresenceHold { get; set; }
 
@@ -218,11 +221,26 @@ public sealed class PendingAwayEpisode
     /// <summary>2-state departure transition tag (`MidTask` vs `CleanExit`).</summary>
     public DepartureTransitionKind DepartureTransition { get; set; } = DepartureTransitionKind.MidTask;
 
+    public bool HasDominantMedia =>
+        ObservedAwayMinutes > 0.0
+            ? (MediaAwayMinutes / ObservedAwayMinutes >= 0.50 || MediaAwayMinutes >= 15.0)
+            : HadMedia;
+
     public AwayContext Context => StartedInGame
         ? AwayContext.GameOpen
-        : HadMedia
+        : HasDominantMedia
             ? AwayContext.Media
             : WasLocked ? AwayContext.Locked : AwayContext.Normal;
+}
+
+/// <summary>Tracks per-process presence across hours and burst durations to separate always-resident daemons from true batch jobs.</summary>
+public sealed class BackgroundProcessDutyRecord
+{
+    public int ObservedHoursMask { get; set; }
+    public double QuietPresenceMinutes { get; set; }
+    public int ShortBurstCount { get; set; }
+    public int SustainedBatchCount { get; set; }
+    public DateTimeOffset LastUpdatedUtc { get; set; }
 }
 
 /// <summary>When an app started working while you were away (recent starts only), to spot jobs that recur.</summary>
@@ -471,6 +489,9 @@ public sealed class HeuristicBaselineState
     /// <summary>Starts of background work per app, to recognise daily / weekly / monthly jobs.</summary>
     public Dictionary<string, RecurringJobRecord> RecurringJobs { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>Per-process duty-cycle profiles distinguishing always-resident tray/OS daemons from true batch jobs.</summary>
+    public Dictionary<string, BackgroundProcessDutyRecord> ProcessDutyProfiles { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
     /// <summary>Apps recognised from behaviour as games, video players, remote streaming hosts, or creative apps.</summary>
     public Dictionary<string, LearnedAppKindRecord> LearnedAppKinds { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
@@ -565,6 +586,7 @@ public sealed class HeuristicBaselineState
         {
             rec.StartsUtc ??= [];
         }
+        ProcessDutyProfiles = EnsureIgnoreCaseDictionary(ProcessDutyProfiles);
         LearnedAdjustments ??= [];
         LearnedAdjustments.RemoveAll(a => a is null);
         RecentDailyOutcomes ??= [];
@@ -974,7 +996,6 @@ public sealed class HeuristicBaselineTracker
         BaselinePowerContext power = BaselinePowerContext.Ac,
         PhysicalDisplayContext display = PhysicalDisplayContext.ExternalMonitorConnected)
     {
-        _ = quietFloorMarginMultiplier;
         if (!BoundsByKey.TryGetValue(signalKey, out var bounds))
         {
             return;
@@ -990,13 +1011,15 @@ public sealed class HeuristicBaselineTracker
         var dt = Math.Clamp(elapsedMinutes, 0.001, 5.0);
         var nominal = bounds.NominalWeight;
 
-        var effectiveThreshold = ComputeEffectiveThreshold(signalKey, IntrinsicQuietLearningMargin, power, display);
+        var effectiveMargin = quietFloorMarginMultiplier > 1.0 ? quietFloorMarginMultiplier : IntrinsicQuietLearningMargin;
+        var effectiveThreshold = ComputeEffectiveThreshold(signalKey, effectiveMargin, power, display);
         var effectiveEdge = GetEffectiveEdge(signalKey, power, display);
         var calmCeiling = Math.Max(effectiveEdge * 1.1, effectiveThreshold * 0.72);
         // Early on the floor may still sit below this PC's true idle level, so readings a little above the threshold
-        // are still learned from (and not counted as noise). That allowance fades smoothly as confidence grows.
-        var confidence = LearningConfidence(rec.QuietSampleMinutes);
-        var tolerance = EarlyLearningTolerance * (1.0 - confidence);
+        // are still learned from (and not counted as noise). That allowance fades over the first 10 quiet minutes so
+        // chatter strong enough to hold the PC awake can never sit unpruned inside the calm band.
+        var earlyConfidence = Math.Clamp(rec.QuietSampleMinutes / 10.0, 0.0, 1.0);
+        var tolerance = EarlyLearningTolerance * (1.0 - earlyConfidence);
         var learnCeiling = Math.Max(effectiveThreshold, Math.Min(bounds.MaxP50, effectiveThreshold * (1.0 + tolerance)));
         var isWithinCalmLearnBand = rawValue <= learnCeiling;
 
@@ -1021,13 +1044,12 @@ public sealed class HeuristicBaselineTracker
                 bounds.MinP50,
                 bounds.MaxP50);
 
-            // Stochastic 85th percentile step with minimum floor-to-edge deadband enforced
-            var residualP85 = winsorized >= rec.UpperP85
-                ? 0.85 * Math.Min(winsorized - rec.UpperP85, maxWinsorized)
-                : -0.15 * (rec.UpperP85 - winsorized);
+            // True 85th-percentile pinball/Robbins-Monro sign step (scale-invariant, not asymmetric squared expectile)
+            var quantileStepScale = Math.Max(rec.MadSpread * 2.5, bounds.MinFloorToEdgeDeadband);
+            var signP85 = winsorized > rec.UpperP85 ? 0.85 : winsorized < rec.UpperP85 ? -0.15 : 0.0;
             var minEdge = Math.Max(bounds.MinP85, rec.MedianP50 + bounds.MinFloorToEdgeDeadband);
             rec.UpperP85 = Math.Clamp(
-                rec.UpperP85 + alpha * 1.3 * residualP85,
+                rec.UpperP85 + alpha * quantileStepScale * signP85,
                 minEdge,
                 bounds.MaxP85);
 
@@ -1146,10 +1168,9 @@ public sealed class HeuristicBaselineTracker
                 : 1.0 - Math.Exp(-dt / 360.0);
 
             rec.WorkP50 = Math.Clamp(rec.WorkP50 + alpha * (capped - rec.WorkP50), effectiveEdge, bounds.MaxWorkSample);
-            var residual85 = capped >= rec.WorkP85
-                ? 0.85 * (capped - rec.WorkP85)
-                : -0.15 * (rec.WorkP85 - capped);
-            rec.WorkP85 = Math.Clamp(rec.WorkP85 + alpha * 1.3 * residual85, rec.WorkP50, bounds.MaxWorkSample);
+            var workSpread = Math.Max(Math.Abs(rec.WorkP85 - rec.WorkP50), bounds.MinFloorToEdgeDeadband);
+            var signWork85 = capped > rec.WorkP85 ? 0.85 : capped < rec.WorkP85 ? -0.15 : 0.0;
+            rec.WorkP85 = Math.Clamp(rec.WorkP85 + alpha * workSpread * signWork85, rec.WorkP50, bounds.MaxWorkSample);
         }
 
         rec.LastUpdatedUtc = nowUtc;
@@ -1477,10 +1498,11 @@ public sealed class HeuristicBaselineTracker
         _state.LastSavedUtc = nowUtc;
     }
 
-    public double ObserveOfflineOrSleepGap(DateTimeOffset gapStartUtc, DateTimeOffset gapEndUtc)
+    public double ObserveOfflineOrSleepGap(DateTimeOffset gapStartUtc, DateTimeOffset gapEndUtc, bool isKnownSystemSuspend = false)
     {
         var gap = gapEndUtc - gapStartUtc;
-        if (gap < TimeSpan.FromMinutes(15) || gap > TimeSpan.FromHours(18))
+        var maxGap = isKnownSystemSuspend ? TimeSpan.FromHours(96) : TimeSpan.FromHours(18);
+        if (gap < TimeSpan.FromMinutes(15) || gap > maxGap)
         {
             return 0.0;
         }
@@ -1561,12 +1583,6 @@ public sealed class HeuristicBaselineTracker
 
     public void RecordRoutineCancelOrDelay(DateTimeOffset nowUtc, double weight = 1.0) =>
         AddRoutineCancelWeight(nowUtc, Math.Clamp(weight, 0.0, 1.0));
-
-    /// <summary>
-    /// A premature display-off is a weaker sign than a cancelled sleep (you were reading or watching, maybe briefly),
-    /// so it weighs less: two in the same hour (within the ~2-week memory) make that hour a learned active one.
-    /// </summary>
-    public void RecordRoutineDisplayRegret(DateTimeOffset nowUtc) => AddRoutineCancelWeight(nowUtc, 0.75);
 
     private void AddRoutineCancelWeight(DateTimeOffset nowUtc, double weight)
     {
@@ -1943,18 +1959,21 @@ public sealed class HeuristicBaselineTracker
         var pending = _state.PendingAway;
 
         // Evaluation stopped for a while (another mode was active) and you used the PC meanwhile: that absence is
-        // unknowable, so drop it rather than record a fake long one. After a sleep, the returning input comes at the end.
+        // unknowable, so drop it rather than record a fake long one. Keep overnight gaps alive across minor wake/resume delays.
+        var wasLongGap = pending is not null && nowUtc - pending.LastSeenUtc > TimeSpan.FromMinutes(3);
         if (pending is not null
-            && nowUtc - pending.LastSeenUtc > TimeSpan.FromMinutes(3)
+            && nowUtc - pending.LastSeenUtc > TimeSpan.FromMinutes(15)
             && lastInputUtc > pending.LastSeenUtc + TimeSpan.FromSeconds(30)
-            && lastInputUtc < nowUtc - TimeSpan.FromSeconds(30))
+            && lastInputUtc < nowUtc - TimeSpan.FromMinutes(10))
         {
             _state.PendingAway = pending = null;
+            wasLongGap = false;
         }
 
         if (pending is not null)
         {
-            var returned = inputIdle < TimeSpan.FromMinutes(1)
+            var returnIdleThreshold = wasLongGap ? TimeSpan.FromMinutes(5) : TimeSpan.FromMinutes(1);
+            var returned = inputIdle < returnIdleThreshold
                 && lastInputUtc > pending.StartUtc
                 && (ignoreInputBeforeUtc is null || lastInputUtc >= ignoreInputBeforeUtc.Value);
             if (returned)
@@ -1982,8 +2001,16 @@ public sealed class HeuristicBaselineTracker
 
             if (inputIdle >= TimeSpan.FromMinutes(1))
             {
+                var stepMin = nowUtc > pending.LastSeenUtc
+                    ? Math.Clamp((nowUtc - pending.LastSeenUtc).TotalMinutes, 0.0, 5.0)
+                    : 0.0;
+                pending.ObservedAwayMinutes += stepMin;
+                if (isMediaPlaying)
+                {
+                    pending.MediaAwayMinutes += stepMin;
+                }
                 pending.WasLocked |= isLocked;
-                pending.HadMedia |= isMediaPlaying;
+                pending.HadMedia = pending.HasDominantMedia;
                 pending.HadPresenceHold |= presenceHold;
                 if (departureTransition == DepartureTransitionKind.CleanExit
                     && nowUtc - pending.StartUtc <= AwayStartIdle + TimeSpan.FromSeconds(60))
@@ -2004,6 +2031,8 @@ public sealed class HeuristicBaselineTracker
                 WasLocked = isLocked,
                 StartedInGame = isGameOpen,
                 HadMedia = isMediaPlaying,
+                ObservedAwayMinutes = 0.0,
+                MediaAwayMinutes = 0.0,
                 HadPresenceHold = presenceHold,
                 ForegroundApp = AppKey(foregroundApp) is { Length: > 0 } fg && !IsSelfProcess(fg) ? fg : null,
                 StartedActivities = activities,
@@ -2085,7 +2114,8 @@ public sealed class HeuristicBaselineTracker
         }
         var dist = snap.Distribution;
 
-        var key = away.Context.ToString();
+        var dayPart = Math.Clamp(startLocal.Hour, 0, 23) / 6;
+        var key = $"{away.Context}:{dayPart}";
         if (!_state.AwayCalibration.TryGetValue(key, out var recent))
         {
             _state.AwayCalibration[key] = recent = [];
@@ -2106,20 +2136,46 @@ public sealed class HeuristicBaselineTracker
             return;
         }
 
+        var startHour = dayPart * 6;
+        var endHour = startHour + 6;
+        var nb = AwayBuckets.Count;
         foreach (var routine in _state.AllRoutines())
         {
             var counts = routine.AwayCountsFor(away.Context);
-            for (var i = 0; i < counts.Length; i++)
+            for (var hr = startHour; hr < endHour; hr++)
             {
-                counts[i] *= RelearnKeep;
+                var offset = hr * nb;
+                for (var b = 0; b < nb && offset + b < counts.Length; b++)
+                {
+                    counts[offset + b] *= RelearnKeep;
+                }
+            }
+        }
+
+        var activityKeep = 0.5 + 0.5 * RelearnKeep;
+        foreach (var flag in ActivityFlagsHelper.EnumerateActiveFlags(away.Activities))
+        {
+            if (_state.ActivityAwayHabits.TryGetValue(FlagKey(flag), out var actRec) && actRec.AwayCounts is not null)
+            {
+                for (var b = 0; b < actRec.AwayCounts.Length; b++)
+                {
+                    actRec.AwayCounts[b] *= activityKeep;
+                }
             }
         }
         recent.Clear();
 
         var direction = skew > 0 ? "longer" : "shorter";
         var what = DescribeContext(away.Context);
-        _state.AwayRelearned[key] = $"{nowUtc.ToLocalTime():ddd d MMM}: {what} ran {direction} than learned";
-        _pendingAdaptationNotes.Add($"Your {what} have been running {direction} than learned lately; re-learning them from recent breaks.");
+        var partLabel = dayPart switch
+        {
+            0 => "overnight",
+            1 => "mornings",
+            2 => "afternoons",
+            _ => "evenings"
+        };
+        _state.AwayRelearned[key] = $"{nowUtc.ToLocalTime():ddd d MMM}: {what} ({partLabel}) ran {direction} than learned";
+        _pendingAdaptationNotes.Add($"Your {what} ({partLabel}) have been running {direction} than learned lately; re-learning them from recent breaks.");
     }
 
     private (HourlyUsageProfile Profile, double Trust, string Label)[] AwayLayers(DayOfWeek day)
@@ -2333,11 +2389,113 @@ public sealed class HeuristicBaselineTracker
     private static readonly TimeSpan JobHistory = TimeSpan.FromDays(120);
     private const int MaxJobStarts = 60;
 
+    /// <summary>Records presence across local hours and short vs. sustained burst counts to separate resident daemons from batch jobs.</summary>
+    public void ObserveProcessDuty(
+        string? app,
+        DateTimeOffset nowUtc,
+        double quietPresenceMinutes = 0.0,
+        bool completedShortBurst = false,
+        bool completedSustainedBatch = false)
+    {
+        var key = AppKey(app);
+        if (key.Length == 0 || IsSelfProcess(key))
+        {
+            return;
+        }
+
+        _state.EnsureRoutinesNormalized();
+        if (!_state.ProcessDutyProfiles.TryGetValue(key, out var rec))
+        {
+            _state.ProcessDutyProfiles[key] = rec = new BackgroundProcessDutyRecord();
+        }
+
+        var hour = Math.Clamp(nowUtc.ToLocalTime().Hour, 0, 23);
+        rec.ObservedHoursMask |= 1 << hour;
+        if (quietPresenceMinutes > 0.0 && double.IsFinite(quietPresenceMinutes))
+        {
+            rec.QuietPresenceMinutes += quietPresenceMinutes;
+        }
+        if (completedShortBurst)
+        {
+            rec.ShortBurstCount++;
+        }
+        if (completedSustainedBatch)
+        {
+            rec.SustainedBatchCount++;
+        }
+        rec.LastUpdatedUtc = nowUtc;
+    }
+
+    /// <summary>True when a process behaves like an always-resident OS/tray daemon rather than a real batch job.</summary>
+    public bool IsAlwaysResidentDaemon(string? app, DateTimeOffset? nowUtc = null)
+    {
+        var key = AppKey(app);
+        if (key.Length == 0)
+        {
+            return false;
+        }
+        if (IsOsHostNonPromotionProcess(key))
+        {
+            return true;
+        }
+
+        _state.EnsureRoutinesNormalized();
+        var care = GetAppCare(key);
+        if (care == AppCareVerdict.Protected)
+        {
+            return false;
+        }
+
+        _state.ProcessDutyProfiles.TryGetValue(key, out var duty);
+        if (care == AppCareVerdict.Background && (duty?.SustainedBatchCount ?? 0) == 0)
+        {
+            return true;
+        }
+        if (duty is not null
+            && BitOperations.PopCount((uint)duty.ObservedHoursMask) >= 6
+            && duty.ShortBurstCount >= 4
+            && duty.SustainedBatchCount == 0)
+        {
+            return true;
+        }
+
+        if (_state.RecurringJobs.TryGetValue(key, out var rj) && rj.StartsUtc is { Count: >= 6 })
+        {
+            var refUtc = nowUtc ?? rj.StartsUtc.Max();
+            var recent = rj.StartsUtc
+                .Where(s => refUtc - s <= TimeSpan.FromDays(14))
+                .Select(s => s.ToLocalTime())
+                .ToList();
+            if (recent.Count >= 6)
+            {
+                var distinctHours = recent.Select(s => s.Hour).Distinct().Count();
+                if (distinctHours >= 6)
+                {
+                    var maxInTwoHourWindow = 0;
+                    for (var h = 0; h < 24; h++)
+                    {
+                        var count = recent.Count(s => s.Hour == h || s.Hour == (h + 1) % 24);
+                        if (count > maxInTwoHourWindow)
+                        {
+                            maxInTwoHourWindow = count;
+                        }
+                    }
+                    if (maxInTwoHourWindow * 2 < recent.Count)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        return false;
+    }
+
     /// <summary>An app started working while you were away.</summary>
     public void RecordJobStart(string? app, DateTimeOffset nowUtc)
     {
         var key = AppKey(app);
-        if (key.Length == 0 || IsSelfProcess(key))
+        if (key.Length == 0 || IsSelfProcess(key) || IsAlwaysResidentDaemon(key, nowUtc))
         {
             return;
         }
@@ -2400,7 +2558,9 @@ public sealed class HeuristicBaselineTracker
         _state.EnsureRoutinesNormalized();
         foreach (var (app, rec) in _state.RecurringJobs)
         {
-            if (rec.StartsUtc is not { Count: >= 2 } || GetAppCare(app) != AppCareVerdict.Protected)
+            if (rec.StartsUtc is not { Count: >= 2 }
+                || GetAppCare(app) != AppCareVerdict.Protected
+                || IsAlwaysResidentDaemon(app, nowUtc))
             {
                 continue;
             }
@@ -2439,7 +2599,7 @@ public sealed class HeuristicBaselineTracker
     {
         foreach (var (app, rec) in _state.RecurringJobs)
         {
-            if (rec.StartsUtc is not { Count: >= 2 }) continue;
+            if (rec.StartsUtc is not { Count: >= 2 } || IsAlwaysResidentDaemon(app)) continue;
             // Would the next day / week / month at the same time count as a repeat?
             var last = rec.StartsUtc.Max().ToLocalTime();
             var match = MatchRecurrence(rec.StartsUtc, last.AddDays(1))

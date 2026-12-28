@@ -120,6 +120,10 @@ public sealed class SleepControlService : IDisposable
     {
         try
         {
+            if (_telemetry is WindowsSystemTelemetryProvider windowsTelemetry)
+            {
+                windowsTelemetry.PreSleepStepUpActive = TickCadence.ShouldStepUp(_coordinator.LatestState);
+            }
             if (_loopTimer is { } timer)
             {
                 var period = TickCadence.Next(_coordinator.LatestState, _liveUiActive);
@@ -155,10 +159,18 @@ public sealed class SleepControlService : IDisposable
 
         using var timer = new PeriodicTimer(TickCadence.Next(_coordinator.LatestState, _liveUiActive));
         _loopTimer = timer;
+        var lastLoopTickUtc = DateTimeOffset.UtcNow;
         try
         {
             while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
             {
+                var nowUtc = DateTimeOffset.UtcNow;
+                if (nowUtc - lastLoopTickUtc > TimeSpan.FromMinutes(3))
+                {
+                    _coordinator.NotifySystemWakeDetected(nowUtc);
+                }
+                lastLoopTickUtc = nowUtc;
+
                 if (!_coordinator.IsPromptOpen)
                 {
                     await SafeTickAsync("loop").ConfigureAwait(false);
@@ -359,8 +371,14 @@ public sealed class SleepControlService : IDisposable
         DateTimeOffset? nowOverrideUtc = null) =>
         _coordinator.ExecuteQuickPowerActionAsync(action, initiator, nowOverrideUtc);
 
-    public Task<SleepControlLiveState> TickAsync(DateTimeOffset nowUtc) =>
-        _coordinator.TickAsync(nowUtc);
+    public Task<SleepControlLiveState> TickAsync(DateTimeOffset nowUtc)
+    {
+        if (_telemetry is WindowsSystemTelemetryProvider windowsTelemetry)
+        {
+            windowsTelemetry.PreSleepStepUpActive = TickCadence.ShouldStepUp(_coordinator.LatestState);
+        }
+        return _coordinator.TickAsync(nowUtc);
+    }
 
     public void Dispose()
     {
