@@ -6,12 +6,12 @@
 
 | Field | Value |
 | :--- | :--- |
-| **Current Stage** | **Stage 4 (Phase 4C Complete)** |
-| **Status** | `Awaiting User Review (Phase 4C Complete)` |
-| **Next Concrete Action** | Await user review of Phase 4C before starting Phase 4D (active-only temporary mitigations card on BlockersView and active-only unintended wakeups strip on TimelineView). |
-| **Verified Baselines** | Stage 1 (`ab60559`) · Stage 2 (`6d175fa`) · Stage 3 (`7e6b6ea`) · UI Polish Pass (`8f6d0a7`) · Phase 4B (`d95bde8`) |
+| **Current Stage** | **Stage 4 Complete (Phases 4A–4D)** |
+| **Status** | `Complete` |
+| **Next Concrete Action** | None — Stages 1–4 are complete and verified. |
+| **Verified Baselines** | Stage 1 (`ab60559`) · Stage 2 (`6d175fa`) · Stage 3 (`7e6b6ea`) · UI Polish Pass (`8f6d0a7`) · Phase 4B (`d95bde8`) · Phase 4C (`3dc6827`) |
 | **Release Build** | `dotnet build -c Release -v:q` — **0 Warning(s), 0 Error(s)** |
-| **Test Suite (`Release`)** | `WakeGuard.Tests`: **566 passed, 0 failed, 0 skipped** · `WakeGuard.App.Tests`: **111 passed, 0 failed, 0 skipped** · **Total: 677 passed, 0 failed** |
+| **Test Suite (`Release`)** | `WakeGuard.Tests`: **566 passed, 0 failed, 0 skipped** · `WakeGuard.App.Tests`: **112 passed, 0 failed, 0 skipped** · **Total: 678 passed, 0 failed** |
 | **SQLite Schema Version** | `WakeGuardDatabase.CurrentSchemaVersion = 3` (`PRAGMA user_version = 3`) |
 | **Learned Profile JSON Schema** | `HeuristicBaselineState.CurrentSchemaVersion = 3` (migrated from v2 via `SanitizeV2ToV3`) |
 | **Theme Invariant** | `git diff -- src/WakeGuard.App/Styles/AfterglowTheme.axaml` — **empty (100% untouched)** |
@@ -168,12 +168,12 @@
 - [x] Add/update headless UI tests verifying `AppTab.PresenceMedia` navigation, Game Ignore List sync, `General` page title + `Data & Reset` intact, and zero clipping at `780×640`.
 - [x] **Exit criteria:** `AfterglowTheme.axaml` untouched, `dotnet build -c Release` (0 warnings, 0 errors), full `dotnet test -c Release` passing (**677/677**), clean local git commit.
 
-### Phase 4D — Unified Power Locks & Wakeup Cross-Surfacing (Approved)
-- **Files:** `src/WakeGuard.App/Views/BlockersView.axaml`, `src/WakeGuard.App/ViewModels/BlockersViewModel.cs`, `src/WakeGuard.App/Views/TimelineView.axaml`, `src/WakeGuard.App/ViewModels/TimelineViewModel.cs`, `src/WakeGuard.App/App.axaml.cs`, `tests/WakeGuard.App.Tests/PhaseBDashboardAndBlockersTests.cs`, `tests/WakeGuard.App.Tests/Phase1AUiStabilityTests.cs`.
-- [ ] Add an active-only **Active Temporary Mitigations** card at the top of `BlockersView.axaml` (hidden when count is 0) with `Re-check Now`, fixed-width 2-step `Confirm?` `Always Allow` and `Undo` wired to `SleepControlService` and synced with `Heuristic`, `Locked & Ignored`, and `Change Log`.
-- [ ] Add a compact active-only **Recent Unintended Wakeups** strip on `TimelineView.axaml` (hidden when count is 0) formatted with `DisplayFormatHelper.FormatLocalTimestamp` and linking wake sources cleanly.
-- [ ] Add headless UI tests verifying active-only visibility, zero-jitter inline confirm in `BlockersView`, and cross-view sync after `Always Allow` / `Undo`.
-- [ ] **Exit criteria:** `AfterglowTheme.axaml` untouched, `dotnet build -c Release` (0 warnings, 0 errors), full `dotnet test -c Release` passing, tracker updated, clean local git commit.
+### Phase 4D — Unified Power Locks & Wakeup Cross-Surfacing (Complete)
+- **Files:** `src/WakeGuard.Core/Services/SleepControlCoordinator.cs`, `src/WakeGuard.App/Services/SleepControlService.cs`, `src/WakeGuard.App/Views/BlockersView.axaml`, `src/WakeGuard.App/Views/BlockersView.axaml.cs`, `src/WakeGuard.App/ViewModels/BlockersViewModel.cs`, `src/WakeGuard.App/Views/TimelineView.axaml`, `src/WakeGuard.App/ViewModels/TimelineViewModel.cs`, `src/WakeGuard.App/ViewModels/HeuristicViewModel.cs`, `src/WakeGuard.App/ViewModels/MainWindowViewModel.cs`, `src/WakeGuard.App/App.axaml.cs`, `tests/WakeGuard.App.Tests/Phase1AUiStabilityTests.cs`.
+- [x] Add an active-only **Active Temporary Mitigations** card at the top of `BlockersView.axaml` (hidden when count is 0) with `Re-check Now`, fixed-width 2-step `Confirm?` `Always Allow` and `Undo` wired to `SleepControlService` and synced with `Heuristic`, `Locked & Ignored`, and `Change Log` (disarming on focus loss or tab switch).
+- [x] Add a compact active-only **Recent Unintended Wakeups** strip on `TimelineView.axaml` (hidden when count is 0) formatted with `DisplayFormatHelper.FormatLocalTimestamp` and live ghost-wake data matching `Heuristic`.
+- [x] Add headless UI tests verifying active-only visibility, zero-jitter inline confirm in `BlockersView`, tab-switch disarm, cross-view sync after `Always Allow` / `Undo`, and zero clipping at `780×640` on both `BlockersView` and `TimelineView`.
+- [x] **Exit criteria:** `AfterglowTheme.axaml` untouched, `dotnet build -c Release` (0 warnings, 0 errors), full `dotnet test -c Release` passing (**678/678**), tracker updated, clean local git commit.
 
 ---
 

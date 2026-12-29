@@ -70,6 +70,8 @@ public sealed class SleepControlService : IDisposable
     public bool IsHoldingWakeLock => _coordinator.IsHoldingWakeLock;
     public bool IsWakelockWorthAlerting(string canonicalKey) => _coordinator.IsWakelockWorthAlerting(canonicalKey);
     public IReadOnlyList<TemporaryMitigationRecord> GetActiveRequestMitigations() => _coordinator.GetActiveRequestMitigations();
+    public IReadOnlyList<TemporaryMitigationRecord> GetActiveTemporaryMitigations() => _coordinator.GetActiveTemporaryMitigations();
+    public IReadOnlyList<GhostWakeIncident> GetRecentGhostWakes() => _coordinator.GetRecentGhostWakes();
     public bool IsHibernateAvailable => _coordinator.IsHibernateAvailable;
     public bool IsModernStandbyS0ix => _coordinator.IsModernStandbyS0ix;
     public MachineArchetype DetectedArchetype => _coordinator.DetectedArchetype;

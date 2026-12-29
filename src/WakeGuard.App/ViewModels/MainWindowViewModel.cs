@@ -233,6 +233,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
 
     partial void OnSelectedTabChanged(AppTab value)
     {
+        Heuristic.DisarmInlineConfirm();
+        Blockers.DisarmInlineConfirm();
         OnPropertyChanged(nameof(IsHeuristicSelected));
         OnPropertyChanged(nameof(IsKeepAwakeSelected));
         OnPropertyChanged(nameof(IsAutoSleepSelected));
@@ -283,6 +285,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
                 Blockers.ReloadFromStore();
                 break;
             case AppTab.Timeline:
+                Timeline.RefreshRecentGhostWakes();
                 _ = Timeline.EnsureLoadedAsync();
                 break;
             case AppTab.PowerSettings:

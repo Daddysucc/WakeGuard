@@ -328,6 +328,24 @@ public sealed class SleepControlCoordinator : IDisposable
                         && m.Kind is MitigationKind.TemporaryRequestOverride or MitigationKind.SoftStuckRequest)
             .ToList();
 
+    public IReadOnlyList<TemporaryMitigationRecord> GetActiveTemporaryMitigations() =>
+        _heuristicEvaluator.Mitigations.ActiveMitigations
+            .ToArray()
+            .Where(m => m.State is MitigationState.Active or MitigationState.Probing)
+            .ToList();
+
+    public IReadOnlyList<GhostWakeIncident> GetRecentGhostWakes(DateTimeOffset? nowOverrideUtc = null)
+    {
+        var now = nowOverrideUtc ?? DateTimeOffset.UtcNow;
+        var windowDays = Math.Clamp(Settings.Heuristic.RepeatGhostWakeWindowDays, 1, 30);
+        var cutoff = now.AddDays(-windowDays);
+        return _heuristicEvaluator.Mitigations.GhostWakeIncidents
+            .ToArray()
+            .Where(g => g.WakeTimeUtc >= cutoff)
+            .OrderByDescending(g => g.WakeTimeUtc)
+            .ToList();
+    }
+
     public void NotifySystemSuspending(DateTimeOffset? nowOverrideUtc = null)
     {
         if (_disposed)

@@ -130,6 +130,7 @@ public partial class App : Application
 
             MainWindowViewModel? vmRef = null;
             BlockersViewModel? blockersVmRef = null;
+            TimelineViewModel? timelineVmRef = null;
             SettingsViewModel? settingsVmRef = null;
 
             _sleepControl = new SleepControlService(
@@ -172,6 +173,7 @@ public partial class App : Application
                 () => Dispatcher.UIThread.Post(() =>
                 {
                     blockersVmRef?.ReloadFromStore();
+                    timelineVmRef?.RefreshRecentGhostWakes();
                     settingsVmRef?.ReloadChangeLog();
                 }),
                 mitigationController: mitigationController,
@@ -231,14 +233,21 @@ public partial class App : Application
                 {
                     settingsVmRef?.ReloadChangeLogAndSettingsFromStore();
                     heuristicVmRef?.RefreshLockedAndLearningLists();
-                });
+                    heuristicVmRef?.RefreshActiveMitigationsAndWakeups();
+                },
+                () => _sleepControl.GetActiveTemporaryMitigations(),
+                id => _sleepControl.ProbeHeuristicMitigationNowAsync(id),
+                id => _sleepControl.AlwaysAllowHeuristicTargetAsync(id),
+                id => _sleepControl.UndoHeuristicMitigationAsync(id));
             blockersVmRef = blockersVm;
 
             var timelineVm = new TimelineViewModel(
                 timelineService,
                 _dialogService,
                 entityId => vmRef?.NavigateToBlockerEntity(entityId),
-                (msg, err) => vmRef?.ShowFeedback(msg, err));
+                (msg, err) => vmRef?.ShowFeedback(msg, err),
+                () => _sleepControl.GetRecentGhostWakes());
+            timelineVmRef = timelineVm;
 
             var planValueReader = new Win32PowerPlanValueReader();
             var powerInspector = new WindowsPowerSettingsInspector(store, runner, planValueReader, new WindowsRegistryValueReader());

@@ -4,12 +4,13 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:vm="using:WakeGuard.App.ViewModels"
     xmlns:controls="using:WakeGuard.App.Controls"
+    xmlns:svc="using:WakeGuard.App.Services"
     xmlns:models="using:WakeGuard.Core.Models"
     xmlns:conv="using:WakeGuard.App.Converters"
     x:CompileBindings="True"
     x:DataType="vm:BlockersViewModel"
     Classes="window-surface">
-    <Grid Margin="22,18,22,22" RowDefinitions="Auto,Auto,*">
+    <Grid Margin="22,18,22,22" RowDefinitions="Auto,Auto,Auto,*">
         <!-- Header & Primary Actions -->
         <Grid Grid.Row="0" ColumnDefinitions="*,Auto" ColumnSpacing="12" Margin="0,0,0,10">
             <StackPanel Grid.Column="0" Spacing="2">
@@ -38,8 +39,97 @@
             </StackPanel>
         </Grid>
 
+        <!-- Active-Only Temporary Mitigations Card (Hidden When Empty) -->
+        <Border
+            x:Name="BlockersActiveMitigationsCard"
+            Grid.Row="1"
+            Classes="card"
+            Padding="14,12"
+            Margin="0,0,0,12"
+            IsVisible="{Binding HasActiveMitigations}">
+            <StackPanel Spacing="8">
+                <StackPanel Spacing="2">
+                    <TextBlock Classes="card-title" Text="Active Temporary Mitigations" />
+                    <TextBlock
+                        Classes="card-subtitle"
+                        Text="Reversible holds and device mitigations applied automatically with expiry and periodic re-checks."
+                        TextWrapping="Wrap" />
+                </StackPanel>
+                <ScrollViewer
+                    x:Name="BlockersActiveMitigationsScrollViewer"
+                    MaxHeight="180"
+                    VerticalScrollBarVisibility="Auto"
+                    HorizontalScrollBarVisibility="Disabled">
+                    <ItemsControl ItemsSource="{Binding ActiveMitigations}">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate x:DataType="vm:HeuristicMitigationRowViewModel">
+                                <Border Classes="inset" Padding="12,10" Margin="0,0,0,6">
+                                    <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                                        <StackPanel Spacing="4">
+                                            <WrapPanel Orientation="Horizontal">
+                                                <TextBlock
+                                                    Text="{Binding TargetName}"
+                                                    FontWeight="SemiBold"
+                                                    Foreground="{DynamicResource TextPrimaryBrush}"
+                                                    VerticalAlignment="Center"
+                                                    Margin="0,0,8,2" />
+                                                <Border Classes="req-tag" Margin="0,0,6,2">
+                                                    <TextBlock Text="{Binding KindBadgeText}" FontSize="11" Foreground="{DynamicResource AccentTextBrush}" />
+                                                </Border>
+                                                <Border Classes="status-chip warn" Margin="0,0,0,2">
+                                                    <StackPanel Orientation="Horizontal" Spacing="5">
+                                                        <Ellipse Classes="status-dot warn" />
+                                                        <TextBlock Text="{Binding StateBadgeText}" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource StatusWarnBrush}" />
+                                                    </StackPanel>
+                                                </Border>
+                                            </WrapPanel>
+                                            <TextBlock Classes="tnum" Text="{Binding RemainingText}" FontSize="11.5" Foreground="{DynamicResource TextSecondaryBrush}" />
+                                            <TextBlock Text="{Binding EvidenceSummary}" FontSize="11.5" Foreground="{DynamicResource TextMutedBrush}" TextWrapping="Wrap" />
+                                        </StackPanel>
+                                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                            <Button
+                                                Width="112"
+                                                HorizontalContentAlignment="Center"
+                                                Content="Re-check Now"
+                                                Theme="{StaticResource SecondaryButton}"
+                                                ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.MitigationProbeNowTooltip}"
+                                                Command="{Binding $parent[UserControl].((vm:BlockersViewModel)DataContext).ProbeMitigationNowCommand}"
+                                                CommandParameter="{Binding MitigationId}" />
+                                            <Button
+                                                Width="106"
+                                                MaxWidth="106"
+                                                HorizontalContentAlignment="Center"
+                                                Content="{Binding AlwaysAllowLabel}"
+                                                Theme="{StaticResource SecondaryButton}"
+                                                Classes.confirm-armed="{Binding IsAlwaysAllowArmed}"
+                                                LostFocus="OnConfirmButtonLostFocus"
+                                                ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.MitigationAlwaysAllowTooltip}"
+                                                Command="{Binding $parent[UserControl].((vm:BlockersViewModel)DataContext).AlwaysAllowMitigationCommand}"
+                                                CommandParameter="{Binding MitigationId}" />
+                                            <Button
+                                                Width="92"
+                                                MaxWidth="92"
+                                                HorizontalContentAlignment="Center"
+                                                Content="{Binding UndoLabel}"
+                                                Theme="{StaticResource SecondaryButton}"
+                                                Classes="danger"
+                                                Classes.confirm-armed="{Binding IsUndoArmed}"
+                                                LostFocus="OnConfirmButtonLostFocus"
+                                                ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.MitigationUndoTooltip}"
+                                                Command="{Binding $parent[UserControl].((vm:BlockersViewModel)DataContext).UndoMitigationCommand}"
+                                                CommandParameter="{Binding MitigationId}" />
+                                        </StackPanel>
+                                    </Grid>
+                                </Border>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                </ScrollViewer>
+            </StackPanel>
+        </Border>
+
         <!-- Single-Row Filter Toolbar -->
-        <Grid Grid.Row="1" ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8" Margin="0,0,0,12">
+        <Grid Grid.Row="2" ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8" Margin="0,0,0,12">
             <TextBox
                 Grid.Column="0"
                 MinWidth="170"
@@ -64,7 +154,7 @@
         </Grid>
 
         <!-- Main Shared Table + Collapsible Historical Detail Sidebar -->
-        <Grid Grid.Row="2" ColumnDefinitions="*,Auto" ColumnSpacing="14">
+        <Grid Grid.Row="3" ColumnDefinitions="*,Auto" ColumnSpacing="14">
             <Border Grid.Column="0" Classes="table-shell">
                 <controls:TableViewport x:Name="BlockersTableViewport" MinTableWidth="740">
                     <Grid x:Name="BlockersTableGrid" RowDefinitions="Auto,*">

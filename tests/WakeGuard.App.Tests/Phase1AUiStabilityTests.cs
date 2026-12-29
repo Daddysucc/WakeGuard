@@ -1605,6 +1605,259 @@ public sealed class Phase1AUiStabilityTests(AvaloniaHeadlessFixture fx)
         }
     }
 
+    [Fact]
+    public void Phase4D_ActiveOnlyMitigationsOnBlockers_AndWakeupsOnTimeline_SyncAndZeroJitter()
+    {
+        var dbPath = Path.Combine(Path.GetTempPath(), $"wg-p4d-ui-{Guid.NewGuid():N}.db");
+        var profilePath = Path.Combine(Path.GetTempPath(), $"wg-p4d-prof-{Guid.NewGuid():N}.json");
+        try
+        {
+            var db = new WakeGuardDatabase(dbPath, disablePooling: true);
+            db.Initialize();
+            var store = new WakeGuardStore(db);
+            var configStore = new SleepControlConfigStore(store, new UserLearnedProfileStore(profilePath));
+            var runner = new StubRunner();
+            var normalizer = new CallerNormalizer(new StubDosResolver());
+            var overridesParser = new PowerOverridesParser();
+            var planReader = new StubPlanReader();
+            using var listener = new PowerBroadcastListener();
+            var eval = new PollEvaluator(store, new RequestCrossReferencer(normalizer), normalizer);
+            using var monitoring = new MonitoringService(
+                store, runner, new PowerRequestsParser(), overridesParser, new StubSchemeReader(),
+                new StubIdleProvider(), new StubLastWakeProvider(), eval, listener);
+            var revertAll = new RevertAllService(store, runner);
+            var stateExport = new StateExportService(store, configStore);
+            var seedLoader = new SeedProfileLoader();
+            var seedRecon = new SeedReconciliationService(store, normalizer);
+            var inspector = new WindowsPowerSettingsInspector(store, runner, planReader, new StubRegistry());
+            var settingService = new PowerSettingService(store, runner);
+            var overrideService = new OverrideManagementService(store, runner, overridesParser, normalizer);
+            var timelineService = new DayTimelineService(store, new StubEventReader());
+            var scheduler = new TaskSchedulerService(store, runner);
+            var dialogs = new DialogService(store);
+
+            // Empty state first
+            using (var emptySleepControl = new SleepControlService(
+                configStore, store, new StubTelemetry(), new StubPower(hibernateAvailable: true),
+                () => false, () => [], () => new ActivePowerPlanInfo(PowerBroadcastConstants.SchemeBalanced, "Balanced", 600, 1800)))
+            {
+                fx.RunOnUi(() =>
+                {
+                    var bVm = new BlockersViewModel(
+                        store, overrideService, monitoring, dialogs, (_, _) => { },
+                        () => emptySleepControl.GetActiveRequestMitigations(),
+                        () => emptySleepControl.GetAlwaysAllowedCallerKeys(),
+                        key => emptySleepControl.RestoreLockedItemAsync(key),
+                        null,
+                        () => emptySleepControl.GetActiveTemporaryMitigations(),
+                        id => emptySleepControl.ProbeHeuristicMitigationNowAsync(id),
+                        id => emptySleepControl.AlwaysAllowHeuristicTargetAsync(id),
+                        id => emptySleepControl.UndoHeuristicMitigationAsync(id));
+                    var tVm = new TimelineViewModel(timelineService, dialogs, _ => { }, (_, _) => { }, () => emptySleepControl.GetRecentGhostWakes());
+
+                    var bView = new BlockersView { DataContext = bVm };
+                    var bHost = new Window { Width = 780, Height = 640, Content = bView };
+                    bHost.Show();
+                    bHost.UpdateLayout();
+                    var bCard = Assert.IsType<Border>(bView.FindControl<Border>("BlockersActiveMitigationsCard"));
+                    Assert.False(bVm.HasActiveMitigations);
+                    Assert.False(bCard.IsVisible);
+                    bHost.Close();
+
+                    var tView = new TimelineView { DataContext = tVm };
+                    var tHost = new Window { Width = 780, Height = 640, Content = tView };
+                    tHost.Show();
+                    tHost.UpdateLayout();
+                    var tStrip = Assert.IsType<Border>(tView.FindControl<Border>("TimelineRecentWakeupsStrip"));
+                    Assert.False(tVm.HasRecentGhostWakes);
+                    Assert.False(tStrip.IsVisible);
+                    tHost.Close();
+                });
+            }
+
+            // Populated state: seed 2 active temporary mitigations + 1 recent unintended wakeup
+            var now = DateTimeOffset.UtcNow;
+            var seededMitState = new HeuristicMitigationStoreState();
+            seededMitState.ActiveMitigations.Add(new TemporaryMitigationRecord
+            {
+                MitigationId = "mit-allow-1",
+                Kind = MitigationKind.SoftStuckRequest,
+                State = MitigationState.Active,
+                TargetName = "NVIDIA Audio",
+                CanonicalKey = "DRIVER:nvidia-audio",
+                RawTargetName = "NVIDIA Audio",
+                CallerType = CallerType.Driver,
+                CreatedUtc = now.AddMinutes(-10),
+                ExpiresUtc = now.AddHours(23).AddMinutes(58).AddSeconds(40),
+                EvidenceSummary = "Silent audio stream holding sleep with nothing playing (2m total)."
+            });
+            seededMitState.ActiveMitigations.Add(new TemporaryMitigationRecord
+            {
+                MitigationId = "mit-undo-1",
+                Kind = MitigationKind.SoftStuckRequest,
+                State = MitigationState.Active,
+                TargetName = "SteelSeries Sonar",
+                CanonicalKey = "DRIVER:sonar-audio",
+                RawTargetName = "SteelSeries Sonar",
+                CallerType = CallerType.Driver,
+                CreatedUtc = now.AddMinutes(-5),
+                ExpiresUtc = now.AddHours(11).AddMinutes(30),
+                EvidenceSummary = "Silent audio stream holding sleep with nothing playing (1m total)."
+            });
+            var wakeTimeUtc = now.AddHours(-2);
+            seededMitState.GhostWakeIncidents.Add(new GhostWakeIncident
+            {
+                WakeTimeUtc = wakeTimeUtc,
+                CanonicalWakeSource = "Intel Ethernet I225-V",
+                RawWakeSource = "PCI\\VEN_8086&DEV_15F3",
+                EvidenceSummary = "Resumed from sleep with no keyboard or mouse input."
+            });
+            configStore.SaveHeuristicMitigations(seededMitState, now);
+
+            using var sleepControl = new SleepControlService(
+                configStore, store, new StubTelemetry(), new StubPower(hibernateAvailable: true),
+                () => false, () => [], () => new ActivePowerPlanInfo(PowerBroadcastConstants.SchemeBalanced, "Balanced", 600, 1800));
+
+            fx.RunOnUi(() =>
+            {
+                MainWindowViewModel? mainVm = null;
+                HeuristicViewModel? heurVm = null;
+                SettingsViewModel? settingsVm = null;
+
+                settingsVm = new SettingsViewModel(
+                    store, runner, overridesParser, planReader, normalizer, monitoring,
+                    revertAll, stateExport, seedLoader, seedRecon, inspector, scheduler, dialogs,
+                    configStore, sleepControl, () => throw new NotSupportedException(),
+                    () => heurVm?.RefreshLockedAndLearningLists(), _ => { }, (_, _) => { });
+                var keepVm = new KeepAwakeViewModel(sleepControl, dialogs, (_, _) => { });
+                var autoSleepVm = new AutoSleepViewModel(sleepControl, runner, dialogs, (_, _) => { });
+                heurVm = new HeuristicViewModel(
+                    sleepControl, dialogs, (_, _) => { }, null,
+                    () => settingsVm.ReloadChangeLogAndSettingsFromStore());
+                heurVm.RefreshActiveMitigationsAndWakeups();
+                var dashboardVm = new DashboardViewModel(monitoring, overrideService, store, dialogs, sleepControl, timelineService, () => { }, (_, _) => { });
+                var blockersVm = new BlockersViewModel(
+                    store, overrideService, monitoring, dialogs, (_, _) => { },
+                    () => sleepControl.GetActiveRequestMitigations(),
+                    () => sleepControl.GetAlwaysAllowedCallerKeys(),
+                    key => sleepControl.RestoreLockedItemAsync(key),
+                    () =>
+                    {
+                        settingsVm.ReloadChangeLogAndSettingsFromStore();
+                        heurVm.RefreshLockedAndLearningLists();
+                        heurVm.RefreshActiveMitigationsAndWakeups();
+                    },
+                    () => sleepControl.GetActiveTemporaryMitigations(),
+                    id => sleepControl.ProbeHeuristicMitigationNowAsync(id),
+                    id => sleepControl.AlwaysAllowHeuristicTargetAsync(id),
+                    id => sleepControl.UndoHeuristicMitigationAsync(id));
+                var timelineVm = new TimelineViewModel(timelineService, dialogs, _ => { }, (_, _) => { }, () => sleepControl.GetRecentGhostWakes());
+                var powerVm = new PowerSettingsViewModel(store, inspector, settingService, planReader, runner, dialogs, (_, _) => { });
+                mainVm = new MainWindowViewModel(
+                    monitoring, store, dashboardVm, keepVm, autoSleepVm, heurVm,
+                    blockersVm, timelineVm, powerVm, settingsVm, sleepControl);
+
+                Assert.Equal(2, blockersVm.ActiveMitigations.Count);
+                Assert.Equal("Activity & Locks (2)", heurVm.ActivityTabLabel);
+                Assert.Contains("23h 58m", blockersVm.ActiveMitigations[0].RemainingText, StringComparison.Ordinal);
+
+                // BlockersView populated render, zero clipping, zero-jitter inline confirm, tab-switch disarm
+                var bView = new BlockersView { DataContext = blockersVm };
+                var bHost = new Window { Width = 780, Height = 640, Content = bView };
+                bHost.Show();
+                bHost.UpdateLayout();
+
+                var bCard = Assert.IsType<Border>(bView.FindControl<Border>("BlockersActiveMitigationsCard"));
+                Assert.True(bCard.IsVisible);
+                var allowBtns = bCard.GetVisualDescendants().OfType<Button>()
+                    .Where(b => string.Equals(b.Content?.ToString(), "Always Allow", StringComparison.Ordinal)).ToList();
+                var undoBtns = bCard.GetVisualDescendants().OfType<Button>()
+                    .Where(b => string.Equals(b.Content?.ToString(), "Undo", StringComparison.Ordinal)).ToList();
+                var recheckBtns = bCard.GetVisualDescendants().OfType<Button>()
+                    .Where(b => string.Equals(b.Content?.ToString(), "Re-check Now", StringComparison.Ordinal)).ToList();
+                Assert.Equal(2, allowBtns.Count);
+                Assert.Equal(2, undoBtns.Count);
+                Assert.Equal(2, recheckBtns.Count);
+
+                foreach (var btn in bCard.GetVisualDescendants().OfType<Button>().Where(b => b.IsEffectivelyVisible))
+                {
+                    var p = btn.TranslatePoint(default, bHost);
+                    Assert.True(p is not null && p.Value.X + btn.Bounds.Width <= bHost.Bounds.Width + 1.5,
+                        $"BlockersActiveMitigationsCard button '{btn.Content}' clips at 780x640.");
+                }
+
+                var firstAllow = allowBtns[0];
+                var firstUndo = undoBtns[0];
+                var firstRecheck = recheckBtns[0];
+                var wAllow0 = firstAllow.Bounds.Width;
+                var wUndo0 = firstUndo.Bounds.Width;
+                var xAllow0 = firstAllow.TranslatePoint(default, bCard)?.X ?? 0;
+                var xUndo0 = firstUndo.TranslatePoint(default, bCard)?.X ?? 0;
+                var xRecheck0 = firstRecheck.TranslatePoint(default, bCard)?.X ?? 0;
+
+                // First click arms inline confirm with zero width/X shift
+                blockersVm.AlwaysAllowMitigationCommand.Execute("mit-allow-1");
+                bHost.UpdateLayout();
+                Assert.Equal("Confirm?", firstAllow.Content?.ToString());
+                Assert.Equal(wAllow0, firstAllow.Bounds.Width, 0.01);
+                Assert.Equal(wUndo0, firstUndo.Bounds.Width, 0.01);
+                Assert.Equal(xAllow0, firstAllow.TranslatePoint(default, bCard)?.X ?? 0, 0.01);
+                Assert.Equal(xUndo0, firstUndo.TranslatePoint(default, bCard)?.X ?? 0, 0.01);
+                Assert.Equal(xRecheck0, firstRecheck.TranslatePoint(default, bCard)?.X ?? 0, 0.01);
+
+                // Tab switch disarms Blockers inline confirm
+                mainVm.SelectedTab = AppTab.Timeline;
+                bHost.UpdateLayout();
+                Assert.Equal("Always Allow", firstAllow.Content?.ToString());
+                Assert.False(blockersVm.InlineConfirm.IsArmed("mit-allow:mit-allow-1"));
+
+                // Re-arm and confirm Always Allow -> lockstep sync across Blockers, Heuristic, Locked & Ignored, Change Log
+                mainVm.SelectedTab = AppTab.Blockers;
+                blockersVm.AlwaysAllowMitigationCommand.Execute("mit-allow-1");
+                blockersVm.AlwaysAllowMitigationCommand.ExecuteAsync("mit-allow-1").GetAwaiter().GetResult();
+                bHost.UpdateLayout();
+                Assert.Single(blockersVm.ActiveMitigations);
+                Assert.Single(heurVm.ActiveMitigations);
+                Assert.Equal("Activity & Locks (1)", heurVm.ActivityTabLabel);
+                Assert.Contains(heurVm.LockedOrIgnoredItems, i => i.Key.Contains("nvidia", StringComparison.OrdinalIgnoreCase));
+                Assert.NotEmpty(store.GetChangeLog(limit: 10));
+
+                // Arm and confirm Undo -> empties both views, hides card, resets badge
+                blockersVm.UndoMitigationCommand.Execute("mit-undo-1");
+                blockersVm.UndoMitigationCommand.ExecuteAsync("mit-undo-1").GetAwaiter().GetResult();
+                bHost.UpdateLayout();
+                Assert.Empty(blockersVm.ActiveMitigations);
+                Assert.False(blockersVm.HasActiveMitigations);
+                Assert.False(bCard.IsVisible);
+                Assert.Empty(heurVm.ActiveMitigations);
+                Assert.Equal("Activity & Locks", heurVm.ActivityTabLabel);
+                bHost.Close();
+
+                // TimelineView populated strip: local timestamp (no raw +00:00), fits 780x640
+                var tView = new TimelineView { DataContext = timelineVm };
+                var tHost = new Window { Width = 780, Height = 640, Content = tView };
+                tHost.Show();
+                tHost.UpdateLayout();
+                var tStrip = Assert.IsType<Border>(tView.FindControl<Border>("TimelineRecentWakeupsStrip"));
+                Assert.True(tStrip.IsVisible);
+                var expectedLocal = DisplayFormatHelper.FormatLocalTimestamp(wakeTimeUtc);
+                var stripTexts = tStrip.GetVisualDescendants().OfType<TextBlock>().Select(tb => tb.Text ?? string.Empty).ToList();
+                Assert.Contains("Intel Ethernet I225-V", stripTexts);
+                Assert.Contains(expectedLocal, stripTexts);
+                Assert.DoesNotContain(stripTexts, s => s.Contains("+00:00", StringComparison.Ordinal));
+                var stripRight = (tStrip.TranslatePoint(default, tHost)?.X ?? 0) + tStrip.Bounds.Width;
+                Assert.True(stripRight <= tHost.Bounds.Width + 1.5,
+                    $"TimelineRecentWakeupsStrip overflows 780x640: right={stripRight:F1}");
+                tHost.Close();
+            });
+        }
+        finally
+        {
+            try { if (File.Exists(dbPath)) File.Delete(dbPath); } catch { }
+            try { if (File.Exists(profilePath)) File.Delete(profilePath); } catch { }
+        }
+    }
+
     private static List<Grid> GetRowGrids(ListBox listBox) =>
         listBox.GetVisualDescendants()
             .OfType<Border>()

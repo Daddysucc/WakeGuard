@@ -832,6 +832,23 @@ public sealed partial class HeuristicViewModel : ObservableObject
         }
     }
 
+    public void RefreshActiveMitigationsAndWakeups()
+    {
+        CollectionSync.Sync(
+            ActiveMitigations, _sleepControl.GetActiveTemporaryMitigations(),
+            m => m.MitigationId, r => r.MitigationId,
+            m => new HeuristicMitigationRowViewModel(_inlineConfirm) { Record = m },
+            (r, m) => r.Record = m);
+        CollectionSync.Sync(
+            RecentGhostWakes, _sleepControl.GetRecentGhostWakes(),
+            g => $"{g.WakeTimeUtc.UtcTicks}|{g.CanonicalWakeSource}",
+            r => $"{r.WakeTimeUtc.UtcTicks}|{r.CanonicalWakeSource}",
+            g => new GhostWakeRowViewModel(g),
+            (_, _) => { });
+        HasActiveMitigations = ActiveMitigations.Count > 0;
+        HasRecentGhostWakes = RecentGhostWakes.Count > 0;
+    }
+
     public void RefreshLockedAndLearningLists()
     {
         CollectionSync.Sync(

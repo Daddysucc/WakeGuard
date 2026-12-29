@@ -45,6 +45,7 @@ public sealed partial class TimelineViewModel : ObservableObject, IDisposable
     private readonly DialogService _dialogService;
     private readonly Action<long> _onNavigateToEntity;
     private readonly Action<string?, bool> _notifyFeedback;
+    private readonly Func<IReadOnlyList<GhostWakeIncident>>? _getRecentGhostWakes;
 
     private CancellationTokenSource? _loadCts;
     private IReadOnlyList<TimelineEntry> _plainEntries = [];
@@ -55,15 +56,20 @@ public sealed partial class TimelineViewModel : ObservableObject, IDisposable
         DayTimelineService timelineService,
         DialogService dialogService,
         Action<long> onNavigateToEntity,
-        Action<string?, bool> notifyFeedback)
+        Action<string?, bool> notifyFeedback,
+        Func<IReadOnlyList<GhostWakeIncident>>? getRecentGhostWakes = null)
     {
         _timelineService = timelineService;
         _dialogService = dialogService;
         _onNavigateToEntity = onNavigateToEntity;
         _notifyFeedback = notifyFeedback;
+        _getRecentGhostWakes = getRecentGhostWakes;
+
+        RefreshRecentGhostWakes();
     }
 
     public ObservableCollection<TimelineEntryRowViewModel> FilteredEntries { get; } = [];
+    public ObservableCollection<GhostWakeRowViewModel> RecentGhostWakes { get; } = [];
     public IReadOnlyList<TimelineBarSegment> BarSegments { get; private set; } = [];
 
     [ObservableProperty] private DateTime _selectedDate = DateTime.Today;
@@ -75,7 +81,20 @@ public sealed partial class TimelineViewModel : ObservableObject, IDisposable
     [ObservableProperty] private bool _isLoading;
     [ObservableProperty] private string? _eventLogWarning;
     [ObservableProperty] private bool _hasNoEntries = true;
+    [ObservableProperty] private bool _hasRecentGhostWakes;
     [ObservableProperty] private string _daySummaryText = "Select Sleep Timeline to load today's events.";
+
+    public void RefreshRecentGhostWakes()
+    {
+        var items = _getRecentGhostWakes?.Invoke() ?? [];
+        CollectionSync.Sync(
+            RecentGhostWakes, items,
+            g => $"{g.WakeTimeUtc.UtcTicks}|{g.CanonicalWakeSource}",
+            r => $"{r.WakeTimeUtc.UtcTicks}|{r.CanonicalWakeSource}",
+            g => new GhostWakeRowViewModel(g),
+            (_, _) => { });
+        HasRecentGhostWakes = RecentGhostWakes.Count > 0;
+    }
 
     public string DetailPanelToggleLabel => IsDetailPanelVisible ? "Hide Details" : "Details";
     public bool HasSelectedEntry => SelectedEntry is not null;
@@ -286,6 +305,7 @@ public sealed partial class TimelineViewModel : ObservableObject, IDisposable
 
             UpdateDaySummary();
             ApplyFilter();
+            RefreshRecentGhostWakes();
             BarSegmentsUpdated?.Invoke(this, EventArgs.Empty);
         }
         catch (OperationCanceledException)

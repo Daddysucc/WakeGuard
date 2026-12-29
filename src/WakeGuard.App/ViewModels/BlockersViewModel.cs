@@ -184,11 +184,18 @@ public sealed partial class BlockersViewModel : ObservableObject
     private readonly Func<IReadOnlySet<string>>? _getAlwaysAllowedKeys;
     private readonly Func<string, Task<bool>>? _restoreAlwaysAllowed;
     private readonly Action? _onCrossViewMutated;
+    private readonly Func<IReadOnlyList<TemporaryMitigationRecord>>? _getActiveTemporaryMitigations;
+    private readonly Func<string, Task<bool>>? _probeMitigationNow;
+    private readonly Func<string, Task<bool>>? _alwaysAllowMitigation;
+    private readonly Func<string, Task<bool>>? _undoMitigation;
+    private readonly InlineConfirmCoordinator _inlineConfirm = new();
 
     private List<BlockerEntityRowViewModel> _allRows = [];
     private IReadOnlyDictionary<long, DriverHardwareIdDrift> _activeDrifts = new Dictionary<long, DriverHardwareIdDrift>();
     private static readonly TimeSpan PollReloadInterval = TimeSpan.FromSeconds(15);
     private DateTimeOffset _lastPollReloadUtc = DateTimeOffset.MinValue;
+
+    public InlineConfirmCoordinator InlineConfirm => _inlineConfirm;
 
     public BlockersViewModel(
         WakeGuardStore store,
@@ -199,7 +206,11 @@ public sealed partial class BlockersViewModel : ObservableObject
         Func<IReadOnlyList<TemporaryMitigationRecord>>? getActiveMitigations = null,
         Func<IReadOnlySet<string>>? getAlwaysAllowedKeys = null,
         Func<string, Task<bool>>? restoreAlwaysAllowed = null,
-        Action? onCrossViewMutated = null)
+        Action? onCrossViewMutated = null,
+        Func<IReadOnlyList<TemporaryMitigationRecord>>? getActiveTemporaryMitigations = null,
+        Func<string, Task<bool>>? probeMitigationNow = null,
+        Func<string, Task<bool>>? alwaysAllowMitigation = null,
+        Func<string, Task<bool>>? undoMitigation = null)
     {
         _store = store;
         _overrideService = overrideService;
@@ -210,11 +221,21 @@ public sealed partial class BlockersViewModel : ObservableObject
         _getAlwaysAllowedKeys = getAlwaysAllowedKeys;
         _restoreAlwaysAllowed = restoreAlwaysAllowed;
         _onCrossViewMutated = onCrossViewMutated;
+        _getActiveTemporaryMitigations = getActiveTemporaryMitigations;
+        _probeMitigationNow = probeMitigationNow;
+        _alwaysAllowMitigation = alwaysAllowMitigation;
+        _undoMitigation = undoMitigation;
+
+        _inlineConfirm.ArmedKeyChanged += (_, _) =>
+        {
+            foreach (var r in ActiveMitigations) r.RefreshConfirmState();
+        };
 
         ReloadFromStore();
     }
 
     public ObservableCollection<BlockerEntityRowViewModel> FilteredEntities { get; } = [];
+    public ObservableCollection<HeuristicMitigationRowViewModel> ActiveMitigations { get; } = [];
     public ObservableCollection<RequestEntityInstance> SelectedInstances { get; } = [];
     public ObservableCollection<EntityViolationHistoryItem> SelectedViolations { get; } = [];
     public ObservableCollection<EntityChangeHistoryItem> SelectedChangeLog { get; } = [];
@@ -235,9 +256,62 @@ public sealed partial class BlockersViewModel : ObservableObject
     [ObservableProperty] private bool _isDetailPanelVisible;
     [ObservableProperty] private bool _hasNoViolations = true;
     [ObservableProperty] private bool _hasNoChangeLog = true;
+    [ObservableProperty] private bool _hasActiveMitigations;
     [ObservableProperty] private string _selectedTechnicalDetails = string.Empty;
 
     public string DetailPanelToggleLabel => IsDetailPanelVisible ? "Hide Details" : "Details";
+
+    public void DisarmInlineConfirm() => _inlineConfirm.Disarm();
+
+    public void RefreshActiveMitigations()
+    {
+        var items = (_getActiveTemporaryMitigations ?? _getActiveMitigations)?.Invoke() ?? [];
+        CollectionSync.Sync(
+            ActiveMitigations, items,
+            m => m.MitigationId, r => r.MitigationId,
+            m => new HeuristicMitigationRowViewModel(_inlineConfirm) { Record = m },
+            (r, m) => r.Record = m);
+        HasActiveMitigations = ActiveMitigations.Count > 0;
+    }
+
+    [RelayCommand]
+    private async Task ProbeMitigationNowAsync(string? mitigationId)
+    {
+        if (string.IsNullOrWhiteSpace(mitigationId) || _probeMitigationNow is null) return;
+        _inlineConfirm.Disarm();
+        if (await _probeMitigationNow(mitigationId))
+        {
+            ReloadFromStore();
+            _onCrossViewMutated?.Invoke();
+            _notifyFeedback("Started manual re-check for this target.", false);
+        }
+    }
+
+    [RelayCommand]
+    private async Task AlwaysAllowMitigationAsync(string? mitigationId)
+    {
+        if (string.IsNullOrWhiteSpace(mitigationId) || _alwaysAllowMitigation is null) return;
+        if (!_inlineConfirm.ArmOrConfirm($"mit-allow:{mitigationId}")) return;
+        if (await _alwaysAllowMitigation(mitigationId))
+        {
+            ReloadFromStore();
+            _onCrossViewMutated?.Invoke();
+            _notifyFeedback("Marked target Always Allowed; Heuristic will no longer auto-ignore it.", false);
+        }
+    }
+
+    [RelayCommand]
+    private async Task UndoMitigationAsync(string? mitigationId)
+    {
+        if (string.IsNullOrWhiteSpace(mitigationId) || _undoMitigation is null) return;
+        if (!_inlineConfirm.ArmOrConfirm($"mit-undo:{mitigationId}")) return;
+        if (await _undoMitigation(mitigationId))
+        {
+            ReloadFromStore();
+            _onCrossViewMutated?.Invoke();
+            _notifyFeedback("Reverted temporary mitigation and restored prior behavior.", false);
+        }
+    }
 
     partial void OnSearchTextChanged(string value) => ApplyFilters();
     partial void OnSelectedStatusFilterChanged(string value) => ApplyFilters();
@@ -305,6 +379,7 @@ public sealed partial class BlockersViewModel : ObservableObject
 
         var activeMitigations = _getActiveMitigations?.Invoke() ?? [];
         var alwaysAllowedKeys = _getAlwaysAllowedKeys?.Invoke();
+        RefreshActiveMitigations();
         _allRows = entities
             .Select(e =>
             {

@@ -9,7 +9,7 @@
     x:CompileBindings="True"
     x:DataType="vm:TimelineViewModel"
     Classes="window-surface">
-    <Grid Margin="22,18,22,22" RowDefinitions="Auto,Auto,Auto,Auto,Auto,*">
+    <Grid Margin="22,18,22,22" RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto,*">
         <!-- Header & Ghost Actions -->
         <Grid Grid.Row="0" ColumnDefinitions="*,Auto" ColumnSpacing="12" Margin="0,0,0,10">
             <StackPanel Grid.Column="0" Spacing="2">
@@ -198,8 +198,61 @@
             </StackPanel>
         </Border>
 
+        <!-- Active-Only Recent Unintended Wakeups Strip (Hidden When Empty) -->
+        <Border
+            x:Name="TimelineRecentWakeupsStrip"
+            Grid.Row="5"
+            Classes="card"
+            Padding="14,10"
+            Margin="0,0,0,12"
+            IsVisible="{Binding HasRecentGhostWakes}">
+            <StackPanel Spacing="6">
+                <StackPanel Spacing="1">
+                    <TextBlock Classes="card-title" Text="Recent Unintended Wakeups" />
+                    <TextBlock
+                        Classes="card-subtitle"
+                        Text="Wakeups where the PC resumed on its own with no keyboard or mouse activity."
+                        TextWrapping="Wrap" />
+                </StackPanel>
+                <ScrollViewer
+                    x:Name="TimelineRecentWakeupsScrollViewer"
+                    MaxHeight="132"
+                    VerticalScrollBarVisibility="Auto"
+                    HorizontalScrollBarVisibility="Disabled">
+                    <ItemsControl ItemsSource="{Binding RecentGhostWakes}">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate x:DataType="vm:GhostWakeRowViewModel">
+                                <Border Classes="inset" Padding="10,7" Margin="0,0,0,4">
+                                    <StackPanel Spacing="2">
+                                        <WrapPanel Orientation="Horizontal">
+                                            <TextBlock
+                                                Text="{Binding CanonicalWakeSource}"
+                                                FontWeight="SemiBold"
+                                                FontSize="12"
+                                                Foreground="{DynamicResource StatusWarnBrush}"
+                                                Margin="0,0,8,0" />
+                                            <TextBlock
+                                                Classes="tnum"
+                                                Text="{Binding WhenLocalText}"
+                                                FontSize="11.5"
+                                                Foreground="{DynamicResource TextMutedBrush}" />
+                                        </WrapPanel>
+                                        <TextBlock
+                                            Text="{Binding EvidenceSummary}"
+                                            FontSize="11.5"
+                                            Foreground="{DynamicResource TextSecondaryBrush}"
+                                            TextWrapping="Wrap" />
+                                    </StackPanel>
+                                </Border>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                </ScrollViewer>
+            </StackPanel>
+        </Border>
+
         <!-- Timeline Shared Table + TechnicalDetailsDrawer (Default Closed) -->
-        <Grid Grid.Row="5" ColumnDefinitions="*,Auto" ColumnSpacing="14">
+        <Grid Grid.Row="6" ColumnDefinitions="*,Auto" ColumnSpacing="14">
             <Border Grid.Column="0" Classes="table-shell">
                 <controls:TableViewport x:Name="TimelineTableViewport" MinTableWidth="660">
                     <Grid x:Name="TimelineTableGrid" RowDefinitions="Auto,*">
