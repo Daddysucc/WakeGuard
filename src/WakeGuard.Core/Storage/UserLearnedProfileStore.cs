@@ -470,7 +470,7 @@ public sealed partial class UserLearnedProfileStore
 
             if (!File.Exists(ProfileFilePath))
             {
-                var fromBackup = TryLoadAndMigrateFile(BackupFilePath, effectiveNow, out var backupEx);
+                var fromBackup = TryLoadAndMigrateFile(BackupFilePath, effectiveNow, out var backupEx, out _);
                 if (fromBackup is not null)
                 {
                     _diagnosticLogger?.Invoke($"Primary learned profile '{ProfileFilePath}' missing; recovered from .bak.", backupEx);
@@ -491,10 +491,32 @@ public sealed partial class UserLearnedProfileStore
                 return null;
             }
 
-            var loaded = TryLoadAndMigrateFile(ProfileFilePath, effectiveNow, out var primaryError);
+            var loaded = TryLoadAndMigrateFile(ProfileFilePath, effectiveNow, out var primaryError, out var primaryIsTransientIo);
             if (loaded is not null)
             {
                 return loaded;
+            }
+
+            if (primaryIsTransientIo)
+            {
+                _diagnosticLogger?.Invoke(
+                    $"Transient I/O error reading learned profile '{ProfileFilePath}'; skipping .corrupt copy and attempting read-only .bak fallback.",
+                    primaryError);
+
+                var fallback = TryLoadAndMigrateFile(BackupFilePath, effectiveNow, out var fallbackError, out _);
+                if (fallback is not null)
+                {
+                    return fallback;
+                }
+
+                if (fallbackError is not null)
+                {
+                    _diagnosticLogger?.Invoke(
+                        $"Backup learned profile '{BackupFilePath}' also failed to load during transient I/O lock.",
+                        fallbackError);
+                }
+
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(primaryError!).Throw();
             }
 
             _diagnosticLogger?.Invoke(
@@ -502,7 +524,7 @@ public sealed partial class UserLearnedProfileStore
                 primaryError);
             TryCopyCorruptFile(ProfileFilePath, CorruptBackupFilePath);
 
-            var recovered = TryLoadAndMigrateFile(BackupFilePath, effectiveNow, out var backupError);
+            var recovered = TryLoadAndMigrateFile(BackupFilePath, effectiveNow, out var backupError, out _);
             if (recovered is not null)
             {
                 _diagnosticLogger?.Invoke(
@@ -552,7 +574,7 @@ public sealed partial class UserLearnedProfileStore
                 continue;
             }
 
-            var migrated = TryLoadAndMigrateFile(legacyPath, nowUtc, out var err);
+            var migrated = TryLoadAndMigrateFile(legacyPath, nowUtc, out var err, out _);
             if (migrated is not null)
             {
                 _diagnosticLogger?.Invoke($"Migrated legacy learned profile from '{legacyPath}' to '{ProfileFilePath}'.", null);
@@ -569,12 +591,44 @@ public sealed partial class UserLearnedProfileStore
         return null;
     }
 
+    private static readonly int[] IoRetryBackoffMs = [25, 60, 120];
+
+    private static bool IsTransientIoException(Exception ex) =>
+        ex is IOException
+            and not FileNotFoundException
+            and not DirectoryNotFoundException
+            and not PathTooLongException;
+
+    private static T ExecuteWithIoRetry<T>(Func<T> action)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                return action();
+            }
+            catch (Exception ex) when (attempt < IoRetryBackoffMs.Length && IsTransientIoException(ex))
+            {
+                Thread.Sleep(IoRetryBackoffMs[attempt]);
+            }
+        }
+    }
+
+    private static void ExecuteWithIoRetry(Action action) =>
+        ExecuteWithIoRetry(() =>
+        {
+            action();
+            return 0;
+        });
+
     private static HeuristicBaselineState? TryLoadAndMigrateFile(
         string path,
         DateTimeOffset nowUtc,
-        out Exception? error)
+        out Exception? error,
+        out bool isTransientIoError)
     {
         error = null;
+        isTransientIoError = false;
         if (!File.Exists(path))
         {
             return null;
@@ -582,7 +636,12 @@ public sealed partial class UserLearnedProfileStore
 
         try
         {
-            var raw = File.ReadAllText(path);
+            var raw = ExecuteWithIoRetry(() =>
+            {
+                using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using var reader = new StreamReader(fs);
+                return reader.ReadToEnd();
+            });
             if (string.IsNullOrWhiteSpace(raw))
             {
                 error = new InvalidDataException("Profile file is empty.");
@@ -597,6 +656,12 @@ public sealed partial class UserLearnedProfileStore
             }
 
             return LearnedProfileMigrator.MigrateToCurrent(parsed, nowUtc);
+        }
+        catch (Exception ex) when (IsTransientIoException(ex))
+        {
+            error = ex;
+            isTransientIoError = true;
+            return null;
         }
         catch (Exception ex)
         {
@@ -662,7 +727,7 @@ public sealed partial class UserLearnedProfileStore
                 {
                     try
                     {
-                        File.Replace(tempPath, ProfileFilePath, BackupFilePath, ignoreMetadataErrors: true);
+                        ExecuteWithIoRetry(() => File.Replace(tempPath, ProfileFilePath, BackupFilePath, ignoreMetadataErrors: true));
                         return;
                     }
                     catch
@@ -670,7 +735,7 @@ public sealed partial class UserLearnedProfileStore
                         // Fall through to File.Move if atomic File.Replace is unsupported or blocked
                     }
                 }
-                File.Move(tempPath, ProfileFilePath, overwrite: true);
+                ExecuteWithIoRetry(() => File.Move(tempPath, ProfileFilePath, overwrite: true));
             }
             finally
             {

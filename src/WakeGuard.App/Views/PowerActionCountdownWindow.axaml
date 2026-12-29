@@ -110,7 +110,6 @@
                         Content="Do It Now"
                         Theme="{StaticResource SecondaryButton}"
                         Classes="accent"
-                        IsDefault="True"
                         Click="OnConfirmNowClick" />
                 </StackPanel>
             </Grid>

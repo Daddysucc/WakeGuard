@@ -94,6 +94,41 @@ public sealed class SleepControlCoordinator : IDisposable
             or PowerCompletionAction.LogOff;
 
     private volatile bool _disposed;
+    private int _factoryResetDepth;
+
+    private sealed class FactoryResetGateScope(SleepControlCoordinator owner) : IDisposable
+    {
+        private SleepControlCoordinator? _owner = owner;
+
+        public void Dispose()
+        {
+            var owner = Interlocked.Exchange(ref _owner, null);
+            if (owner is not null)
+            {
+                Interlocked.Decrement(ref owner._factoryResetDepth);
+            }
+        }
+    }
+
+    internal async Task<IDisposable> EnterFactoryResetGateAsync()
+    {
+        Interlocked.Increment(ref _factoryResetDepth);
+        await _tickLock.WaitAsync().ConfigureAwait(false);
+        _tickLock.Release();
+        return new FactoryResetGateScope(this);
+    }
+
+    private void TrySaveHeuristicBaseline(DateTimeOffset nowUtc, string context)
+    {
+        try
+        {
+            _configStore.SaveHeuristicBaseline(_baselineTracker.State, nowUtc);
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"SaveHeuristicBaseline failed ({context}): {ex.Message}");
+        }
+    }
 
     public SleepControlCoordinator(
         SleepControlConfigStore configStore,
@@ -196,7 +231,7 @@ public sealed class SleepControlCoordinator : IDisposable
             }
             if (baselineChanged)
             {
-                _configStore.SaveHeuristicBaseline(_baselineTracker.State, now);
+                TrySaveHeuristicBaseline(now, "startup-archetype");
             }
         }
 
@@ -219,7 +254,7 @@ public sealed class SleepControlCoordinator : IDisposable
         }
         if (baselineDirty)
         {
-            _configStore.SaveHeuristicBaseline(_baselineTracker.State, now);
+            TrySaveHeuristicBaseline(now, "startup-prune-gap");
         }
 
         var startup = Settings.StartupBehavior;
@@ -584,6 +619,10 @@ public sealed class SleepControlCoordinator : IDisposable
         await _tickLock.WaitAsync().ConfigureAwait(false);
         try
         {
+            if (_disposed)
+            {
+                return false;
+            }
             undone = _baselineTracker.UndoLearnedAdjustment(adjustmentId, now);
             if (undone.Count == 0)
             {
@@ -604,8 +643,14 @@ public sealed class SleepControlCoordinator : IDisposable
                         var removed = _heuristicEvaluator.UndoMitigation(mid);
                         if (removed is not null)
                         {
-                            await RevertSystemMitigationAsync(removed).ConfigureAwait(false);
+                            var cmdRes = await RevertSystemMitigationAsync(removed).ConfigureAwait(false);
                             revertedAny = true;
+                            if (removed.Kind.IsSystemChange() && !ShouldDropAfterRevert(removed, cmdRes))
+                            {
+                                removed.State = MitigationState.Active;
+                                _heuristicEvaluator.Mitigations.ActiveMitigations.Add(removed);
+                                LogFailedRevert(removed, cmdRes, "Undo learned adjustment", now);
+                            }
                         }
                     }
                 }
@@ -835,6 +880,10 @@ public sealed class SleepControlCoordinator : IDisposable
         await _tickLock.WaitAsync().ConfigureAwait(false);
         try
         {
+            if (_disposed)
+            {
+                return false;
+            }
             if (key.StartsWith("game:", StringComparison.OrdinalIgnoreCase))
             {
                 var exe = key["game:".Length..].Trim();
@@ -1020,11 +1069,23 @@ public sealed class SleepControlCoordinator : IDisposable
     /// <summary>Reverts all active temporary Heuristic mitigations (used by Reset Learning and Factory Reset).</summary>
     public async Task<int> RevertAllActiveMitigationsAsync(DateTimeOffset? nowOverrideUtc = null)
     {
+        var (reverted, _) = await RevertAllActiveMitigationsWithErrorsAsync(nowOverrideUtc).ConfigureAwait(false);
+        return reverted;
+    }
+
+    internal async Task<(int Reverted, IReadOnlyList<string> Errors)> RevertAllActiveMitigationsWithErrorsAsync(DateTimeOffset? nowOverrideUtc = null)
+    {
         var now = nowOverrideUtc ?? DateTimeOffset.UtcNow;
+        var failedMessages = new List<string>();
         await _tickLock.WaitAsync().ConfigureAwait(false);
         try
         {
-            return await RevertAllActiveMitigationsCoreAsync(now, saveMitigations: true).ConfigureAwait(false);
+            if (_disposed)
+            {
+                return (0, failedMessages);
+            }
+            var reverted = await RevertAllActiveMitigationsCoreAsync(now, saveMitigations: true, failedMessages).ConfigureAwait(false);
+            return (reverted, failedMessages);
         }
         finally
         {
@@ -1032,7 +1093,10 @@ public sealed class SleepControlCoordinator : IDisposable
         }
     }
 
-    private async Task<int> RevertAllActiveMitigationsCoreAsync(DateTimeOffset now, bool saveMitigations)
+    private async Task<int> RevertAllActiveMitigationsCoreAsync(
+        DateTimeOffset now,
+        bool saveMitigations,
+        List<string>? failedMessages = null)
     {
         var list = _heuristicEvaluator.Mitigations.ActiveMitigations.ToList();
         var reverted = 0;
@@ -1044,6 +1108,7 @@ public sealed class SleepControlCoordinator : IDisposable
                 if (!ShouldDropAfterRevert(m, cmdRes))
                 {
                     LogFailedRevert(m, cmdRes, "Revert all active mitigations", now);
+                    failedMessages?.Add($"Temporary mitigation ({m.Kind}) for {m.TargetName}: {cmdRes?.ErrorMessage ?? "revert failed"}");
                     continue;
                 }
             }
@@ -1072,6 +1137,10 @@ public sealed class SleepControlCoordinator : IDisposable
         await _tickLock.WaitAsync().ConfigureAwait(false);
         try
         {
+            if (_disposed)
+            {
+                return;
+            }
             await RevertAllActiveMitigationsCoreAsync(now, saveMitigations: false).ConfigureAwait(false);
             _heuristicEvaluator.Mitigations.AlwaysAllowedKeys.Clear();
             _configStore.SaveHeuristicMitigations(_heuristicEvaluator.Mitigations, now);
@@ -1113,6 +1182,20 @@ public sealed class SleepControlCoordinator : IDisposable
         await _tickLock.WaitAsync().ConfigureAwait(false);
         try
         {
+            if (_disposed)
+            {
+                return;
+            }
+            if (_heuristicEvaluator.Mitigations.ActiveMitigations.Any(m => m.Kind.IsSystemChange()))
+            {
+                await RevertAllActiveMitigationsCoreAsync(now, saveMitigations: false).ConfigureAwait(false);
+            }
+            var unrevertedSystem = _heuristicEvaluator.Mitigations.ActiveMitigations
+                .Where(m => m.Kind.IsSystemChange())
+                .ToList();
+
+            RestoreAutoSleepPowerPlanIfNeeded(now, ChangeInitiator.System);
+
             _powerController.ClearKeepAwakeHold();
             _isHeuristicHoldingAwake = false;
             _appliedHoldSignature = null;
@@ -1121,6 +1204,10 @@ public sealed class SleepControlCoordinator : IDisposable
             _lastResumeHandledUtc = null;
 
             _heuristicEvaluator.Mitigations.ActiveMitigations.Clear();
+            foreach (var kept in unrevertedSystem)
+            {
+                _heuristicEvaluator.Mitigations.ActiveMitigations.Add(kept);
+            }
             _heuristicEvaluator.Mitigations.GhostWakeIncidents.Clear();
             _heuristicEvaluator.Mitigations.AlwaysAllowedKeys.Clear();
             _heuristicEvaluator.Mitigations.WakelockHistory.Clear();
@@ -1231,6 +1318,10 @@ public sealed class SleepControlCoordinator : IDisposable
         await _tickLock.WaitAsync().ConfigureAwait(false);
         try
         {
+            if (_disposed)
+            {
+                throw new ObjectDisposedException(nameof(SleepControlCoordinator));
+            }
             result = _configStore.ImportLearnedProfileJson(
                 json,
                 now,
@@ -1266,6 +1357,17 @@ public sealed class SleepControlCoordinator : IDisposable
         await _tickLock.WaitAsync().ConfigureAwait(false);
         try
         {
+            if (_disposed)
+            {
+                return;
+            }
+
+            await RevertAllActiveMitigationsCoreAsync(now, saveMitigations: false).ConfigureAwait(false);
+            var unrevertedSystem = _heuristicEvaluator.Mitigations.ActiveMitigations
+                .Where(m => m.Kind.IsSystemChange())
+                .ToList();
+            RestoreAutoSleepPowerPlanIfNeeded(now, ChangeInitiator.System);
+
             lock (_settingsGate)
             {
                 _settings = _configStore.Load();
@@ -1281,6 +1383,16 @@ public sealed class SleepControlCoordinator : IDisposable
             var reloadedMitigations = _configStore.LoadHeuristicMitigations();
             _heuristicEvaluator.Mitigations.ActiveMitigations.Clear();
             _heuristicEvaluator.Mitigations.ActiveMitigations.AddRange(reloadedMitigations.ActiveMitigations);
+            foreach (var kept in unrevertedSystem)
+            {
+                var exists = _heuristicEvaluator.Mitigations.ActiveMitigations.Any(m =>
+                    string.Equals(m.MitigationId, kept.MitigationId, StringComparison.OrdinalIgnoreCase)
+                    || (m.Kind == kept.Kind && string.Equals(m.CanonicalKey, kept.CanonicalKey, StringComparison.OrdinalIgnoreCase)));
+                if (!exists)
+                {
+                    _heuristicEvaluator.Mitigations.ActiveMitigations.Add(kept);
+                }
+            }
             _heuristicEvaluator.Mitigations.GhostWakeIncidents.Clear();
             _heuristicEvaluator.Mitigations.GhostWakeIncidents.AddRange(reloadedMitigations.GhostWakeIncidents);
             _heuristicEvaluator.Mitigations.AlwaysAllowedKeys.Clear();
@@ -1301,6 +1413,11 @@ public sealed class SleepControlCoordinator : IDisposable
             _keepAwakeEvaluator.Reset(now, Settings.KeepAwake);
             _autoSleepEvaluator.Reset(now);
             _heuristicEvaluator.Reset(now);
+            if (unrevertedSystem.Count > 0)
+            {
+                _configStore.SaveHeuristicMitigations(_heuristicEvaluator.Mitigations, now);
+            }
+            ReconcileMitigationsOnStartup(now);
             if (Settings.Mode == SleepControlMode.KeepAwake)
             {
                 EnsureHoldApplied();
@@ -1320,6 +1437,10 @@ public sealed class SleepControlCoordinator : IDisposable
         await _tickLock.WaitAsync().ConfigureAwait(false);
         try
         {
+            if (_disposed)
+            {
+                return false;
+            }
             removed = _heuristicEvaluator.UndoMitigation(mitigationId);
             if (removed is null)
             {
@@ -1366,6 +1487,10 @@ public sealed class SleepControlCoordinator : IDisposable
         await _tickLock.WaitAsync().ConfigureAwait(false);
         try
         {
+            if (_disposed)
+            {
+                return false;
+            }
             rec = _heuristicEvaluator.StartProbeNow(mitigationId, now, Settings.Heuristic);
             if (rec is null)
             {
@@ -1410,17 +1535,29 @@ public sealed class SleepControlCoordinator : IDisposable
     public async Task<bool> AlwaysAllowHeuristicTargetAsync(string mitigationIdOrKey, DateTimeOffset? nowOverrideUtc = null)
     {
         var now = nowOverrideUtc ?? DateTimeOffset.UtcNow;
-        IReadOnlyList<TemporaryMitigationRecord> removed;
+        List<TemporaryMitigationRecord> actuallyRemoved = [];
         await _tickLock.WaitAsync().ConfigureAwait(false);
         try
         {
+            if (_disposed)
+            {
+                return false;
+            }
             var byId = _heuristicEvaluator.Mitigations.ActiveMitigations
                 .FirstOrDefault(m => string.Equals(m.MitigationId, mitigationIdOrKey, StringComparison.OrdinalIgnoreCase));
             var targetKey = !string.IsNullOrWhiteSpace(byId?.CanonicalKey) ? byId!.CanonicalKey : mitigationIdOrKey;
-            removed = _heuristicEvaluator.MarkAlwaysAllowed(targetKey);
+            var removed = _heuristicEvaluator.MarkAlwaysAllowed(targetKey);
             foreach (var r in removed)
             {
-                _ = await RevertSystemMitigationAsync(r).ConfigureAwait(false);
+                var cmdRes = await RevertSystemMitigationAsync(r).ConfigureAwait(false);
+                if (r.Kind.IsSystemChange() && !ShouldDropAfterRevert(r, cmdRes))
+                {
+                    r.State = MitigationState.Active;
+                    _heuristicEvaluator.Mitigations.ActiveMitigations.Add(r);
+                    LogFailedRevert(r, cmdRes, "Always allow target", now);
+                    continue;
+                }
+                actuallyRemoved.Add(r);
             }
             _configStore.SaveHeuristicMitigations(_heuristicEvaluator.Mitigations, now);
         }
@@ -1429,7 +1566,7 @@ public sealed class SleepControlCoordinator : IDisposable
             _tickLock.Release();
         }
 
-        foreach (var r in removed)
+        foreach (var r in actuallyRemoved)
         {
             if (!string.IsNullOrWhiteSpace(r.CanonicalKey))
             {
@@ -1468,11 +1605,11 @@ public sealed class SleepControlCoordinator : IDisposable
                 nowUtc: now);
         }
 
-        if (removed.Count > 0)
+        if (actuallyRemoved.Count > 0)
         {
             _onMitigationsChanged?.Invoke();
         }
-        return removed.Count > 0;
+        return actuallyRemoved.Count > 0;
     }
 
     public bool RemoveAlwaysAllowedKey(string? canonicalKey, string? canonicalName, DateTimeOffset? nowOverrideUtc = null)
@@ -1762,7 +1899,7 @@ public sealed class SleepControlCoordinator : IDisposable
 
     public async Task<SleepControlLiveState> TickAsync(DateTimeOffset nowUtc)
     {
-        if (_disposed)
+        if (_disposed || Volatile.Read(ref _factoryResetDepth) > 0)
         {
             return LatestState!;
         }
@@ -1780,6 +1917,10 @@ public sealed class SleepControlCoordinator : IDisposable
 
         try
         {
+            if (_disposed || Volatile.Read(ref _factoryResetDepth) > 0)
+            {
+                return LatestState!;
+            }
             if (Settings.Mode == SleepControlMode.KeepAwake)
             {
                 EnsureHoldApplied();
@@ -1839,7 +1980,7 @@ public sealed class SleepControlCoordinator : IDisposable
                     nowUtc,
                     _powerController.IsModernStandbyS0ix(),
                     _powerController.IsHibernateAvailable());
-                await HandleHeuristicEvaluationAsync(heuristicEval, nowUtc, telemetry.GameDetection?.ProcessName).ConfigureAwait(false);
+                await HandleHeuristicEvaluationAsync(heuristicEval, nowUtc, telemetry.IsOnBattery, telemetry.GameDetection?.ProcessName).ConfigureAwait(false);
                 try
                 {
                     _historyRecorder.Observe(heuristicEval, _isHeuristicHoldingAwake, nowUtc);
@@ -2485,12 +2626,16 @@ public sealed class SleepControlCoordinator : IDisposable
         }
     }
 
-    private async Task HandleHeuristicEvaluationAsync(HeuristicEvaluationResult eval, DateTimeOffset nowUtc, string? activeGameProcessName = null)
+    private async Task HandleHeuristicEvaluationAsync(
+        HeuristicEvaluationResult eval,
+        DateTimeOffset nowUtc,
+        bool isOnBattery = false,
+        string? activeGameProcessName = null)
     {
         // Persist baseline immediately when adaptation events occurred, without cluttering Windows change_log
         if (eval.AdaptationEvents.Count > 0)
         {
-            _configStore.SaveHeuristicBaseline(_baselineTracker.State, nowUtc);
+            TrySaveHeuristicBaseline(nowUtc, "adaptation");
             if (_heuristicEvaluator.Mitigations.ActiveMitigations.Count > 0)
             {
                 _configStore.SaveHeuristicMitigations(_heuristicEvaluator.Mitigations, nowUtc);
@@ -2504,7 +2649,7 @@ public sealed class SleepControlCoordinator : IDisposable
                 _baselineTracker.PruneUnusedAppEntries(nowUtc);
                 _lastAppPruneUtc = nowUtc;
             }
-            _configStore.SaveHeuristicBaseline(_baselineTracker.State, nowUtc);
+            TrySaveHeuristicBaseline(nowUtc, "periodic");
             _lastBaselinePersistUtc = nowUtc;
         }
 
@@ -2663,7 +2808,7 @@ public sealed class SleepControlCoordinator : IDisposable
                 {
                     _heuristicEvaluator.RecordUserCancelOrDelay(TimeSpan.FromMinutes(15), nowUtc);
                     LogDecisionEvent(DecisionLogEntry.Cancel, nowUtc, "delay +15m");
-                    _configStore.SaveHeuristicBaseline(_baselineTracker.State, nowUtc);
+                    TrySaveHeuristicBaseline(nowUtc, "delay");
                     _lastBaselinePersistUtc = nowUtc;
                     AppendLog(
                         ChangeActionType.PowerActionCancelled,
@@ -2683,7 +2828,7 @@ public sealed class SleepControlCoordinator : IDisposable
                 {
                     _heuristicEvaluator.RecordUserCancelOrDelay(eval.QuietTarget, nowUtc);
                     LogDecisionEvent(DecisionLogEntry.Cancel, nowUtc, "cancelled");
-                    _configStore.SaveHeuristicBaseline(_baselineTracker.State, nowUtc);
+                    TrySaveHeuristicBaseline(nowUtc, "cancel");
                     _lastBaselinePersistUtc = nowUtc;
                     AppendLog(
                         ChangeActionType.PowerActionCancelled,
@@ -2729,7 +2874,8 @@ public sealed class SleepControlCoordinator : IDisposable
                 isLowBatteryOverride: eval.IsLowBatterySafetyOverrideActive,
                 isEmergencyHibernate: eval.IsEmergencyHibernateActive,
                 adaptiveHibernateReason: _heuristicEvaluator.HibernateReason,
-                emergencyReason: eval.EmergencyHibernateReason);
+                emergencyReason: eval.EmergencyHibernateReason,
+                allowHibernateOnS0ix: !isOnBattery && Settings.Heuristic.AdaptiveHibernateOnAc);
 
             var effectiveAction = policy.EffectiveSleepAction;
             string? fallbackNote = effectiveAction == PowerCompletionAction.Sleep && action == PowerCompletionAction.Hibernate
@@ -2765,7 +2911,7 @@ public sealed class SleepControlCoordinator : IDisposable
             }
             _heuristicEvaluator.Reset(nowUtc);
             LogDecisionEvent(DecisionLogEntry.Sleep, nowUtc, effectiveAction.ToString());
-            _configStore.SaveHeuristicBaseline(_baselineTracker.State, nowUtc);
+            TrySaveHeuristicBaseline(nowUtc, "pre-power-action");
 
             var useS0ixCooperativeSleep = policy.Mode == StandbyMode.ModernStandbyS0ix
                 && effectiveAction == PowerCompletionAction.Sleep
@@ -2898,7 +3044,6 @@ public sealed class SleepControlCoordinator : IDisposable
             if (acquired)
             {
                 try { _tickLock.Release(); } catch { }
-                try { _tickLock.Dispose(); } catch { }
             }
         }
     }
@@ -2918,6 +3063,10 @@ public sealed class SleepControlCoordinator : IDisposable
         try
         {
             locked = _tickLock.Wait(TimeSpan.FromSeconds(2));
+            if (_disposed)
+            {
+                return;
+            }
             var now = DateTimeOffset.UtcNow;
             _configStore.SaveHeuristicBaseline(_baselineTracker.State, now);
             _configStore.SaveHeuristicMitigations(_heuristicEvaluator.Mitigations, now);
@@ -2931,7 +3080,7 @@ public sealed class SleepControlCoordinator : IDisposable
         {
             if (locked)
             {
-                _tickLock.Release();
+                try { _tickLock.Release(); } catch { }
             }
         }
     }
@@ -3076,6 +3225,15 @@ public sealed class SleepControlCoordinator : IDisposable
             case HeuristicMitigationEventKind.TemporarySystemMitigationRequested when me.Mitigation is { } m:
             {
                 var res = await ApplySystemMitigationAsync(m).ConfigureAwait(false);
+                if (_disposed)
+                {
+                    if (res is not { Succeeded: false })
+                    {
+                        try { await RevertSystemMitigationAsync(m).ConfigureAwait(false); } catch { }
+                        _heuristicEvaluator.Mitigations.ActiveMitigations.Remove(m);
+                    }
+                    break;
+                }
                 if (res is { Succeeded: false })
                 {
                     m.Kind = m.Kind.IsGhostWakeKind()
@@ -3130,6 +3288,15 @@ public sealed class SleepControlCoordinator : IDisposable
                     && Settings.Heuristic.EnableTemporarySystemMitigations)
                 {
                     res = await ApplySystemMitigationAsync(mr).ConfigureAwait(false);
+                    if (_disposed)
+                    {
+                        if (res is not { Succeeded: false })
+                        {
+                            try { await RevertSystemMitigationAsync(mr).ConfigureAwait(false); } catch { }
+                            _heuristicEvaluator.Mitigations.ActiveMitigations.Remove(mr);
+                        }
+                        break;
+                    }
                     if (res is { Succeeded: false })
                     {
                         mr.Kind = mr.Kind == MitigationKind.TemporaryRequestOverride

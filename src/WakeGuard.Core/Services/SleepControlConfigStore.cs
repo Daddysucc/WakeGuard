@@ -167,10 +167,17 @@ public sealed class SleepControlConfigStore
     {
         if (_userProfileStore is not null)
         {
-            var perUser = _userProfileStore.Load();
-            if (perUser is not null)
+            try
             {
-                return perUser;
+                var perUser = _userProfileStore.Load();
+                if (perUser is not null)
+                {
+                    return perUser;
+                }
+            }
+            catch (IOException ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"LoadHeuristicBaseline skipped due to I/O lock: {ex.Message}");
             }
         }
 

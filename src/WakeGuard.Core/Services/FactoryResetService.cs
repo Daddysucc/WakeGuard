@@ -47,17 +47,23 @@ public sealed class FactoryResetService
         var now = nowOverrideUtc ?? DateTimeOffset.UtcNow;
         var errors = new List<string>();
 
+        using var _ = await _coordinator.EnterFactoryResetGateAsync().ConfigureAwait(false);
+
         // 1. Always revert active temporary mitigations FIRST before wiping any state.
-        var tempReverted = await _coordinator.RevertAllActiveMitigationsAsync(now).ConfigureAwait(false);
+        var (tempReverted, tempErrors) = await _coordinator.RevertAllActiveMitigationsWithErrorsAsync(now).ConfigureAwait(false);
+        if (tempErrors.Count > 0)
+        {
+            errors.AddRange(tempErrors);
+        }
 
         // 2. Optionally revert persistent WakeGuard-applied OS overrides / power plan / wake-device changes.
         var osReverted = 0;
-        var osErrors = 0;
+        var osErrors = tempErrors.Count;
         if (revertOsChanges)
         {
             var revertRes = await _revertAllService.ExecuteRevertAllAsync(now, readBackVerifier, ct).ConfigureAwait(false);
             osReverted = revertRes.SucceededCount;
-            osErrors = revertRes.FailedCount;
+            osErrors += revertRes.FailedCount;
             if (revertRes.Errors.Count > 0)
             {
                 errors.AddRange(revertRes.Errors);

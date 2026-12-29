@@ -318,10 +318,10 @@ public sealed class HeuristicsV131AuditTests
         Assert.Equal(AppCareVerdict.Unknown, tracker.GetAppCare("render"));
 
         // Clean sleep (>10m) updates lambda upward
-        eval.Reset(T0.AddHours(2));
-        eval.NoteSleepExecuted(T0.AddHours(2));
-        eval.BeginPostWakeObservation(null, T0.AddHours(4));
-        var lambdaAfterClean = tracker.State.AdaptiveLambdaOffsetByDaypart[HeuristicBaselineTracker.GetDaypartIndex(T0.AddHours(2))];
+        eval.Reset(T0.AddMinutes(30));
+        eval.NoteSleepExecuted(T0.AddMinutes(30));
+        eval.BeginPostWakeObservation(null, T0.AddMinutes(60));
+        var lambdaAfterClean = tracker.State.AdaptiveLambdaOffsetByDaypart[HeuristicBaselineTracker.GetDaypartIndex(T0.AddMinutes(30))];
         Assert.True(lambdaAfterClean > lambdaAfterCancel, $"expected {lambdaAfterClean} > {lambdaAfterCancel}");
     }
 

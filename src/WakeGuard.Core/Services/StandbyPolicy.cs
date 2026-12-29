@@ -22,7 +22,8 @@ public static class StandbyPolicy
         bool isLowBatteryOverride,
         bool isEmergencyHibernate,
         string? adaptiveHibernateReason = null,
-        string? emergencyReason = null)
+        string? emergencyReason = null,
+        bool allowHibernateOnS0ix = false)
     {
         var isS0ix = capabilities.IsModernStandbyS0ix || capabilities.StandbyMode == StandbyMode.ModernStandbyS0ix;
         var resolvedMode = isS0ix
@@ -63,7 +64,7 @@ public static class StandbyPolicy
 
         if (configuredAction == PowerCompletionAction.Sleep && preferAdaptiveHibernate)
         {
-            if (isS0ix)
+            if (isS0ix && !allowHibernateOnS0ix)
             {
                 return new StandbyPolicyDecision(
                     resolvedMode,

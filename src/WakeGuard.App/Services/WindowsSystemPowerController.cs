@@ -26,15 +26,24 @@ public sealed partial class WindowsSystemPowerController : ISystemPowerControlle
     private static readonly IntPtr HwndBroadcast = new(0xFFFF);
 
     private readonly IProcessRunner _runner;
+    private readonly Func<(bool Ok, bool SystemS4, bool HiberFilePresent)>? _hibernateProbe;
     private readonly SystemPowerCapabilities _startupCapabilities;
     private Win32HiddenWindow? _topLevelSink;
     private bool _hasActiveKeepAwakeHold;
     private bool _disposed;
 
     public WindowsSystemPowerController(IProcessRunner runner)
+        : this(runner, hibernateProbe: null)
+    {
+    }
+
+    internal WindowsSystemPowerController(
+        IProcessRunner runner,
+        Func<(bool Ok, bool SystemS4, bool HiberFilePresent)>? hibernateProbe)
     {
         _runner = runner;
-        _startupCapabilities = ProbePowerCapabilities();
+        _hibernateProbe = hibernateProbe;
+        _startupCapabilities = ProbePowerCapabilities(_hibernateProbe);
     }
 
     public string CurrentExecutionStateSummary { get; private set; } = "ES_CONTINUOUS (None)";
@@ -132,16 +141,39 @@ public sealed partial class WindowsSystemPowerController : ISystemPowerControlle
                 : "SetThreadExecutionState(ES_CONTINUOUS)");
     }
 
-    public SystemPowerCapabilities GetPowerCapabilities() => _startupCapabilities;
+    public SystemPowerCapabilities GetPowerCapabilities() =>
+        _startupCapabilities with { IsHibernateAvailable = IsHibernateAvailable() };
 
-    public bool IsHibernateAvailable() =>
-        _startupCapabilities.IsHibernateAvailable
-        || (TryReadPowerCapabilities(out var caps) && caps.SystemS4 != 0 && caps.HiberFilePresent != 0);
+    public bool IsHibernateAvailable()
+    {
+        if (_hibernateProbe is not null)
+        {
+            var probe = _hibernateProbe();
+            return probe.Ok ? (probe.SystemS4 && probe.HiberFilePresent) : _startupCapabilities.IsHibernateAvailable;
+        }
+
+        return TryReadPowerCapabilities(out var caps)
+            ? (caps.SystemS4 != 0 && caps.HiberFilePresent != 0)
+            : _startupCapabilities.IsHibernateAvailable;
+    }
 
     public bool IsModernStandbyS0ix() => _startupCapabilities.IsModernStandbyS0ix;
 
-    private static SystemPowerCapabilities ProbePowerCapabilities()
+    private static SystemPowerCapabilities ProbePowerCapabilities(
+        Func<(bool Ok, bool SystemS4, bool HiberFilePresent)>? hibernateProbe = null)
     {
+        if (hibernateProbe is not null)
+        {
+            var probe = hibernateProbe();
+            return new SystemPowerCapabilities(
+                StandbyMode: StandbyMode.ClassicS3,
+                IsModernStandbyS0ix: false,
+                SupportsS3: true,
+                IsHibernateAvailable: probe.Ok ? (probe.SystemS4 && probe.HiberFilePresent) : true,
+                HasLid: false,
+                HasBattery: false);
+        }
+
         if (!TryReadPowerCapabilities(out var caps))
         {
             return new SystemPowerCapabilities(

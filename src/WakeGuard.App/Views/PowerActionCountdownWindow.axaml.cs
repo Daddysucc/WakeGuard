@@ -11,6 +11,7 @@ public partial class PowerActionCountdownWindow : Window, IResultWindow<Countdow
 {
     private readonly string _actionVerb;
     private readonly int _totalSeconds;
+    private readonly bool _isDestructive;
     private readonly DispatcherTimer _timer;
     private int _remainingSeconds;
     private bool _decided;
@@ -30,6 +31,7 @@ public partial class PowerActionCountdownWindow : Window, IResultWindow<Countdow
         _actionVerb = request.ActionLabel;
         _totalSeconds = Math.Max(1, request.CountdownSeconds);
         _remainingSeconds = _totalSeconds;
+        _isDestructive = NotificationPolicy.IsDestructivePowerAction(request);
 
         HeadlineText.Text = request.Headline;
         ReasonText.Text = request.Reason;
@@ -46,6 +48,10 @@ public partial class PowerActionCountdownWindow : Window, IResultWindow<Countdow
         {
             WindowCorners.Round(TryGetPlatformHandle()?.Handle ?? 0);
             _timer.Start();
+            if (_isDestructive)
+            {
+                CancelButton.Focus();
+            }
         };
         Closing += (_, _) =>
         {
