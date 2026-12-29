@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.3.0
+
+A major upgrade to **Heuristic Auto-Sleep**, a redesigned 24-hour activity dashboard, and a cleaner, more intuitive Settings layout with full undo/restore transparency.
+
+### Smarter Heuristic Auto-Sleep
+- **Unified adaptive sleep & display-off timing:** Wait times now adapt smoothly to your 24-hour / 7-day habits, foreground apps, and recent return patterns—cutting idle waste while avoiding premature sleeps.
+- **Adaptive wakelock scoring:** WakeGuard now learns which apps, services, and drivers reliably hold real work versus which go silent and stall sleep, handling display-only locks separately from system sleep locks.
+- **Better real-world detection:** Fixed phantom Windows Explorer copy holds, improved unfocused/alt-tabbed background game detection, isolated silent audio drivers, filtered always-resident background daemons, and hardened sleep/resume clock-jump handling.
+- **Fixed display turn-off reliability:** Resolved a Windows `PostMessageW` issue preventing display-off actions from firing consistently.
+
+### Redesigned UI & Information Architecture
+- **Sleeker 24-hour hero graph & compact dashboard:** Quiet recessed sleep bands, single smooth activity curve, docked state ribbon, clearer `"Keeps awake"` threshold indicator, and full fit inside the default launch window.
+- **Reorganized `Heuristic` view:** Split into three focused tabs — **Overview** (plain-English explanation of what's driving WakeGuard and why), **Activity & Locks** (jitter-free live telemetry, active mitigations, unintended wakeups, and collapsible Technical Details), and **Tuning**.
+- **New `Games, Media & Presence` page:** Extracted shared completion actions, game detection/filter lists, and remote streaming rules (RDP, Sunshine, Parsec, Moonlight) into their own top-level page under **Manage**, slimming **General** down to app & system settings.
+- **Unified history & blockers:** Active temporary mitigations now surface directly in **Blockers & Overrides**, recent unintended wakeups appear in **Sleep Timeline**, and Windows System Shortcuts moved to **Power & Wake Devices**.
+
+### Reversibility, Safety & Polish
+- **Every `Undo`, `Ignore`, and `Always Allow` is now visible & reversible:** Review and restore any locked rule from **Locked & Ignored**, **Games, Media & Presence**, **Blockers & Overrides**, or directly inline in **Change Log**.
+- **Safer confirmations & resets:** Added zero-jitter inline 2-step `Confirm?` buttons for reversible actions, moved **Reset Learning** into **General → Data & Reset**, and added **Reset Everything** (which safely reverts WakeGuard-applied Windows overrides before clearing local data).
+- **App-wide readability sweep:** Standardized local timestamps, proper singular/plural counts, plain-English hold status badges, and humanized `Change Log` descriptions.
+
 ## 1.2.1
 
 - **Locked, non-shifting data tables:** Replaced auto-expanding horizontal scroll containers with a finite-width table viewport across *Signal Health & Dynamic Pruning*, *Sleep Timeline*, *Blockers & Overrides*, *Power & Wake Devices*, *Change Log*, *Dashboard*, and *Setup Wizard*, preventing unintended horizontal table scrolling and row-by-row column shifting when live text updates or long paths/names appear. *Signal Health & Dynamic Pruning* data columns are now right-aligned with clean multi-line wrapping and ellipsis truncation.
