@@ -160,7 +160,7 @@ public sealed class HeuristicJudgementTests
         for (var i = 1; i <= 180; i++)
         {
             now += Tick;
-            last = eval.Evaluate(cfg, Snapshot(TimeSpan.FromMinutes(60 + i / 2.0), reqs: [ExportRequest], owners: Owner(3.0, 0)), now);
+            last = eval.Evaluate(cfg, Snapshot(TimeSpan.FromMinutes(60 + i / 2.0), reqs: [ExportRequest], owners: Owner(HeuristicAutoSleepEvaluator.GetOwnerBusyCpuThreshold() + 1.0, 0)), now);
         }
 
         Assert.Empty(eval.Mitigations.ActiveMitigations);
@@ -178,7 +178,7 @@ public sealed class HeuristicJudgementTests
         for (var i = 1; i <= 2 * 60 * 5 && double.IsNaN(mitigatedAtMinutes); i++)
         {
             now += Tick;
-            eval.Evaluate(cfg, Snapshot(TimeSpan.FromMinutes(60 + i / 2.0), reqs: [ExportRequest], owners: Owner(3.0, 0)), now);
+            eval.Evaluate(cfg, Snapshot(TimeSpan.FromMinutes(60 + i / 2.0), reqs: [ExportRequest], owners: Owner(HeuristicAutoSleepEvaluator.GetOwnerBusyCpuThreshold() + 1.0, 0)), now);
             if (eval.Mitigations.ActiveMitigations.Count > 0)
             {
                 mitigatedAtMinutes = i / 2.0;
