@@ -390,6 +390,7 @@ public sealed class Phase1AUiStabilityTests(AvaloniaHeadlessFixture fx)
                         "ctx.wakelock.2", "Legacy Kernel Caller", "Active", "—", 0.0, 0.0, 0.0,
                         SignalReliabilityStatus.Active, false, "Kernel hold")
                 });
+                heurVm.SelectedSubTab = HeuristicSubTab.Activity;
                 var heurView = new HeuristicView { DataContext = heurVm };
                 var hHost = new Window { Width = 1000, Height = 760, Content = heurView };
                 hHost.Show();
@@ -547,6 +548,7 @@ public sealed class Phase1AUiStabilityTests(AvaloniaHeadlessFixture fx)
                     heurVm.SignalRows.Add(longWakelockRow);
                     heurVm.SignalRows.Add(screenRow);
 
+                    heurVm.SelectedSubTab = HeuristicSubTab.Activity;
                     var heurView = new HeuristicView { DataContext = heurVm };
                     var hHost = new Window { Width = 1180, Height = 800, Content = heurView };
                     hHost.Show();
@@ -793,6 +795,7 @@ public sealed class Phase1AUiStabilityTests(AvaloniaHeadlessFixture fx)
                         var ratio = ContrastRatio(accentColor, cardColor);
                         Assert.True(ratio >= 4.5, $"AccentTextBrush on CardBrush contrast in {variant} is {ratio:F2}:1 (< 4.5:1).");
 
+                        heurVm.SelectedSubTab = HeuristicSubTab.Activity;
                         var themeHost = new Window { Width = 1000, Height = 760, Content = new HeuristicView { DataContext = heurVm } };
                         themeHost.Show();
                         themeHost.UpdateLayout();
@@ -1070,6 +1073,7 @@ public sealed class Phase1AUiStabilityTests(AvaloniaHeadlessFixture fx)
                 Assert.DoesNotContain("0m of it while you were away", heurVm.ActiveMitigations[0].EvidenceSummary, StringComparison.OrdinalIgnoreCase);
                 Assert.Contains("1m total)", heurVm.ActiveMitigations[0].EvidenceSummary, StringComparison.OrdinalIgnoreCase);
 
+                heurVm.SelectedSubTab = HeuristicSubTab.Activity;
                 var heurView = new HeuristicView { DataContext = heurVm };
                 var hHost = new Window { Width = 1000, Height = 760, Content = heurView };
                 hHost.Show();
@@ -1077,9 +1081,9 @@ public sealed class Phase1AUiStabilityTests(AvaloniaHeadlessFixture fx)
                 hHost.UpdateLayout();
 
                 var signalList = Assert.IsType<ListBox>(heurView.FindControl<ListBox>("SignalRowsListBox"));
-                var stuckCard = Assert.IsType<Border>(heurView.FindControl<Border>("StuckPowerLocksCard"));
+                var belowCard = Assert.IsType<Border>(heurView.FindControl<Border>("ActiveMitigationsCard"));
                 var initialListHeight = signalList.Bounds.Height;
-                var initialCardY = stuckCard.TranslatePoint(default, heurView)?.Y ?? 0;
+                var initialCardY = belowCard.TranslatePoint(default, heurView)?.Y ?? 0;
                 var initialHeights = signalList.GetVisualDescendants().OfType<Border>()
                     .Where(b => b.Classes.Contains("table-row"))
                     .Select(b => b.Bounds.Height)
@@ -1092,7 +1096,7 @@ public sealed class Phase1AUiStabilityTests(AvaloniaHeadlessFixture fx)
                 hHost.UpdateLayout();
 
                 var afterListHeight = signalList.Bounds.Height;
-                var afterCardY = stuckCard.TranslatePoint(default, heurView)?.Y ?? 0;
+                var afterCardY = belowCard.TranslatePoint(default, heurView)?.Y ?? 0;
                 var afterHeights = signalList.GetVisualDescendants().OfType<Border>()
                     .Where(b => b.Classes.Contains("table-row"))
                     .Select(b => b.Bounds.Height)
@@ -1170,9 +1174,8 @@ public sealed class Phase1AUiStabilityTests(AvaloniaHeadlessFixture fx)
                 var allHeurButtons = heurView.GetVisualDescendants().OfType<Button>().ToList();
                 Assert.DoesNotContain(allHeurButtons, b => string.Equals(b.Content?.ToString(), "Reset Learning", StringComparison.Ordinal));
                 Assert.DoesNotContain(allHeurButtons, b => string.Equals(b.Content?.ToString(), "Probe Now", StringComparison.Ordinal));
-                Assert.Contains(allHeurButtons, b => string.Equals(b.Content?.ToString(), "Re-check Now", StringComparison.Ordinal));
 
-                var ignoreBtn = Assert.Single(allHeurButtons, b => string.Equals(b.Content?.ToString(), "Ignore", StringComparison.Ordinal));
+                var ignoreBtn = Assert.Single(allHeurButtons, b => b.IsVisible && string.Equals(b.Content?.ToString(), "Ignore", StringComparison.Ordinal));
                 var ignoreWidthBefore = ignoreBtn.Bounds.Width;
                 var ignoreXBefore = ignoreBtn.TranslatePoint(default, heurView)?.X ?? 0;
                 Assert.False(heurVm.InlineConfirm.ArmOrConfirm("learn:adj-1"));
@@ -1184,8 +1187,13 @@ public sealed class Phase1AUiStabilityTests(AvaloniaHeadlessFixture fx)
                 hHost.UpdateLayout();
                 Assert.Equal("Ignore", ignoreBtn.Content?.ToString());
 
-                var allowBtn = Assert.Single(allHeurButtons, b => string.Equals(b.Content?.ToString(), "Always Allow", StringComparison.Ordinal));
-                var undoBtn = Assert.Single(allHeurButtons, b => string.Equals(b.Content?.ToString(), "Undo", StringComparison.Ordinal));
+                // Switch to Activity & Locks sub-tab to verify Re-check Now, Always Allow, and Undo buttons
+                heurVm.SelectedSubTab = HeuristicSubTab.Activity;
+                hHost.UpdateLayout();
+                allHeurButtons = heurView.GetVisualDescendants().OfType<Button>().ToList();
+                Assert.Contains(allHeurButtons, b => b.IsEffectivelyVisible && string.Equals(b.Content?.ToString(), "Re-check Now", StringComparison.Ordinal));
+                var allowBtn = Assert.Single(allHeurButtons, b => b.IsEffectivelyVisible && string.Equals(b.Content?.ToString(), "Always Allow", StringComparison.Ordinal));
+                var undoBtn = Assert.Single(allHeurButtons, b => b.IsEffectivelyVisible && string.Equals(b.Content?.ToString(), "Undo", StringComparison.Ordinal));
                 var allowW0 = allowBtn.Bounds.Width;
                 var undoW0 = undoBtn.Bounds.Width;
                 var undoX0 = undoBtn.TranslatePoint(default, heurView)?.X ?? 0;
@@ -1309,6 +1317,90 @@ public sealed class Phase1AUiStabilityTests(AvaloniaHeadlessFixture fx)
                 Assert.Equal("Restored", originalAfter.ResultBadgeText);
                 Assert.Contains(settingsVm.ChangeLogEntries, r => r.Entry.SettingKey == "restored:game:wow");
                 clHost.Close();
+            });
+        }
+        finally
+        {
+            try { if (File.Exists(dbPath)) File.Delete(dbPath); } catch { }
+            try { if (File.Exists(profilePath)) File.Delete(profilePath); } catch { }
+        }
+    }
+
+    [Fact]
+    public void Phase4B_HeuristicSubTabs_SwitchCleanly_ShowActiveCountBadge_AndFit780x640()
+    {
+        var dbPath = Path.Combine(Path.GetTempPath(), $"wg-p4b-ui-{Guid.NewGuid():N}.db");
+        var profilePath = Path.Combine(Path.GetTempPath(), $"wg-p4b-prof-{Guid.NewGuid():N}.json");
+        try
+        {
+            var db = new WakeGuardDatabase(dbPath, disablePooling: true);
+            db.Initialize();
+            var store = new WakeGuardStore(db);
+            var configStore = new SleepControlConfigStore(store, new UserLearnedProfileStore(profilePath));
+            var dialogs = new DialogService(store);
+            using var sleepControl = new SleepControlService(configStore, store, new StubTelemetry(), new StubPower(true), () => false, () => [], () => null);
+
+            fx.RunOnUi(() =>
+            {
+                var heurVm = new HeuristicViewModel(sleepControl, dialogs, (_, _) => { });
+                var heurView = new HeuristicView { DataContext = heurVm };
+                var host = new Window { Width = 780, Height = 640, Content = heurView };
+                host.Show();
+                host.UpdateLayout();
+
+                var overviewPanel = Assert.IsType<StackPanel>(heurView.FindControl<StackPanel>("OverviewTabPanel"));
+                var activityPanel = Assert.IsType<StackPanel>(heurView.FindControl<StackPanel>("ActivityTabPanel"));
+                var tuningPanel = Assert.IsType<Grid>(heurView.FindControl<Grid>("TuningTabPanel"));
+                var expander = Assert.IsType<Expander>(heurView.FindControl<Expander>("TechnicalDetailsExpander"));
+
+                Assert.Equal(HeuristicSubTab.Overview, heurVm.SelectedSubTab);
+                Assert.True(overviewPanel.IsVisible);
+                Assert.False(activityPanel.IsVisible);
+                Assert.False(tuningPanel.IsVisible);
+                Assert.False(expander.IsExpanded);
+                Assert.Equal("Activity & Locks", heurVm.ActivityTabLabel);
+                Assert.DoesNotContain(heurVm.NarrativeYourRoutineText, heurVm.RoutineStatusBannerText, StringComparison.OrdinalIgnoreCase);
+
+                var now = DateTimeOffset.UtcNow;
+                heurVm.ActiveMitigations.Add(new HeuristicMitigationRowViewModel(heurVm.InlineConfirm)
+                {
+                    Record = new TemporaryMitigationRecord { MitigationId = "m1", Kind = MitigationKind.SoftStuckRequest, State = MitigationState.Active, TargetName = "Audio A", CanonicalKey = "DRIVER:a", RawTargetName = "Audio A", CallerType = CallerType.Driver, CreatedUtc = now, ExpiresUtc = now.AddHours(12), EvidenceSummary = "Silent." }
+                });
+                heurVm.ActiveMitigations.Add(new HeuristicMitigationRowViewModel(heurVm.InlineConfirm)
+                {
+                    Record = new TemporaryMitigationRecord { MitigationId = "m2", Kind = MitigationKind.SoftStuckRequest, State = MitigationState.Active, TargetName = "Audio B", CanonicalKey = "DRIVER:b", RawTargetName = "Audio B", CallerType = CallerType.Driver, CreatedUtc = now, ExpiresUtc = now.AddHours(12), EvidenceSummary = "Silent." }
+                });
+                heurVm.HasActiveMitigations = true;
+                Assert.Equal("Activity & Locks (2)", heurVm.ActivityTabLabel);
+
+                heurVm.InlineConfirm.ArmOrConfirm("learn:test");
+                Assert.True(heurVm.InlineConfirm.IsArmed("learn:test"));
+                heurVm.SelectActivityTabCommand.Execute(null);
+                host.UpdateLayout();
+                Assert.False(heurVm.InlineConfirm.IsArmed("learn:test"));
+                Assert.False(overviewPanel.IsVisible);
+                Assert.True(activityPanel.IsVisible);
+                Assert.False(tuningPanel.IsVisible);
+                Assert.False(expander.IsExpanded);
+
+                heurVm.SelectTuningTabCommand.Execute(null);
+                host.UpdateLayout();
+                Assert.False(overviewPanel.IsVisible);
+                Assert.False(activityPanel.IsVisible);
+                Assert.True(tuningPanel.IsVisible);
+
+                foreach (var tab in new[] { HeuristicSubTab.Overview, HeuristicSubTab.Activity, HeuristicSubTab.Tuning })
+                {
+                    heurVm.SelectedSubTab = tab;
+                    host.UpdateLayout();
+                    var outerScroll = heurView.GetVisualDescendants().OfType<ScrollViewer>().First();
+                    Assert.True(outerScroll.Extent.Width <= outerScroll.Viewport.Width + 1.5,
+                        $"HeuristicView sub-tab {tab} overflows horizontally at 780x640: extent={outerScroll.Extent.Width:F1}, viewport={outerScroll.Viewport.Width:F1}");
+                }
+
+                heurVm.ActiveMitigations.Clear();
+                Assert.Equal("Activity & Locks", heurVm.ActivityTabLabel);
+                host.Close();
             });
         }
         finally

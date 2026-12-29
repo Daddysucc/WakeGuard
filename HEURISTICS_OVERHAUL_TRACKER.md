@@ -6,11 +6,12 @@
 
 | Field | Value |
 | :--- | :--- |
-| **Current Stage** | **Stage 3 Complete (All 3 Stages Complete)** |
-| **Status** | `Complete — Verified` |
-| **Next Concrete Action** | Ready for user review or local git commit of Stage 3 changes (Stage 1 committed at `ab60559`, Stage 2 committed at `6d175fa`). |
+| **Current Stage** | **Stage 4 (Phase 4B Complete)** |
+| **Status** | `Awaiting User Review (Phase 4B Complete)` |
+| **Next Concrete Action** | Await user review of Phase 4B before starting Phase 4C (extract `Games, Media & Presence` to top of `Manage`, slim `General`, relocate `Windows System Shortcuts`). |
+| **Verified Baselines** | Stage 1 (`ab60559`) · Stage 2 (`6d175fa`) · Stage 3 (`7e6b6ea`) · UI Polish Pass (`8f6d0a7`) |
 | **Release Build** | `dotnet build -c Release -v:q` — **0 Warning(s), 0 Error(s)** |
-| **Test Suite (`Release`)** | `WakeGuard.Tests`: **563 passed, 0 failed, 0 skipped** · `WakeGuard.App.Tests`: **104 passed, 0 failed, 0 skipped** · **Total: 667 passed, 0 failed** |
+| **Test Suite (`Release`)** | `WakeGuard.Tests`: **566 passed, 0 failed, 0 skipped** · `WakeGuard.App.Tests`: **110 passed, 0 failed, 0 skipped** · **Total: 676 passed, 0 failed** |
 | **SQLite Schema Version** | `WakeGuardDatabase.CurrentSchemaVersion = 3` (`PRAGMA user_version = 3`) |
 | **Learned Profile JSON Schema** | `HeuristicBaselineState.CurrentSchemaVersion = 3` (migrated from v2 via `SanitizeV2ToV3`) |
 | **Theme Invariant** | `git diff -- src/WakeGuard.App/Styles/AfterglowTheme.axaml` — **empty (100% untouched)** |
@@ -118,6 +119,61 @@
 - [x] Verified plain-English readability outside `"Technical Details"`, zero `AfterglowTheme.axaml` edits, `SizeToContent="Manual"`, `MinWidth="780"`, `MinHeight="640"`, bounded scroll containers, zero horizontal overflow at `780×640` & `1000×760` in Dark & Light themes, and zero unsolicited popups/toasts.
 - [x] Added headless UI test `Stage3_PlainEnglishHeuristicView_HidesJargon_RendersUnjudgedRows_AndBoundsNarrowLayout` in `tests/WakeGuard.App.Tests/Phase1AUiStabilityTests.cs` + unit tests in `tests/WakeGuard.Tests/Stage3PlainEnglishExplainabilityTests.cs`.
 - [x] Final `dotnet build -c Release` (**0 warnings, 0 errors**), full `dotnet test -c Release` (**667/667 passed**), and frozen Stage 3 replay verified **identical** to Stage 2 across all decision metrics.
+
+---
+
+## Stage 4: Full-App UX & Information Architecture Reorganization
+
+**Status:** `[ ]` Phase 4A complete — **awaiting user review at Checkpoint 4A** (no `.cs` or `.axaml` edits in Phase 4A; UI polish baseline committed at `8f6d0a7`).
+
+### Hard Preservation Invariants
+- `src/WakeGuard.App/Styles/AfterglowTheme.axaml` and `instructions3.md` remain **100% untouched** (`git diff` empty).
+- **Zero silently deleted features:** every existing control, diagnostic, and setting keeps an intentional, discoverable home.
+- Preserve `SizeToContent="Manual"`, `MinWidth="780"`, `MinHeight="640"`, default-viewport fit on `MainWindow`, redesigned 24h hero graph, 38px non-virtualizing fixed-height `SignalRowsListBox`, fixed-width zero-jitter `InlineConfirmCoordinator` `Confirm?` buttons, `Cancel`-focused `DestructiveConfirmationDialog` / `WriteConfirmationDialog`, `Data & Reset` (`Reset Learning` + `Reset Everything` with OS teardown before wipe) in `General`, cross-view `Locked & Ignored` / `General` / `Blockers` / `Change Log` Undo sync, and `DisplayFormatHelper` formatting.
+
+### Main Window vs. Settings Boundary
+- **`MainWindow` (`DashboardView`) — "Glance & Act":** Keep strictly compact and viewport-fitting (`860×760`, down to `780×640`): header status + power plan chip, redesigned 24h hero graph + docked ribbon, mode switcher + quick Keep Awake chips + `Mode settings` / `Timeline` / `Blockers` links, and `Right now` compact summary bullets + live caller rows (single-line, `Override`/`Restore` inline). No configuration walls or duplicate diagnostics.
+- **`SettingsWindow` — "Configure, Inspect & Manage":** Focused single-purpose pages with zero bloated monoliths, clear canonical ownership per concept, and progressive disclosure (`TechnicalDetailsExpander` collapsed by default).
+
+### Before → After Navigation & Card Map
+
+| Sidebar Group | Before | After | Key Change |
+| :--- | :--- | :--- | :--- |
+| Sleep modes | `Heuristic` (84 KB monolith) | `Heuristic` (**3 sub-tabs:** `Overview` · `Activity & Locks` · `Tuning`) | Splits narrative/wait-plan, live signals/mitigations/wakeups/tech details, and tuning controls; `Activity & Locks (N)` shows active temporary mitigation count when `> 0` |
+| Sleep modes | `Keep Awake` | `Keep Awake` (unchanged) | Launch-behavior link continues pointing to `General` |
+| Sleep modes | `Auto-Sleep Guard` (incl. `Windows System Shortcuts`) | `Auto-Sleep Guard` (shortcuts moved out) | Shared-policy link re-pointed to `Games, Media & Presence` |
+| Manage | *(buried in `General`)* | **`Games, Media & Presence`** *(new `AppTab.PresenceMedia`, top of `Manage` above `Blockers & Overrides`)* | Keeps `Sleep modes` strictly to actual sleep modes; canonical home for shared Completion Action, Pre-sleep Warning, Mouse Jitter, Game Detection/Fallbacks/Allow & Ignore Lists (synced 1:1 with `Locked & Ignored`), Incoming Host (RDP/Sunshine/Parsec), and Outgoing Client (Moonlight) |
+| Manage | `Blockers & Overrides` | `Blockers & Overrides` *(+ active-only Temp Mitigations card in 4D)* | Unified home for persistent overrides + active temporary mitigations + `Always Allowed` pins |
+| Manage | `Power & Wake Devices` | `Power & Wake Devices` *(+ `Windows System Shortcuts` footer)* | Natural OS power utility home (`Power Options`, `Display Settings`, `Task Manager`) |
+| History | `Timeline` | `Timeline` *(+ active-only Recent Unintended Wakeups strip in 4D)* | Unified sleep/wake history view |
+| History | `Change Log` | `Change Log` (unchanged) | Remains append-only audit trail with inline `Undo` / `Restored` tracking |
+| App | `General` (titled `"Settings"`, mixed with shared mode policy) | `General` (titled `"General"`, App & System only) | Appearance, Machine Profile, Updates, Monitoring & Notifications, On WakeGuard Launch, Start with Windows, Backups/Seed/Setup, and `Data & Reset` |
+
+### Phase 4B — De-clutter `Heuristic` Monolith into 3 Focused Sub-Tabs (`Overview` · `Activity & Locks` · `Tuning`)
+- **Files:** `src/WakeGuard.App/ViewModels/HeuristicViewModel.cs`, `src/WakeGuard.App/Views/HeuristicView.axaml`, `tests/WakeGuard.App.Tests/Phase1AUiStabilityTests.cs`.
+- [x] Add compact segmented sub-tab bar (`Overview` · `Activity & Locks` · `Tuning`) to `HeuristicView` header alongside `Delay +15m` and live phase pill (default `Overview`). Show active count badge `Activity & Locks (N)` when temporary mitigations are active (`> 0`, plain `Activity & Locks` when `0`).
+- [x] **Overview tab:** Hero status + 3-col plain-English summary strip + situational banners (confirm zero banner duplicates `Your routine`), `What's Driving WakeGuard Right Now`, and paired `Why This Wait Time?` + `What Changed & Why` (`Recent` | `Locked & Ignored (N)`).
+- [x] **Activity & Locks tab:** Fixed-38px non-virtualizing `What WakeGuard Is Watching Right Now` (`SignalRowsListBox`), `Active / Probing Temporary Mitigations` (`Re-check Now`, fixed-width 2-step `Always Allow` / `Undo`, no-seconds multi-hour countdowns, clean empty state), `Recent Unintended Wakeups` (local timestamps, clean empty state), and collapsed-by-default `TechnicalDetailsExpander`.
+- [x] **Tuning tab:** Balanced 2-column top-aligned cards — left `Sensitivity & Wait Policy`, right `Media & Stuck-Lock Policy` (media-left-playing + stuck-lock/ghost-wake thresholds/mitigation toggles) + compact `Shared Presence, Games & Remote` summary card.
+- [x] Add/update headless UI tests in `Phase1AUiStabilityTests.cs` verifying all 3 sub-tabs switch cleanly, preserve 38px zero-jitter `SignalRowsListBox`, preserve fixed-width `InlineConfirmCoordinator` buttons, keep `TechnicalDetailsExpander` collapsed by default, and clip zero controls at `780×640` & `1000×760`.
+- [x] **Exit criteria:** `AfterglowTheme.axaml` untouched, `dotnet build -c Release` (0 warnings, 0 errors), full `dotnet test -c Release` passing (**676/676**), clean local git commit.
+
+### Phase 4C — Extract `Games, Media & Presence` Tab, Slim `General` & Relocate System Shortcuts
+- **Files:** `src/WakeGuard.App/Views/PresenceMediaView.axaml`, `src/WakeGuard.App/Views/PresenceMediaView.axaml.cs`, `src/WakeGuard.App/Views/SettingsView.axaml`, `src/WakeGuard.App/SettingsWindow.axaml`, `src/WakeGuard.App/ViewModels/MainWindowViewModel.cs`, `src/WakeGuard.App/ViewModels/HeuristicViewModel.cs`, `src/WakeGuard.App/ViewModels/AutoSleepViewModel.cs`, `src/WakeGuard.App/Views/HeuristicView.axaml`, `src/WakeGuard.App/Views/AutoSleepView.axaml`, `src/WakeGuard.App/Views/PowerSettingsView.axaml`, `src/WakeGuard.App/ViewModels/PowerSettingsViewModel.cs`, `src/WakeGuard.App/App.axaml.cs`, `tests/WakeGuard.App.Tests/Phase1AUiStabilityTests.cs`.
+- [ ] Add `AppTab.PresenceMedia` at the **top of the `Manage` sidebar group (above `Blockers & Overrides`)** in `SettingsWindow.axaml` (`Games, Media & Presence`) backed by a dedicated `PresenceMediaView.axaml` (bound to `SettingsViewModel` shared policy properties so zero settings drift), keeping `Sleep modes` strictly for actual sleep modes (`Heuristic`, `Keep Awake`, `Auto-Sleep Guard`).
+- [ ] Move `Presence, Games & Remote Streaming` (Completion Action, Pre-sleep Warning, Mouse Jitter, Layered Game Detection, Unattended Game Fallback, Alt-Tab Grace, Game Allowlist / Ignore List synced 1:1 with `Locked & Ignored` & `Change Log`, Incoming Host RDP/Sunshine/Parsec, Outgoing Client Moonlight) out of `SettingsView.axaml` into `PresenceMediaView.axaml`.
+- [ ] Slim `SettingsView.axaml` (`General`) strictly to App & System (fix page title `"Settings"` → `"General"`, keep Appearance, Machine Profile, Updates, Monitoring & Notifications, On WakeGuard Launch, Start with Windows, Backups/Seed/Setup, and `Data & Reset`).
+- [ ] Re-point `"Configure in General →"` links in `Heuristic → Tuning` and `Auto-Sleep Guard` to `"Edit Games, Media & Presence →"` (opening `AppTab.PresenceMedia`); keep `Keep Awake`'s launch-behavior link pointing to `General`.
+- [ ] Relocate `Windows System Shortcuts` (`Power Options`, `Display Settings`, `Task Manager`) from `AutoSleepView.axaml` to the bottom of `PowerSettingsView.axaml` (`Power & Wake Devices`).
+- [ ] Add/update headless UI tests verifying `AppTab.PresenceMedia` navigation, Game Ignore List sync, `General` page title + `Data & Reset` intact, and zero clipping at `780×640`.
+- [ ] **Exit criteria:** `AfterglowTheme.axaml` untouched, `dotnet build -c Release` (0 warnings, 0 errors), full `dotnet test -c Release` passing, clean local git commit.
+
+### Phase 4D — Unified Power Locks & Wakeup Cross-Surfacing (Approved)
+- **Files:** `src/WakeGuard.App/Views/BlockersView.axaml`, `src/WakeGuard.App/ViewModels/BlockersViewModel.cs`, `src/WakeGuard.App/Views/TimelineView.axaml`, `src/WakeGuard.App/ViewModels/TimelineViewModel.cs`, `src/WakeGuard.App/App.axaml.cs`, `tests/WakeGuard.App.Tests/PhaseBDashboardAndBlockersTests.cs`, `tests/WakeGuard.App.Tests/Phase1AUiStabilityTests.cs`.
+- [ ] Add an active-only **Active Temporary Mitigations** card at the top of `BlockersView.axaml` (hidden when count is 0) with `Re-check Now`, fixed-width 2-step `Confirm?` `Always Allow` and `Undo` wired to `SleepControlService` and synced with `Heuristic`, `Locked & Ignored`, and `Change Log`.
+- [ ] Add a compact active-only **Recent Unintended Wakeups** strip on `TimelineView.axaml` (hidden when count is 0) formatted with `DisplayFormatHelper.FormatLocalTimestamp` and linking wake sources cleanly.
+- [ ] Add headless UI tests verifying active-only visibility, zero-jitter inline confirm in `BlockersView`, and cross-view sync after `Always Allow` / `Undo`.
+- [ ] **Exit criteria:** `AfterglowTheme.axaml` untouched, `dotnet build -c Release` (0 warnings, 0 errors), full `dotnet test -c Release` passing, tracker updated, clean local git commit.
 
 ---
 

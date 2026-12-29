@@ -8,6 +8,13 @@ using WakeGuard.Core.Services;
 
 namespace WakeGuard.App.ViewModels;
 
+public enum HeuristicSubTab
+{
+    Overview = 0,
+    Activity = 1,
+    Tuning = 2
+}
+
 public sealed class HeuristicSignalRowViewModel : ObservableObject
 {
     private HeuristicSignalScore _score = null!;
@@ -393,6 +400,11 @@ public sealed partial class HeuristicViewModel : ObservableObject
             foreach (var r in LearningChanges) r.RefreshConfirmState();
             foreach (var m in ActiveMitigations) m.RefreshConfirmState();
         };
+        ActiveMitigations.CollectionChanged += (_, _) =>
+        {
+            OnPropertyChanged(nameof(ActiveMitigationCount));
+            OnPropertyChanged(nameof(ActivityTabLabel));
+        };
 
         SensitivityChoices =
         [
@@ -478,6 +490,29 @@ public sealed partial class HeuristicViewModel : ObservableObject
     [ObservableProperty] private bool _hasLearningChanges;
     [ObservableProperty] private bool _hasNoLearningChanges = true;
     [ObservableProperty] private bool _isLockedTabSelected;
+    [ObservableProperty] private HeuristicSubTab _selectedSubTab = HeuristicSubTab.Overview;
+    public bool IsOverviewTabSelected => SelectedSubTab == HeuristicSubTab.Overview;
+    public bool IsActivityTabSelected => SelectedSubTab == HeuristicSubTab.Activity;
+    public bool IsTuningTabSelected => SelectedSubTab == HeuristicSubTab.Tuning;
+    public int ActiveMitigationCount => ActiveMitigations.Count;
+    public string ActivityTabLabel => ActiveMitigations.Count > 0 ? $"Activity & Locks ({ActiveMitigations.Count})" : "Activity & Locks";
+
+    partial void OnSelectedSubTabChanged(HeuristicSubTab value)
+    {
+        _inlineConfirm.Disarm();
+        OnPropertyChanged(nameof(IsOverviewTabSelected));
+        OnPropertyChanged(nameof(IsActivityTabSelected));
+        OnPropertyChanged(nameof(IsTuningTabSelected));
+    }
+
+    [RelayCommand]
+    private void SelectOverviewTab() => SelectedSubTab = HeuristicSubTab.Overview;
+
+    [RelayCommand]
+    private void SelectActivityTab() => SelectedSubTab = HeuristicSubTab.Activity;
+
+    [RelayCommand]
+    private void SelectTuningTab() => SelectedSubTab = HeuristicSubTab.Tuning;
     [ObservableProperty] private bool _hasLockedOrIgnored;
     [ObservableProperty] private bool _hasNoLockedOrIgnored = true;
     [ObservableProperty] private int _lockedOrIgnoredCount;
