@@ -216,7 +216,7 @@
                 </StackPanel>
                 <ScrollViewer
                     x:Name="TimelineRecentWakeupsScrollViewer"
-                    MaxHeight="132"
+                    MaxHeight="106"
                     VerticalScrollBarVisibility="Auto"
                     HorizontalScrollBarVisibility="Disabled">
                     <ItemsControl ItemsSource="{Binding RecentGhostWakes}">

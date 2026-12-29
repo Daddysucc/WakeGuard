@@ -71,11 +71,12 @@
 
                             <Border
                                 Classes="value-pill"
-                                ToolTip.Tip="Active Windows SetThreadExecutionState hold requested by Keep Awake.">
+                                ToolTip.Tip="Current Windows power hold applied by Keep Awake. Raw execution flags are in Technical Details.">
                                 <TextBlock
-                                    Text="{Binding ExecutionStateBadge}"
-                                    FontFamily="{DynamicResource MonoFont}"
-                                    FontSize="11"
+                                    x:Name="KeepAwakeHoldStatusPillText"
+                                    Text="{Binding HoldStatusPillText}"
+                                    FontSize="11.5"
+                                    FontWeight="SemiBold"
                                     Foreground="{DynamicResource AccentTextBrush}" />
                             </Border>
                         </StackPanel>
@@ -279,7 +280,7 @@
                             ColumnDefinitions="*,Auto"
                             ColumnSpacing="12"
                             Background="Transparent"
-                            ToolTip.Tip="Keep Awake releases automatically at this exact local calendar date and 24-hour clock time.">
+                            ToolTip.Tip="Keep Awake releases automatically at this exact local calendar date and time.">
                             <RadioButton
                                 Grid.Column="0"
                                 GroupName="TimerKindGroup"
@@ -288,7 +289,7 @@
                                 VerticalAlignment="Center" />
                             <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
                                 <CalendarDatePicker SelectedDate="{Binding TargetDate}" />
-                                <TextBox Width="72" Text="{Binding TargetTimeText}" ToolTip.Tip="24-hour local time (HH:mm), e.g. 22:30." />
+                                <TextBox Width="96" Text="{Binding TargetTimeText}" ToolTip.Tip="Local time (e.g. 10:30 PM or 22:30)." />
                             </StackPanel>
                         </Grid>
                     </StackPanel>

@@ -421,7 +421,7 @@ public sealed class Phase1AUiStabilityTests(AvaloniaHeadlessFixture fx)
                 }
                 Assert.False(Assert.IsType<Button>(keepView.FindControl<Button>("QuickHibernateButton")).IsEnabled);
 
-                Assert.True(TimeSpan.TryParse(keepVm!.TargetTimeText, out var parsedTod));
+                Assert.True(KeepAwakeViewModel.TryParseLocalTimeOfDay(keepVm!.TargetTimeText, out var parsedTod));
                 var displayedTarget = new DateTimeOffset(keepVm.TargetDate.Date + parsedTod, TimeZoneInfo.Local.GetUtcOffset(keepVm.TargetDate.Date + parsedTod));
                 Assert.True(displayedTarget >= DateTimeOffset.Now.AddMinutes(-1), "Past TargetDateTimeLocal must roll forward.");
                 kHost.Close();
@@ -1849,6 +1849,174 @@ public sealed class Phase1AUiStabilityTests(AvaloniaHeadlessFixture fx)
                 Assert.True(stripRight <= tHost.Bounds.Width + 1.5,
                     $"TimelineRecentWakeupsStrip overflows 780x640: right={stripRight:F1}");
                 tHost.Close();
+            });
+        }
+        finally
+        {
+            try { if (File.Exists(dbPath)) File.Delete(dbPath); } catch { }
+            try { if (File.Exists(profilePath)) File.Delete(profilePath); } catch { }
+        }
+    }
+
+    [Fact]
+    public void PreReleasePolish_Part1_CopyFormattingLayoutAndMultiLockChecks()
+    {
+        var dbPath = Path.Combine(Path.GetTempPath(), $"wg-polish-p1-{Guid.NewGuid():N}.db");
+        var profilePath = Path.Combine(Path.GetTempPath(), $"wg-polish-p1-{Guid.NewGuid():N}.json");
+        try
+        {
+            // 1. Change Log concise action labels & humanized legacy transitions
+            Assert.Equal("Mitigation Applied", ChangeLogRowViewModel.FormatActionLabel(ChangeActionType.HeuristicMitigationApplied));
+            Assert.Equal("Mitigation Reverted", ChangeLogRowViewModel.FormatActionLabel(ChangeActionType.HeuristicMitigationReverted));
+            Assert.Equal("Power Action", ChangeLogRowViewModel.FormatActionLabel(ChangeActionType.PowerActionExecuted));
+            Assert.Equal("Ghost Wake", ChangeLogRowViewModel.FormatActionLabel(ChangeActionType.HeuristicGhostWakeDetected));
+            Assert.Equal("None → Temporary override (24h)", ChangeLogRowViewModel.FormatTransition("NoOverride", "TemporaryRequestOverride (TTL 24h)"));
+            Assert.Equal("Temporary override → Restored", ChangeLogRowViewModel.FormatTransition("TemporaryRequestOverride", "Restored"));
+
+            // 2. Dashboard active-use caller pill consistency (no bright red Holding Sleep while in active use)
+            var activeUseRow = new ActiveRequestRowViewModel
+            {
+                CallerType = CallerType.Driver,
+                CallerTypeText = "DRIVER",
+                DisplayName = "NVIDIA Audio",
+                RawCallerName = "NVIDIA Audio",
+                CanonicalKey = "driver:nvidia",
+                RequestFlags = PowerRequestTypeFlags.System,
+                BlockingFlags = PowerRequestTypeFlags.System,
+                OverridableFlags = PowerRequestTypeFlags.System,
+                RequestTypesText = "SYSTEM",
+                RequestTypesToolTip = "System",
+                ReasonText = "Audio stream open, no sound playing · judged once idle",
+                Classification = RequestClassification.Blocking,
+                IsActiveUseUnjudged = true
+            };
+            Assert.False(activeUseRow.IsSleepHoldingAlert);
+            Assert.Equal("Sleep Lock", activeUseRow.StatusText);
+
+            var awayRow = new ActiveRequestRowViewModel
+            {
+                CallerType = CallerType.Driver,
+                CallerTypeText = "DRIVER",
+                DisplayName = "NVIDIA Audio",
+                RawCallerName = "NVIDIA Audio",
+                CanonicalKey = "driver:nvidia",
+                RequestFlags = PowerRequestTypeFlags.System,
+                BlockingFlags = PowerRequestTypeFlags.System,
+                OverridableFlags = PowerRequestTypeFlags.System,
+                RequestTypesText = "SYSTEM",
+                RequestTypesToolTip = "System",
+                ReasonText = "Audio stream open, no sound playing",
+                Classification = RequestClassification.Blocking,
+                IsActiveUseUnjudged = false
+            };
+            Assert.True(awayRow.IsSleepHoldingAlert);
+            Assert.Equal("Holding Sleep", awayRow.StatusText);
+
+            // 3. Multi-lock Overview active-use narrative + compact "3 active" Wakelocks Current cell
+            var t0 = new DateTimeOffset(2026, 12, 28, 21, 0, 0, TimeSpan.Zero);
+            var evaluator = new HeuristicAutoSleepEvaluator(new HeuristicBaselineTracker(null, t0));
+            evaluator.Reset(t0);
+            var multiReqs = new[]
+            {
+                new ExternalRequestInfo("Antigravity.exe", PowerRequestTypeFlags.Display, false, CallerType.Process, "process:antigravity.exe", Reason: "Electron"),
+                new ExternalRequestInfo("NVIDIA High Definition Audio", PowerRequestTypeFlags.System, false, CallerType.Driver, "driver:nvidia-audio", Reason: "An audio stream is currently in use.", IsSilentAudioDriverRequest: true),
+                new ExternalRequestInfo("SteelSeries Sonar", PowerRequestTypeFlags.System, false, CallerType.Driver, "driver:sonar", Reason: "An audio stream is currently in use.", IsSilentAudioDriverRequest: true)
+            };
+            var multiSnap = new SystemTelemetrySnapshot(
+                SampledUtc: t0.AddSeconds(5), CpuUsagePercent: 4.0, TotalNetworkKBps: 10, AdapterNetworkKBps: new Dictionary<string, double>(),
+                HasBattery: false, IsOnBattery: false, BatteryPercent: null, RunningProcessNames: new HashSet<string>(),
+                RawLastInputIdle: TimeSpan.FromSeconds(2), KeyboardIdle: TimeSpan.FromSeconds(2), MouseIdle: TimeSpan.FromSeconds(2),
+                ControllerIdle: TimeSpan.MaxValue, HasConnectedController: false, CursorX: 0, CursorY: 0,
+                LastCursorDeltaPx: 0, LastMouseMoveIgnoredAsJitter: false, ActiveAudioPlaybackApps: [], MaxAudioPeakLevel: 0,
+                IsFullscreenAppActive: false, FullscreenAppName: null, UserNotificationStateText: "AcceptsNotifications",
+                HasActiveExternalBlockingRequests: true, ActiveExternalRequestCallers: multiReqs.Select(r => r.CallerName).ToList(),
+                ActivePowerPlanGuid: null, ActivePowerPlanName: "Balanced", GpuUsagePercent: 2, IsGpuTelemetryAvailable: true,
+                DiskIoMBps: 0.2, IsDiskTelemetryAvailable: true, ExternalRequests: multiReqs);
+            var multiEval = evaluator.Evaluate(new HeuristicConfig(), multiSnap, t0.AddSeconds(5));
+            Assert.NotNull(multiEval.Narrative);
+            Assert.Contains("Antigravity", multiEval.Narrative!.BackgroundActivity, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("2 audio locks", multiEval.Narrative.BackgroundActivity, StringComparison.OrdinalIgnoreCase);
+            var wlSig = multiEval.Signals.Single(s => s.SignalKey == "ExternalSystemReq");
+            Assert.Equal("2 active", wlSig.CurrentReadingText);
+            Assert.Contains("judged once idle", wlSig.ReasonText, StringComparison.OrdinalIgnoreCase);
+
+            // 4. Keep Awake plain-English hold status pill & local time parsing
+            Assert.Equal("No hold active", KeepAwakeViewModel.FormatHoldStatusPill("ES_CONTINUOUS (None)"));
+            Assert.Equal("Holding system", KeepAwakeViewModel.FormatHoldStatusPill("ES_CONTINUOUS | ES_SYSTEM_REQUIRED"));
+            Assert.Equal("Holding display & system", KeepAwakeViewModel.FormatHoldStatusPill("ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED"));
+            Assert.True(KeepAwakeViewModel.TryParseLocalTimeOfDay("10:30 PM", out var pmTod));
+            Assert.Equal(new TimeSpan(22, 30, 0), pmTod);
+            Assert.True(KeepAwakeViewModel.TryParseLocalTimeOfDay("22:30", out var h24Tod));
+            Assert.Equal(new TimeSpan(22, 30, 0), h24Tod);
+
+            // 5. Headless UI layout checks at 780x640 (PowerSettings spacing, Timeline MaxHeight, KeepAwake pill, ChangeLog columns)
+            var db = new WakeGuardDatabase(dbPath, disablePooling: true);
+            db.Initialize();
+            var store = new WakeGuardStore(db);
+            var configStore = new SleepControlConfigStore(store, new UserLearnedProfileStore(profilePath));
+            var runner = new StubRunner();
+            var normalizer = new CallerNormalizer(new StubDosResolver());
+            var overridesParser = new PowerOverridesParser();
+            var planReader = new StubPlanReader();
+            using var listener = new PowerBroadcastListener();
+            var pollEval = new PollEvaluator(store, new RequestCrossReferencer(normalizer), normalizer);
+            using var monitoring = new MonitoringService(
+                store, runner, new PowerRequestsParser(), overridesParser, new StubSchemeReader(),
+                new StubIdleProvider(), new StubLastWakeProvider(), pollEval, listener);
+            var revertAll = new RevertAllService(store, runner);
+            var stateExport = new StateExportService(store, configStore);
+            var seedLoader = new SeedProfileLoader();
+            var seedRecon = new SeedReconciliationService(store, normalizer);
+            var inspector = new WindowsPowerSettingsInspector(store, runner, planReader, new StubRegistry());
+            var settingService = new PowerSettingService(store, runner);
+            var timelineService = new DayTimelineService(store, new StubEventReader());
+            var scheduler = new TaskSchedulerService(store, runner);
+            var dialogs = new DialogService(store);
+            using var sleepControl = new SleepControlService(
+                configStore, store, new StubTelemetry(), new StubPower(true), () => false, () => [], () => null);
+
+            fx.RunOnUi(() =>
+            {
+                var keepVm = new KeepAwakeViewModel(sleepControl, dialogs, (_, _) => { });
+                var keepView = new KeepAwakeView { DataContext = keepVm };
+                var kHost = new Window { Width = 780, Height = 640, Content = keepView };
+                kHost.Show();
+                kHost.UpdateLayout();
+                var pill = Assert.IsType<TextBlock>(keepView.FindControl<TextBlock>("KeepAwakeHoldStatusPillText"));
+                Assert.DoesNotContain("ES_CONTINUOUS", pill.Text ?? string.Empty, StringComparison.Ordinal);
+                Assert.Equal("No hold active", pill.Text);
+                kHost.Close();
+
+                var timelineVm = new TimelineViewModel(timelineService, dialogs, _ => { }, (_, _) => { });
+                var timelineView = new TimelineView { DataContext = timelineVm };
+                var tlHost = new Window { Width = 780, Height = 640, Content = timelineView };
+                tlHost.Show();
+                tlHost.UpdateLayout();
+                var wakeScroll = Assert.IsType<ScrollViewer>(timelineView.FindControl<ScrollViewer>("TimelineRecentWakeupsScrollViewer"));
+                Assert.Equal(106, wakeScroll.MaxHeight);
+                tlHost.Close();
+
+                var powerVm = new PowerSettingsViewModel(store, inspector, settingService, planReader, runner, dialogs, (_, _) => { });
+                var powerView = new PowerSettingsView { DataContext = powerVm };
+                var pHost = new Window { Width = 780, Height = 640, Content = powerView };
+                pHost.Show();
+                pHost.UpdateLayout();
+                var awayAcHeader = Assert.IsType<TextBlock>(powerView.FindControl<TextBlock>("AwayAcHeaderText"));
+                Assert.True(awayAcHeader.Margin.Left >= 10);
+                pHost.Close();
+
+                var settingsVm = new SettingsViewModel(
+                    store, runner, overridesParser, planReader, normalizer, monitoring,
+                    revertAll, stateExport, seedLoader, seedRecon, inspector, scheduler, dialogs,
+                    configStore, sleepControl, () => throw new NotSupportedException(),
+                    () => { }, _ => { }, (_, _) => { });
+                var clView = new ChangeLogView { DataContext = settingsVm };
+                var clHost = new Window { Width = 780, Height = 640, Content = clView };
+                clHost.Show();
+                clHost.UpdateLayout();
+                var clViewport = Assert.IsType<WakeGuard.App.Controls.TableViewport>(clView.FindControl<WakeGuard.App.Controls.TableViewport>("ChangeLogHorizontalScrollViewer"));
+                Assert.True(clViewport.Bounds.Width <= clHost.Bounds.Width + 1.5);
+                clHost.Close();
             });
         }
         finally

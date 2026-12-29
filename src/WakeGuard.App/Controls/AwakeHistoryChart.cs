@@ -170,13 +170,12 @@ public sealed class AwakeHistoryChart : Control
         // Baseline hairline separating plot from docked ribbon
         ctx.DrawLine(new Pen(axis, 1), new Point(left, plotBottom + 0.5), new Point(right, plotBottom + 0.5));
 
-        // Single plain-English threshold line anchored on the left (never collides with live dot on the right)
+        // Single plain-English threshold line anchored on the left (pill drawn after curve so it stays readable)
+        double? keepsAwakeY = null;
         if (data.HoldThreshold > 0)
         {
-            var yy = Math.Round(Y(data.HoldThreshold)) + 0.5;
-            ctx.DrawLine(new Pen(new ImmutableSolidColorBrush(warn, 0.58), 1, new DashStyle([5, 4], 0)), new Point(left, yy), new Point(right, yy));
-            var ft = Text("Keeps awake", 10.5, new ImmutableSolidColorBrush(warn, 0.90));
-            ctx.DrawText(ft, new Point(left + 4, Math.Max(plotTop, yy - ft.Height - 2)));
+            keepsAwakeY = Math.Round(Y(data.HoldThreshold)) + 0.5;
+            ctx.DrawLine(new Pen(new ImmutableSolidColorBrush(warn, 0.58), 1, new DashStyle([5, 4], 0)), new Point(left, keepsAwakeY.Value), new Point(right, keepsAwakeY.Value));
         }
 
         // Subtle sleep / wake hairlines with non-overlapping labels above the plot
@@ -233,6 +232,25 @@ public sealed class AwakeHistoryChart : Control
             ctx.DrawGeometry(VerticalFade(accent, 68, 0, plotTop, plotBottom), null, fill);
             ctx.DrawGeometry(null, new Pen(new ImmutableSolidColorBrush(accent, 0.18), 5, lineCap: PenLineCap.Round, lineJoin: PenLineJoin.Round), line);
             ctx.DrawGeometry(null, new Pen(new ImmutableSolidColorBrush(accent), 2, lineCap: PenLineCap.Round, lineJoin: PenLineJoin.Round), line);
+        }
+
+        // Left-anchored "Keeps awake" label inside a subtle translucent pill drawn over the curve for legibility
+        if (keepsAwakeY is { } yyLabel)
+        {
+            var ft = Text("Keeps awake", 10.5, new ImmutableSolidColorBrush(warn, 0.95));
+            const double padX = 5;
+            const double padY = 2;
+            var pillW = ft.Width + padX * 2;
+            var pillH = ft.Height + padY * 2;
+            var pillX = left + 4;
+            var pillY = Math.Max(plotTop + 1, yyLabel - pillH - 2);
+            var pillBg = BrushColor("CardBgBrush", IsLight ? Colors.White : Avalonia.Media.Color.FromRgb(0x1C, 0x1E, 0x24));
+            var pillRect = new Rect(pillX, pillY, pillW, pillH);
+            ctx.DrawRectangle(
+                new ImmutableSolidColorBrush(pillBg, IsLight ? 0.88 : 0.84),
+                new Pen(new ImmutableSolidColorBrush(warn, 0.40), 1),
+                pillRect, 4, 4);
+            ctx.DrawText(ft, new Point(pillX + padX, pillY + padY));
         }
 
         // "Now" dot at the live end of the line, with soft glow and right-edge breathing room

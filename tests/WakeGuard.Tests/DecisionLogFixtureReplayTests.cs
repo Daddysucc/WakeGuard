@@ -357,12 +357,12 @@ public sealed class DecisionLogFixtureReplayTests(ITestOutputHelper output)
             CallerType.Process, "process:vivaldi.exe",
             @"\Device\HarddiskVolume3\Apps\vivaldi.exe", "Playing audio");
 
-        // 1. ActiveUse: mitigated caller must score 0.00 / weight 0.00 ("Overridden (TTL)")
+        // 1. ActiveUse: mitigated caller must score 0.00 / weight 0.00 ("Temporarily overridden")
         var activeRes = eval.Evaluate(cfg, Snap(T0.AddMinutes(1), TimeSpan.FromSeconds(5), externalRequests: [req]), T0.AddMinutes(1));
         var activeWl = Assert.Single(activeRes.Signals, s => s.SignalKey == "ExternalSystemReq");
         Assert.Equal(0.0, activeWl.ActivityScore);
         Assert.Equal(0.0, activeWl.ReliabilityWeight);
-        Assert.Contains("Overridden (TTL)", activeWl.ReasonText);
+        Assert.Contains("Temporarily overridden", activeWl.ReasonText);
 
         // Note: interactive tick above happened before absence, reset HadUserReturnSinceCreation for overnight absence test
         mitState.ActiveMitigations[0].HadUserReturnSinceCreation = false;
@@ -376,7 +376,7 @@ public sealed class DecisionLogFixtureReplayTests(ITestOutputHelper output)
         var awayWl = Assert.Single(awayRes.Signals, s => s.SignalKey == "ExternalSystemReq");
         Assert.Equal(0.0, awayWl.ActivityScore);
         Assert.Equal(0.0, awayWl.ReliabilityWeight);
-        Assert.Contains("Overridden (TTL)", awayWl.ReasonText);
+        Assert.Contains("Temporarily overridden", awayWl.ReasonText);
 
         // 3. Even after evening PC use (HadUserReturnSinceCreation == true), 8h continuous overnight absence past 4h TTL
         //    must STILL defer the probe (no 3 AM re-hold) until the next interactive return.

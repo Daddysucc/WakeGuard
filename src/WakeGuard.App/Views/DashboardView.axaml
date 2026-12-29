@@ -329,7 +329,7 @@
                                             <Border
                                                 Grid.Column="3"
                                                 Classes="status-chip"
-                                                Classes.bad="{Binding IsSleepHolding}"
+                                                Classes.bad="{Binding IsSleepHoldingAlert}"
                                                 Classes.warn="{Binding IsScreenViolating}"
                                                 Classes.accent="{Binding IsNeutralHighlight}"
                                                 HorizontalAlignment="Right"
@@ -338,7 +338,7 @@
                                                 <StackPanel Orientation="Horizontal" Spacing="6">
                                                     <Ellipse
                                                         Classes="status-dot"
-                                                        Classes.bad="{Binding IsSleepHolding}"
+                                                        Classes.bad="{Binding IsSleepHoldingAlert}"
                                                         Classes.warn="{Binding IsScreenViolating}"
                                                         Classes.accent="{Binding IsNeutralHighlight}" />
                                                     <TextBlock

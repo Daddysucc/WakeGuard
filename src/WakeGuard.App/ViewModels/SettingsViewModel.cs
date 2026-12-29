@@ -99,14 +99,43 @@ public sealed class ChangeLogRowViewModel : ObservableObject
         }
     }
 
-    private static string FormatTransition(string? prev, string? next)
+    public static string FormatTransition(string? prev, string? next)
     {
-        var p = string.IsNullOrWhiteSpace(prev) ? "none" : prev;
-        var n = string.IsNullOrWhiteSpace(next) ? "none" : next;
+        var p = HumanizeTransitionValue(prev);
+        var n = HumanizeTransitionValue(next);
         return p == n ? n : $"{p} → {n}";
     }
 
-    private static string FormatActionLabel(ChangeActionType action) =>
+    public static string HumanizeTransitionValue(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return "None";
+        }
+        var s = value.Trim();
+        if (string.Equals(s, "none", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(s, "NoOverride", StringComparison.OrdinalIgnoreCase))
+        {
+            return "None";
+        }
+
+        s = System.Text.RegularExpressions.Regex.Replace(s, @"\bNoOverride\b", "None", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        s = System.Text.RegularExpressions.Regex.Replace(s, @"\bTemporaryRequestOverride\b", "Temporary override", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        s = System.Text.RegularExpressions.Regex.Replace(s, @"\bSoftStuckRequest\b", "Soft lock ignore", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        s = System.Text.RegularExpressions.Regex.Replace(s, @"\bSoftGhostWakeAlert\b", "Ghost wake alert", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        s = System.Text.RegularExpressions.Regex.Replace(s, @"\bTemporaryWakeArmDisable\b", "Temp wake-arm disable", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        s = System.Text.RegularExpressions.Regex.Replace(s, @"\bTemporaryWakeTimerDisable\b", "Temp wake-timer disable", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        s = System.Text.RegularExpressions.Regex.Replace(s, @"\bMonitorOnly\b", "Monitor Only", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        s = System.Text.RegularExpressions.Regex.Replace(s, @"\bKeepAwake\b", "Keep Awake", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        s = System.Text.RegularExpressions.Regex.Replace(s, @"\bAutoSleep\b", "Auto-Sleep Guard", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        s = System.Text.RegularExpressions.Regex.Replace(s, @"\bTurnOffDisplays\b", "Turn off displays", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        s = System.Text.RegularExpressions.Regex.Replace(s, @"\bLockPc\b", "Lock PC", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        s = System.Text.RegularExpressions.Regex.Replace(s, @"\bShutDown\b", "Shut down", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        s = System.Text.RegularExpressions.Regex.Replace(s, @"\(TTL\s+([^)]+)\)", "($1)", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        return s;
+    }
+
+    public static string FormatActionLabel(ChangeActionType action) =>
         action switch
         {
             ChangeActionType.OverrideAdded => "Override Added",
@@ -114,30 +143,30 @@ public sealed class ChangeLogRowViewModel : ObservableObject
             ChangeActionType.OverrideRemoved => "Override Removed",
             ChangeActionType.PowerSettingChanged => "Power Plan Changed",
             ChangeActionType.PowerSettingReverted => "Power Plan Reverted",
-            ChangeActionType.DeviceWakeChanged => "Device Wake Changed",
-            ChangeActionType.NicPropertyChanged => "Adapter Wake Changed",
-            ChangeActionType.ScheduledTaskCreated => "Startup Task Created",
-            ChangeActionType.ScheduledTaskRemoved => "Startup Task Removed",
+            ChangeActionType.DeviceWakeChanged => "Device Wake",
+            ChangeActionType.NicPropertyChanged => "Adapter Wake",
+            ChangeActionType.ScheduledTaskCreated => "Startup Added",
+            ChangeActionType.ScheduledTaskRemoved => "Startup Removed",
             ChangeActionType.DriftDetected => "Drift Detected",
-            ChangeActionType.BlockedByLock => "Blocked by WoL Lock",
+            ChangeActionType.BlockedByLock => "WoL Locked",
             ChangeActionType.SeedImported => "Seed Imported",
             ChangeActionType.EntityDeleted => "Entity Deleted",
             ChangeActionType.EntityStatusChanged => "Status Changed",
-            ChangeActionType.KeepAwakeStarted => "Keep Awake Started",
-            ChangeActionType.KeepAwakeStopped => "Keep Awake Stopped",
-            ChangeActionType.KeepAwakeCompleted => "Keep Awake Completed",
-            ChangeActionType.AutoSleepArmed => "Auto-Sleep Armed",
-            ChangeActionType.AutoSleepDisarmed => "Auto-Sleep Disarmed",
-            ChangeActionType.PowerActionExecuted => "Power Action Executed",
-            ChangeActionType.PowerActionCancelled => "Power Action Cancelled",
-            ChangeActionType.HeuristicArmed => "Heuristic Armed",
-            ChangeActionType.HeuristicDisarmed => "Heuristic Disarmed",
-            ChangeActionType.HeuristicAdapted => "Heuristic Adapted",
-            ChangeActionType.HeuristicGhostWakeDetected => "Ghost Wake Detected",
-            ChangeActionType.HeuristicMitigationApplied => "Heuristic Mitigation Applied",
-            ChangeActionType.HeuristicProbeCompleted => "Heuristic Probe Completed",
-            ChangeActionType.HeuristicMitigationExpired => "Heuristic Mitigation Expired",
-            ChangeActionType.HeuristicMitigationReverted => "Heuristic Mitigation Reverted",
+            ChangeActionType.KeepAwakeStarted => "Keep Awake On",
+            ChangeActionType.KeepAwakeStopped => "Keep Awake Off",
+            ChangeActionType.KeepAwakeCompleted => "Keep Awake Done",
+            ChangeActionType.AutoSleepArmed => "Auto-Sleep On",
+            ChangeActionType.AutoSleepDisarmed => "Auto-Sleep Off",
+            ChangeActionType.PowerActionExecuted => "Power Action",
+            ChangeActionType.PowerActionCancelled => "Sleep Cancelled",
+            ChangeActionType.HeuristicArmed => "Heuristic On",
+            ChangeActionType.HeuristicDisarmed => "Heuristic Off",
+            ChangeActionType.HeuristicAdapted => "Habit Updated",
+            ChangeActionType.HeuristicGhostWakeDetected => "Ghost Wake",
+            ChangeActionType.HeuristicMitigationApplied => "Mitigation Applied",
+            ChangeActionType.HeuristicProbeCompleted => "Re-check Done",
+            ChangeActionType.HeuristicMitigationExpired => "Mitigation Expired",
+            ChangeActionType.HeuristicMitigationReverted => "Mitigation Reverted",
             ChangeActionType.SettingChanged => "Setting Changed",
             _ => action.ToString()
         };
@@ -407,7 +436,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         get
         {
             var lastChecked = _updateService?.LastCheckedUtc is { } at
-                ? $"Last checked {at.ToLocalTime().ToString("g", CultureInfo.CurrentCulture)}"
+                ? $"Last checked {DisplayFormatHelper.FormatLocalTimestamp(at)}"
                 : "Never checked";
             return $"Version {Program.VersionString} \u00B7 {lastChecked}";
         }

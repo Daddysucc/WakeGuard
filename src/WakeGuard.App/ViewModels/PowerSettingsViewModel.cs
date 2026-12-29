@@ -409,7 +409,7 @@ public sealed partial class PowerSettingsViewModel : ObservableObject
     {
         _latestSnapshot = snapshot;
         IsLoaded = true;
-        LastRefreshedText = $"Last queried: {snapshot.CapturedUtc.ToLocalTime():yyyy-MM-dd HH:mm:ss}";
+        LastRefreshedText = $"Last queried: {DisplayFormatHelper.FormatLocalTimestamp(snapshot.CapturedUtc)}";
 
         WolHealthHeadline = snapshot.WolHealth.Headline;
         WolHealthExplanation = snapshot.WolHealth.PlainEnglishExplanation;

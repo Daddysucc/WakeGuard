@@ -53,7 +53,8 @@ public sealed class WakelockRowTextTests(ITestOutputHelper output)
         var row = Row(r, "At the PC, Spotify playing");
 
         Assert.Equal("Wakelocks", row.DisplayName);
-        Assert.Equal("Spotify, Audio output", row.CurrentReadingText);
+        Assert.Equal("2 active", row.CurrentReadingText);
+        Assert.Contains("Spotify", row.ReasonText);
         Assert.Contains("Spotify: app (Spotify.exe), asking Windows to keep the PC awake", row.RowToolTipText);
         Assert.Contains("Windows lists it as \"Legacy Kernel Caller\"", row.RowToolTipText);
         Assert.Contains("sound is playing from Spotify.exe", row.RowToolTipText);
@@ -82,7 +83,8 @@ public sealed class WakelockRowTextTests(ITestOutputHelper output)
         }
         var row = Row(r, "Away 22 min, Spotify paused, backup running");
 
-        Assert.Equal("backup, Spotify +1", row.CurrentReadingText);
+        Assert.Equal("3 active", row.CurrentReadingText);
+        Assert.Contains("backup", row.ReasonText);
         Assert.Contains("backup: app (backup.exe), asking Windows to keep the PC awake and the PC running in away mode", row.RowToolTipText);
         Assert.Contains("working (4.2% CPU", row.RowToolTipText);
         Assert.Contains("Spotify: app (Spotify.exe)", row.RowToolTipText);

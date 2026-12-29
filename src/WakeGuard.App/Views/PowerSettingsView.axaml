@@ -144,7 +144,7 @@
                             <controls:TableViewport
                                 x:Name="PowerPlansTableViewport"
                                 Grid.Row="1"
-                                MinTableWidth="672">
+                                MinTableWidth="684">
                                 <Grid x:Name="PowerPlansTableGrid" RowDefinitions="Auto,*">
                                     <Border Grid.Row="0" Classes="table-header" Padding="12,9,14,9">
                                         <Grid ColumnSpacing="6">
@@ -152,7 +152,7 @@
                                                 <ColumnDefinition Width="1.5*" MinWidth="108" />
                                                 <ColumnDefinition Width="52" />
                                                 <ColumnDefinition Width="52" />
-                                                <ColumnDefinition Width="70" />
+                                                <ColumnDefinition Width="82" />
                                                 <ColumnDefinition Width="70" />
                                                 <ColumnDefinition Width="72" />
                                                 <ColumnDefinition Width="64" />
@@ -161,7 +161,7 @@
                                             <TextBlock Grid.Column="0" Classes="table-col-header" Text="Power Plan" ToolTip.Tip="Windows power scheme name and active status." />
                                             <TextBlock Grid.Column="1" Classes="table-col-header" HorizontalAlignment="Right" TextAlignment="Right" Text="Display" ToolTip.Tip="Configured AC display turn-off timeout for this plan." />
                                             <TextBlock Grid.Column="2" Classes="table-col-header" HorizontalAlignment="Right" TextAlignment="Right" Text="Sleep" ToolTip.Tip="Configured AC idle sleep timeout for this plan." />
-                                            <TextBlock Grid.Column="3" Classes="table-col-header" Text="Away (AC)" ToolTip.Tip="Whether apps can enter Away Mode instead of sleeping while plugged in." />
+                                            <TextBlock x:Name="AwayAcHeaderText" Grid.Column="3" Classes="table-col-header" Margin="10,0,0,0" Text="Away (AC)" ToolTip.Tip="Whether apps can enter Away Mode instead of sleeping while plugged in." />
                                             <TextBlock Grid.Column="4" Classes="table-col-header" Text="Away (DC)" ToolTip.Tip="Whether apps can enter Away Mode instead of sleeping while on battery." />
                                             <TextBlock Grid.Column="5" Classes="table-col-header" Text="Timers (AC)" ToolTip.Tip="Whether scheduled Wake Timers are permitted while plugged in." />
                                             <TextBlock Grid.Column="6" Classes="table-col-header" Text="Status" ToolTip.Tip="Shows whether managed WakeGuard policies match live Windows settings or drifted." />
@@ -187,7 +187,7 @@
                                                             <ColumnDefinition Width="1.5*" MinWidth="108" />
                                                             <ColumnDefinition Width="52" />
                                                             <ColumnDefinition Width="52" />
-                                                            <ColumnDefinition Width="70" />
+                                                            <ColumnDefinition Width="82" />
                                                             <ColumnDefinition Width="70" />
                                                             <ColumnDefinition Width="72" />
                                                             <ColumnDefinition Width="64" />
@@ -247,6 +247,7 @@
 
                                                         <TextBlock
                                                             Grid.Column="3"
+                                                            Margin="10,0,0,0"
                                                             Text="{Binding AwayModeAcText}"
                                                             FontSize="11.5"
                                                             Foreground="{DynamicResource TextSecondaryBrush}"

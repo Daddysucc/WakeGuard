@@ -198,13 +198,18 @@ public sealed partial class HeuristicAutoSleepEvaluator
 
             if (phase == HeuristicPhase.ActiveUse)
             {
+                var activeGroupSummary = BuildActiveUseLockGroupSummary(telemetry);
+                if (activeGroupSummary is not null && ignoredLocks.Count > 0)
+                {
+                    return $"Power locks are present ({activeGroupSummary}), but WakeGuard doesn't judge them while you're using the PC. Already ignoring {ignoredLocks[0]}.";
+                }
+                if (activeGroupSummary is not null)
+                {
+                    return $"Power locks are present ({activeGroupSummary}), but WakeGuard doesn't judge them while you're using the PC.";
+                }
                 if (ignoredLocks.Count > 0)
                 {
                     return $"No background hold needed right now. Already ignoring {ignoredLocks[0]}.";
-                }
-                if (activeLocks.Count > 0)
-                {
-                    return $"Power locks are present ({activeLocks[0]}), but WakeGuard doesn't judge them while you're using the PC.";
                 }
                 return "No active background jobs or power locks holding sleep.";
             }
@@ -429,6 +434,66 @@ public sealed partial class HeuristicAutoSleepEvaluator
                 break;
         }
         return result;
+    }
+
+    private string? BuildActiveUseLockGroupSummary(SystemTelemetrySnapshot telemetry)
+    {
+        var screenNames = new List<string>();
+        var audioNames = new List<string>();
+        var otherSystemNames = new List<string>();
+
+        foreach (var r in telemetry.ExternalRequests ?? [])
+        {
+            var effectiveFlags = r.RequestFlags & ~PowerRequestTypeFlags.PerfBoost;
+            if (effectiveFlags == PowerRequestTypeFlags.None)
+                continue;
+            var key = GetCallerKey(r);
+            var isSystem = (effectiveFlags & (PowerRequestTypeFlags.System | PowerRequestTypeFlags.AwayMode | PowerRequestTypeFlags.Execution)) != 0;
+            var scope = isSystem ? WakelockRequestScope.SystemSleep : WakelockRequestScope.DisplayOnly;
+            var mit = FindMitigation(key, MitigationKind.SoftStuckRequest, MitigationKind.TemporaryRequestOverride, scope);
+            if (mit is { State: MitigationState.Active })
+                continue;
+
+            var name = FriendlyRequestName(r);
+            if (!isSystem)
+            {
+                if (!screenNames.Contains(name, StringComparer.OrdinalIgnoreCase))
+                    screenNames.Add(name);
+            }
+            else if (IsAudioDriverRequest(r))
+            {
+                if (!audioNames.Contains(name, StringComparer.OrdinalIgnoreCase))
+                    audioNames.Add(name);
+            }
+            else
+            {
+                if (!otherSystemNames.Contains(name, StringComparer.OrdinalIgnoreCase))
+                    otherSystemNames.Add(name);
+            }
+        }
+
+        var groups = new List<string>();
+        if (screenNames.Count == 1)
+            groups.Add($"{screenNames[0]} keeping the screen on");
+        else if (screenNames.Count > 1)
+            groups.Add($"{screenNames[0]} and {screenNames.Count - 1} more keeping the screen on");
+
+        if (audioNames.Count == 1)
+            groups.Add($"{audioNames[0]} audio lock");
+        else if (audioNames.Count > 1)
+            groups.Add($"{audioNames.Count} audio locks");
+
+        if (otherSystemNames.Count == 1)
+            groups.Add($"{otherSystemNames[0]} keeping the PC awake");
+        else if (otherSystemNames.Count > 1)
+            groups.Add($"{otherSystemNames.Count} system power locks");
+
+        return groups.Count switch
+        {
+            0 => null,
+            1 => groups[0],
+            _ => $"{groups[0]}, plus {string.Join(" and ", groups.Skip(1))}"
+        };
     }
 
     private List<string> BuildActiveWakelockSummaries(SystemTelemetrySnapshot telemetry, HeuristicPhase phase, DateTimeOffset nowUtc)

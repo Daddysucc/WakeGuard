@@ -5556,9 +5556,7 @@ public sealed partial class HeuristicAutoSleepEvaluator
             states is not null && states.TryGetValue(GetCallerKey(r), out var st) ? st : defaultState;
 
         var names = reqs.Select(FriendlyRequestName).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-        var reading = names.Count == 0
-            ? "None"
-            : string.Join(", ", names.Take(2)) + (names.Count > 2 ? $" +{names.Count - 2}" : "");
+        var reading = names.Count == 0 ? "None" : $"{names.Count} active";
 
         var details = reqs.Select(r => DescribeRequest(r, telemetry, StateOf(r), _tracker)).ToList();
         foreach (var r in reqs)
@@ -5573,11 +5571,15 @@ public sealed partial class HeuristicAutoSleepEvaluator
         string notes;
         if (isDownWeighted && isMitigatedOverride)
         {
-            notes = $"Overridden (TTL): {string.Join(", ", names.Take(2))}";
+            notes = $"Temporarily overridden: {string.Join(", ", names.Take(2))}";
         }
         else if (isDownWeighted)
         {
             notes = $"Judged stuck and ignored for now: {string.Join(", ", names.Take(2))}";
+        }
+        else if (isUnjudged && names.Count > 0)
+        {
+            notes = $"{string.Join(", ", names.Take(2))}{(names.Count > 2 ? $" +{names.Count - 2}" : "")} · judged once idle";
         }
         else if (reqs.Count > 0)
         {
@@ -5592,7 +5594,7 @@ public sealed partial class HeuristicAutoSleepEvaluator
             SignalKey: "ExternalSystemReq",
             DisplayName: "Wakelocks",
             CurrentReadingText: isActive ? reading : "None",
-            BaselineText: isMitigatedOverride && isDownWeighted ? "Overridden (TTL)" : $"Stuck after {thresholdMinutes}m idle",
+            BaselineText: isMitigatedOverride && isDownWeighted ? "Temporarily overridden" : $"Stuck after {thresholdMinutes}m idle",
             ActivityScore: isUnjudged || isDownWeighted ? 0.0 : Math.Round(Math.Clamp(continuousScore ?? 1.0, 0.0, 1.0), 2),
             ReliabilityWeight: isUnjudged ? 0.0 : isDownWeighted ? (isMitigatedOverride ? 0.0 : 0.15) : 1.0,
             EffectiveContribution: isUnjudged || isDownWeighted ? 0.0 : Math.Round(Math.Clamp(continuousScore ?? 1.0, 0.0, 1.0), 2),

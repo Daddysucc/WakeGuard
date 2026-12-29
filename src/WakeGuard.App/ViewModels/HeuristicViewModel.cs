@@ -84,12 +84,17 @@ public sealed class HeuristicSignalRowViewModel : ObservableObject
             if (Score.IsUnjudged && Score.SignalKey == HeuristicAutoSleepEvaluator.ContextRowPrefix + "Screen")
             {
                 var who = string.IsNullOrWhiteSpace(Score.CurrentReadingText) ? "App" : Score.CurrentReadingText;
-                return $"{who} · keeping screen on · unjudged while using PC";
+                return $"{who} · keeping screen on · judged once idle";
             }
             if (Score.IsUnjudged && Score.SignalKey == "ExternalSystemReq")
             {
+                if (!string.IsNullOrWhiteSpace(Score.ReasonText))
+                {
+                    return Score.ReasonText
+                        .Replace("not judged while you're using the PC", "judged once idle", StringComparison.OrdinalIgnoreCase);
+                }
                 var who = string.IsNullOrWhiteSpace(Score.CurrentReadingText) ? "Power lock" : Score.CurrentReadingText;
-                return $"{who} · power lock · unjudged while using PC";
+                return $"{who} · power lock · judged once idle";
             }
             if (string.IsNullOrWhiteSpace(Score.ReasonText))
             {
@@ -98,7 +103,7 @@ public sealed class HeuristicSignalRowViewModel : ObservableObject
             var text = Score.ReasonText
                 .Replace("Overridden (TTL)", "Temporarily ignored", StringComparison.Ordinal)
                 .Replace(" (score ", " (", StringComparison.Ordinal)
-                .Replace("not judged while you're using the PC", "unjudged while using PC", StringComparison.OrdinalIgnoreCase);
+                .Replace("not judged while you're using the PC", "judged once idle", StringComparison.OrdinalIgnoreCase);
 
             if (IsLearnedLoadSignal(Score.SignalKey))
             {

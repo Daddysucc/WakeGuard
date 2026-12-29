@@ -48,9 +48,9 @@
                         <Border Grid.Row="0" Classes="table-header">
                             <Grid ColumnSpacing="8">
                                 <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="122" />
-                                    <ColumnDefinition Width="124" />
-                                    <ColumnDefinition Width="1.25*" MinWidth="112" />
+                                    <ColumnDefinition Width="118" />
+                                    <ColumnDefinition Width="136" />
+                                    <ColumnDefinition Width="1.25*" MinWidth="104" />
                                     <ColumnDefinition Width="1.0*" MinWidth="92" />
                                     <ColumnDefinition Width="82" />
                                     <ColumnDefinition Width="68" />
@@ -78,9 +78,9 @@
                                     <Border Classes="table-row">
                                         <Grid ColumnSpacing="8">
                                             <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="122" />
-                                                <ColumnDefinition Width="124" />
-                                                <ColumnDefinition Width="1.25*" MinWidth="112" />
+                                                <ColumnDefinition Width="118" />
+                                                <ColumnDefinition Width="136" />
+                                                <ColumnDefinition Width="1.25*" MinWidth="104" />
                                                 <ColumnDefinition Width="1.0*" MinWidth="92" />
                                                 <ColumnDefinition Width="82" />
                                                 <ColumnDefinition Width="68" />

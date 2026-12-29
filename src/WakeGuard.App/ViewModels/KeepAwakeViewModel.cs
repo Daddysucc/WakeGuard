@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.Globalization;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using WakeGuard.App.Services;
@@ -182,6 +183,54 @@ public sealed partial class KeepAwakeViewModel : ObservableObject
     [ObservableProperty] private bool _isDetailPanelVisible;
     [ObservableProperty] private string _technicalDetailsText = "Technical details will populate on next sample.";
     [ObservableProperty] private string _executionStateBadge = "ES_CONTINUOUS (None)";
+
+    public string HoldStatusPillText => FormatHoldStatusPill(ExecutionStateBadge);
+
+    partial void OnExecutionStateBadgeChanged(string value) =>
+        OnPropertyChanged(nameof(HoldStatusPillText));
+
+    public static string FormatHoldStatusPill(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return "No hold active";
+        }
+        var hasDisplay = raw.Contains("ES_DISPLAY_REQUIRED", StringComparison.OrdinalIgnoreCase);
+        var hasSystem = raw.Contains("ES_SYSTEM_REQUIRED", StringComparison.OrdinalIgnoreCase)
+                        || raw.Contains("ES_AWAYMODE_REQUIRED", StringComparison.OrdinalIgnoreCase);
+        if (hasDisplay && hasSystem) return "Holding display & system";
+        if (hasDisplay) return "Holding display";
+        if (hasSystem) return "Holding system";
+        return "No hold active";
+    }
+
+    public static bool TryParseLocalTimeOfDay(string? input, out TimeSpan tod)
+    {
+        tod = default;
+        if (string.IsNullOrWhiteSpace(input))
+        {
+            return false;
+        }
+        var trimmed = input.Trim();
+        string[] exactFormats = ["t", "h:mm tt", "h:mmtt", "hh:mm tt", "hh:mmtt", "H:mm", "HH:mm"];
+        if (DateTime.TryParseExact(trimmed, exactFormats, CultureInfo.CurrentCulture, DateTimeStyles.NoCurrentDateDefault, out var exactLocal)
+            || DateTime.TryParseExact(trimmed, exactFormats, CultureInfo.InvariantCulture, DateTimeStyles.NoCurrentDateDefault, out exactLocal))
+        {
+            tod = exactLocal.TimeOfDay;
+            return true;
+        }
+        if (TimeSpan.TryParse(trimmed, CultureInfo.InvariantCulture, out tod)
+            && tod >= TimeSpan.Zero && tod < TimeSpan.FromDays(1))
+        {
+            return true;
+        }
+        if (DateTime.TryParse(trimmed, CultureInfo.CurrentCulture, DateTimeStyles.NoCurrentDateDefault, out var localDt))
+        {
+            tod = localDt.TimeOfDay;
+            return true;
+        }
+        return false;
+    }
 
     public bool IsMonitorOnlySelected => CurrentMode == SleepControlMode.MonitorOnly;
     public bool IsKeepAwakeSelected => CurrentMode == SleepControlMode.KeepAwake;
@@ -523,7 +572,7 @@ public sealed partial class KeepAwakeViewModel : ObservableObject
             var rawTarget = ka.TargetDateTimeLocal?.ToLocalTime() ?? DateTimeOffset.Now.AddHours(1);
             var targetLocal = RollForwardTargetIfPast(rawTarget, DateTimeOffset.Now);
             TargetDate = targetLocal.Date;
-            TargetTimeText = targetLocal.ToString("HH:mm");
+            TargetTimeText = targetLocal.ToString("t", CultureInfo.CurrentCulture);
 
             CpuRuleEnabled = ka.CpuRuleEnabled;
             CpuThresholdPercent = ka.CpuThresholdPercent;
@@ -562,7 +611,7 @@ public sealed partial class KeepAwakeViewModel : ObservableObject
         }
 
         DateTimeOffset? parsedTarget = null;
-        if (TimeSpan.TryParse(TargetTimeText.Trim(), out var tod))
+        if (TryParseLocalTimeOfDay(TargetTimeText, out var tod))
         {
             parsedTarget = new DateTimeOffset(TargetDate.Date + tod, TimeZoneInfo.Local.GetUtcOffset(TargetDate.Date + tod));
         }
