@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.3.1
+
+A focused maintenance and safety release hardening the **Heuristic Auto-Sleep** engine, enforcing mandatory cancelable warnings for destructive power actions, and adding opt-in AC power support for **Adaptive Hibernate**.
+
+### Safety & Adaptive Hibernate
+- **Mandatory cancelable countdowns for destructive actions:** Scheduled `Shut Down`, `Restart`, and `Log Off` actions now always show a cancelable warning countdown (with a 15-second minimum floor if warning time is set to `0s`), even when the optional pre-sleep countdown popup is turned off, and refuse to run unconfirmed if no countdown prompter is available. Non-destructive `Sleep`, `Hibernate`, `Lock`, and `Turn Off Displays` remain silent by default.
+- **Aligned completion-action choices:** Added `Shut Down PC` to `HeuristicViewModel.SleepActionChoices` to match `Games, Media & Presence`, and clarified the countdown toggle description in **Settings → General**.
+- **Opt-in AC power support for Adaptive Hibernate:** Added an off-by-default sub-toggle (`Also hibernate on AC power for long absences`) under **Heuristic → Tuning** so desktops and plugged-in PCs can optionally go straight to Hibernate for predicted long absences (saving power overnight without waking briefly from sleep, falling back cleanly to Sleep if Hibernate is disabled in Windows).
+
+### Heuristics Engine Audit & Performance
+- **Learning & state-machine fixes:** Fixed compounding per-tick decay on adaptive sleep lambda offsets, capped `Beta` in clean silent-override updates so later objections recover trust, fixed `NoteSleepExecuted` running after `Reset` in Heuristic sleeps, fixed clean-sleep learning and backward clock-jump handling in `BeginPostWakeObservation`, preserved sticky `SuppressedKinds` during pruning and undo, decayed stale wakelock/app-kind records before restoring, and fixed DST/drift-guard handling in `ObserveOfflineOrSleepGap`.
+- **Scoring, scoping & lifecycle fixes:** Prevented `DisplayOnly` mitigations from masking `SystemSleep` requests, prevented `Background` CPU processes and OS maintenance from zeroing unrelated VM/protected disk work, fixed audio/capture wakelock stalls after media/game fallbacks expire, clamped display-off targets below shortened sleep targets, fixed active-game decision labels and remote-streaming context classification, deduplicated Screen row counts, fixed `AlwaysAllow` mitigation GUID leaks, rolled back failed manual probes, cleared Keep Awake holds on Factory Reset, and hardened `UserLearnedProfileStore` recovery so `.bak` is never overwritten by a corrupt primary file.
+- **Hot-path optimizations:** Precomputed log-bucket quadrature tables, switched wakelock remaining-time search from linear scan to binary search, eliminated per-tick `HourlyUsageProfile` allocations in routine/away blending, cached display wakelock horizons per tick, deduplicated wakelock description formatting, deferred unused explainability allocations, and skipped hidden-tray `TechnicalDetails` formatting when no UI window is open.
+
 ## 1.3.0
 
 A major upgrade to **Heuristic Auto-Sleep**, a redesigned 24-hour activity dashboard, and a cleaner, more intuitive Settings layout with full undo/restore transparency.

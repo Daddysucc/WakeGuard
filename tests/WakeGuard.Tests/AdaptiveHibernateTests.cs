@@ -92,4 +92,36 @@ public sealed class AdaptiveHibernateTests
         eval.BeginPostWakeObservation(null, at.AddMinutes(20));
         Assert.Equal(1.0, t.GetHibernateCaution(at.AddMinutes(20)), 3);
     }
+
+    [Fact]
+    public void AdaptiveHibernateOnAc_DefaultsFalse_EscalatesWhenOptedIn_AndFallsBackIfUnavailable()
+    {
+        var defaultCfg = new HeuristicConfig();
+        Assert.False(defaultCfg.AdaptiveHibernateOnAc);
+
+        var optInCfg = new HeuristicConfig { AdaptiveHibernate = true, AdaptiveHibernateOnAc = true };
+        var night = LocalAt(Day0.AddDays(21), 23, 25);
+
+        // AC desktop with opt-in and Hibernate available -> escalates to Hibernate with plain-English AC explainability
+        var desktop = new HeuristicAutoSleepEvaluator(Learned());
+        desktop.Reset(night.AddMinutes(-25));
+        var res = desktop.Evaluate(optInCfg, Snap(night, 25, battery: false, onBattery: false), night, isModernStandbyS0ix: false, isHibernateAvailable: true);
+        Assert.True(desktop.PreferHibernateNow, desktop.HibernateReason);
+        Assert.Contains("AC power", desktop.HibernateReason, StringComparison.OrdinalIgnoreCase);
+        Assert.NotNull(res.WaitReceipt);
+        Assert.Contains(res.WaitReceipt!.Factors, f => f.Label.Contains("Adaptive Hibernate (AC)", StringComparison.Ordinal));
+        Assert.Contains("hibernate instead of sleep on AC power", res.Narrative!.YourRoutine, StringComparison.OrdinalIgnoreCase);
+
+        // AC desktop with opt-in but Hibernate unavailable -> falls back cleanly to Sleep
+        var noHib = new HeuristicAutoSleepEvaluator(Learned());
+        noHib.Reset(night.AddMinutes(-25));
+        noHib.Evaluate(optInCfg, Snap(night, 25, battery: false, onBattery: false), night, isModernStandbyS0ix: false, isHibernateAvailable: false);
+        Assert.False(noHib.PreferHibernateNow);
+
+        // Laptop plugged in with opt-in -> also escalates to Hibernate
+        var pluggedIn = new HeuristicAutoSleepEvaluator(Learned());
+        pluggedIn.Reset(night.AddMinutes(-25));
+        pluggedIn.Evaluate(optInCfg, Snap(night, 25, battery: true, onBattery: false), night, isModernStandbyS0ix: false, isHibernateAvailable: true);
+        Assert.True(pluggedIn.PreferHibernateNow, pluggedIn.HibernateReason);
+    }
 }

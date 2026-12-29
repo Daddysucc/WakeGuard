@@ -426,7 +426,8 @@ public sealed partial class HeuristicViewModel : ObservableObject
             new(PowerCompletionAction.Sleep, "Put PC to Sleep"),
             new(PowerCompletionAction.Hibernate, "Hibernate PC"),
             new(PowerCompletionAction.TurnOffDisplays, "Turn Off Displays Only"),
-            new(PowerCompletionAction.LockPc, "Lock PC")
+            new(PowerCompletionAction.LockPc, "Lock PC"),
+            new(PowerCompletionAction.ShutDown, "Shut Down PC")
         ];
 
         LoadFromSettings(_sleepControl.Settings);
@@ -591,6 +592,11 @@ public sealed partial class HeuristicViewModel : ObservableObject
     [ObservableProperty] private int _unattendedGameFallbackMinutes = 60;
     [ObservableProperty] private bool _endMediaLeftPlaying = true;
     [ObservableProperty] private bool _adaptiveHibernate = true;
+    [ObservableProperty] private bool _adaptiveHibernateOnAc = false;
+
+    public string AdaptiveHibernateDescription => AdaptiveHibernateOnAc
+        ? "On battery & AC: learned from your breaks (3h+ away)"
+        : "On battery: learned from your breaks (3h+ away)";
     [ObservableProperty] private bool _keepDecisionLog;
     [ObservableProperty] private int _mediaLeftPlayingMinutes = 240;
     [ObservableProperty] private int _gameAltTabGraceSeconds = 75;
@@ -693,7 +699,18 @@ public sealed partial class HeuristicViewModel : ObservableObject
     partial void OnEnableGameDetectionChanged(bool value) => Persist();
     partial void OnUnattendedGameFallbackMinutesChanged(int value) => Persist();
     partial void OnEndMediaLeftPlayingChanged(bool value) => Persist();
-    partial void OnAdaptiveHibernateChanged(bool value) => Persist();
+    partial void OnAdaptiveHibernateChanged(bool value)
+    {
+        Persist();
+        UpdateHibernateWarningBanner();
+    }
+
+    partial void OnAdaptiveHibernateOnAcChanged(bool value)
+    {
+        OnPropertyChanged(nameof(AdaptiveHibernateDescription));
+        Persist();
+        UpdateHibernateWarningBanner();
+    }
     partial void OnKeepDecisionLogChanged(bool value) => Persist();
     partial void OnMediaLeftPlayingMinutesChanged(int value) => Persist();
     partial void OnGameAltTabGraceSecondsChanged(int value) => Persist();
@@ -939,6 +956,8 @@ public sealed partial class HeuristicViewModel : ObservableObject
             UnattendedGameFallbackMinutes = Math.Clamp(p.UnattendedGameFallbackMinutes, 0, 480);
             EndMediaLeftPlaying = h.EndMediaLeftPlaying;
             AdaptiveHibernate = h.AdaptiveHibernate;
+            AdaptiveHibernateOnAc = h.AdaptiveHibernateOnAc;
+            OnPropertyChanged(nameof(AdaptiveHibernateDescription));
             KeepDecisionLog = h.KeepDecisionLog;
             MediaLeftPlayingMinutes = Math.Clamp(h.MediaLeftPlayingMinutes, 30, 480);
             GameAltTabGraceSeconds = Math.Clamp(p.GameAltTabGraceSeconds, 0, 300);
@@ -990,6 +1009,7 @@ public sealed partial class HeuristicViewModel : ObservableObject
             h.EnableAdaptiveRoutineLearning = EnableAdaptiveRoutineLearning;
             h.EndMediaLeftPlaying = EndMediaLeftPlaying;
             h.AdaptiveHibernate = AdaptiveHibernate;
+            h.AdaptiveHibernateOnAc = AdaptiveHibernateOnAc;
             h.KeepDecisionLog = KeepDecisionLog;
             h.MediaLeftPlayingMinutes = Math.Clamp(MediaLeftPlayingMinutes, 30, 480);
         });
@@ -1238,7 +1258,9 @@ public sealed partial class HeuristicViewModel : ObservableObject
 
     private void UpdateHibernateWarningBanner()
     {
-        var showWarn = SleepAction == PowerCompletionAction.Hibernate && !_sleepControl.IsHibernateAvailable;
+        var showWarn = (SleepAction == PowerCompletionAction.Hibernate
+                        || (AdaptiveHibernate && AdaptiveHibernateOnAc))
+                       && !_sleepControl.IsHibernateAvailable;
         HasHibernateWarningBanner = showWarn;
         HibernateWarningBannerText = showWarn
             ? "Hibernate is disabled in Windows (hiberfil.sys unavailable) — Heuristic will automatically fall back to Sleep unless Hibernate is enabled (powercfg /h on)."

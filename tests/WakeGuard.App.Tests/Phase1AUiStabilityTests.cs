@@ -2195,4 +2195,104 @@ public sealed class Phase1AUiStabilityTests(AvaloniaHeadlessFixture fx)
         public Task<PowerCommandResult> SetActivePowerPlanAsync(Guid schemeGuid, CancellationToken ct = default) => Task.FromResult(new PowerCommandResult(true, "noop"));
         public void Dispose() { }
     }
+
+    [Fact]
+    public void V131_DestructiveCountdownPolicy_ActionAlignment_AndAdaptiveHibernateAcLayout780x640()
+    {
+        var dbPath = Path.Combine(Path.GetTempPath(), $"wg-v131-ui-{Guid.NewGuid():N}.db");
+        var profilePath = Path.Combine(Path.GetTempPath(), $"wg-v131-prof-{Guid.NewGuid():N}.json");
+        try
+        {
+            var db = new WakeGuardDatabase(dbPath, disablePooling: true);
+            db.Initialize();
+            var store = new WakeGuardStore(db);
+            var configStore = new SleepControlConfigStore(store, new UserLearnedProfileStore(profilePath));
+            var dialogs = new DialogService(store);
+            using var sleepControl = new SleepControlService(configStore, store, new StubTelemetry(), new StubPower(true), () => false, () => [], () => null);
+
+            // 1. NotificationPolicy: destructive actions ALWAYS require countdown even when optional popup is off and AllowDelay == true
+            Assert.False(NotificationPolicy.IsPreSleepCountdownPopupEnabled(store));
+            foreach (var nonDestructive in new[] { PowerCompletionAction.Sleep, PowerCompletionAction.Hibernate, PowerCompletionAction.LockPc, PowerCompletionAction.TurnOffDisplays })
+            {
+                var req = new PowerActionCountdownRequest("Idle", nonDestructive.ToString(), "Quiet", 30, AllowDelay: true, Action: nonDestructive);
+                Assert.False(NotificationPolicy.ShouldShowCountdownWindow(store, req));
+            }
+            foreach (var destructive in new[] { PowerCompletionAction.ShutDown, PowerCompletionAction.Restart, PowerCompletionAction.LogOff })
+            {
+                var req = new PowerActionCountdownRequest("Idle", destructive.ToString(), "Quiet", 15, AllowDelay: true, Action: destructive);
+                Assert.True(NotificationPolicy.ShouldShowCountdownWindow(store, req));
+            }
+
+            var runner = new StubRunner();
+            var normalizer = new CallerNormalizer(new StubDosResolver());
+            var overridesParser = new PowerOverridesParser();
+            var planReader = new StubPlanReader();
+            using var listener = new PowerBroadcastListener();
+            var pollEval = new PollEvaluator(store, new RequestCrossReferencer(normalizer), normalizer);
+            using var monitoring = new MonitoringService(
+                store, runner, new PowerRequestsParser(), overridesParser, new StubSchemeReader(),
+                new StubIdleProvider(), new StubLastWakeProvider(), pollEval, listener);
+            var revertAll = new RevertAllService(store, runner);
+            var stateExport = new StateExportService(store, configStore);
+            var seedLoader = new SeedProfileLoader();
+            var seedRecon = new SeedReconciliationService(store, normalizer);
+            var inspector = new WindowsPowerSettingsInspector(store, runner, planReader, new StubRegistry());
+            var scheduler = new TaskSchedulerService(store, runner);
+
+            fx.RunOnUi(() =>
+            {
+                var settingsVm = new SettingsViewModel(
+                    store, runner, overridesParser, planReader, normalizer, monitoring,
+                    revertAll, stateExport, seedLoader, seedRecon, inspector, scheduler, dialogs,
+                    configStore, sleepControl, () => throw new NotSupportedException(),
+                    () => { }, _ => { }, (_, _) => { });
+                var heurVm = new HeuristicViewModel(sleepControl, dialogs, (_, _) => { });
+
+                // 2. HeuristicViewModel.SleepActionChoices includes ShutDown and round-trips cleanly with SettingsViewModel
+                Assert.Contains(heurVm.SleepActionChoices, c => c.Value == PowerCompletionAction.ShutDown);
+                settingsVm.SharedSleepAction = PowerCompletionAction.ShutDown;
+                heurVm.ReloadFromSettings();
+                Assert.Equal(PowerCompletionAction.ShutDown, heurVm.SleepAction);
+                Assert.Equal(PowerCompletionAction.ShutDown, sleepControl.Settings.Heuristic.SleepAction);
+
+                // 3. HeuristicView Tuning tab: AdaptiveHibernateOnAc sub-toggle, dynamic parent description, and zero clipping at 780x640
+                heurVm.AdaptiveHibernate = true;
+                heurVm.AdaptiveHibernateOnAc = false;
+                Assert.Equal("On battery: learned from your breaks (3h+ away)", heurVm.AdaptiveHibernateDescription);
+                heurVm.AdaptiveHibernateOnAc = true;
+                Assert.Equal("On battery & AC: learned from your breaks (3h+ away)", heurVm.AdaptiveHibernateDescription);
+                Assert.True(sleepControl.Settings.Heuristic.AdaptiveHibernateOnAc);
+
+                var heurView = new HeuristicView { DataContext = heurVm };
+                var heurHost = new Window { Width = 780, Height = 640, Content = heurView };
+                heurHost.Show();
+                heurVm.SelectTuningTabCommand.Execute(null);
+                heurHost.UpdateLayout();
+
+                var acRow = Assert.IsType<Controls.SettingRowControl>(heurView.FindControl<Controls.SettingRowControl>("AdaptiveHibernateOnAcRow"));
+                Assert.True(acRow.IsVisible);
+                var heurScroll = heurView.GetVisualDescendants().OfType<ScrollViewer>().First();
+                Assert.True(heurScroll.Extent.Width <= heurScroll.Viewport.Width + 1.5,
+                    $"HeuristicView Tuning tab overflows at 780x640: extent={heurScroll.Extent.Width:F1}, viewport={heurScroll.Viewport.Width:F1}");
+                heurHost.Close();
+
+                // 4. SettingsView General tab: updated destructive warning copy and zero clipping at 780x640
+                var settingsView = new SettingsView { DataContext = settingsVm };
+                var settingsHost = new Window { Width = 780, Height = 640, Content = settingsView };
+                settingsHost.Show();
+                settingsHost.UpdateLayout();
+                var textBlocks = settingsView.GetVisualDescendants().OfType<TextBlock>().Select(t => t.Text ?? string.Empty).ToList();
+                Assert.Contains(textBlocks, t => t.Contains("Destructive actions (Shut Down, Restart, Log Off) always show a cancelable warning", StringComparison.Ordinal));
+                var settingsScroll = settingsView.GetVisualDescendants().OfType<ScrollViewer>().First();
+                Assert.True(settingsScroll.Extent.Width <= settingsScroll.Viewport.Width + 1.5,
+                    $"SettingsView overflows at 780x640: extent={settingsScroll.Extent.Width:F1}, viewport={settingsScroll.Viewport.Width:F1}");
+                settingsHost.Close();
+            });
+        }
+        finally
+        {
+            try { if (File.Exists(dbPath)) File.Delete(dbPath); } catch { }
+            try { if (File.Exists(profilePath)) File.Delete(profilePath); } catch { }
+        }
+    }
 }

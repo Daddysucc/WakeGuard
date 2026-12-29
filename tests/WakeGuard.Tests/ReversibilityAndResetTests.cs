@@ -213,6 +213,7 @@ public sealed class ReversibilityAndResetTests
             coord.UpdateSettings(s =>
             {
                 s.Heuristic.Sensitivity = HeuristicSensitivity.Responsive;
+                s.Heuristic.AdaptiveHibernateOnAc = true;
                 s.GameFilters.IgnoreList = ["manual.exe"];
             }, nowOverrideUtc: now);
 
@@ -250,6 +251,7 @@ public sealed class ReversibilityAndResetTests
             // 1. Reset Learning keeps settings, manual game list, persistent OS overrides, and Change Log
             await coord.ResetLearningAsync(now.AddMinutes(1));
             Assert.Equal(HeuristicSensitivity.Responsive, coord.Settings.Heuristic.Sensitivity);
+            Assert.True(coord.Settings.Heuristic.AdaptiveHibernateOnAc);
             Assert.Contains("manual.exe", coord.Settings.GameFilters.IgnoreList, StringComparer.OrdinalIgnoreCase);
             Assert.NotNull(store.GetEntityByCanonicalKey("PROCESS:noisy.exe", false));
             Assert.Contains(store.GetChangeLog(50), e => e.TargetDescription == "Reset Learning");
@@ -288,6 +290,7 @@ public sealed class ReversibilityAndResetTests
             Assert.Empty(store.GetEntitiesOrdered(false));
             Assert.Empty(store.GetChangeLog(50));
             Assert.Empty(coord.Settings.GameFilters.IgnoreList);
+            Assert.False(coord.Settings.Heuristic.AdaptiveHibernateOnAc);
         }
         finally
         {

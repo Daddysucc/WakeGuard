@@ -191,8 +191,15 @@ public sealed class SleepControlConfigStore
             var migrated = LearnedProfileMigrator.MigrateToCurrent(parsed, DateTimeOffset.UtcNow);
             if (_userProfileStore is not null)
             {
-                // Lossless one-time upgrade from legacy SQLite blob to per-SID storage
-                _userProfileStore.Save(migrated, migrated.LastSavedUtc != default ? migrated.LastSavedUtc : DateTimeOffset.UtcNow);
+                // Lossless one-time upgrade from legacy SQLite blob to per-SID storage (best-effort so transient I/O errors never wipe state)
+                try
+                {
+                    _userProfileStore.Save(migrated, migrated.LastSavedUtc != default ? migrated.LastSavedUtc : DateTimeOffset.UtcNow);
+                }
+                catch
+                {
+                    // Keep returning migrated in-memory profile
+                }
             }
             return migrated;
         }
@@ -226,7 +233,9 @@ public sealed class SleepControlConfigStore
         IReadOnlyList<DailyOutcomeBucket>? preserveLocalOutcomes = null,
         IReadOnlyList<LearningChangeEvent>? preserveLocalLearningChanges = null)
     {
-        var existing = LoadHeuristicBaseline();
+        var existing = (preserveLocalOutcomes is null || preserveLocalLearningChanges is null)
+            ? LoadHeuristicBaseline()
+            : null;
         var outcomesToPreserve = preserveLocalOutcomes ?? existing?.RecentDailyOutcomes;
         var changesToPreserve = preserveLocalLearningChanges ?? existing?.RecentLearningChanges;
         var result = UserLearnedProfileStore.ImportFromJson(json, importedUtc, currentHardwareHash, outcomesToPreserve, changesToPreserve);
@@ -251,16 +260,21 @@ public sealed class SleepControlConfigStore
             }
 
             parsed.GhostWakeIncidents ??= [];
+            parsed.GhostWakeIncidents.RemoveAll(g => g is null);
             parsed.ActiveMitigations ??= [];
+            parsed.ActiveMitigations.RemoveAll(m => m is null);
             parsed.AlwaysAllowedKeys = parsed.AlwaysAllowedKeys is not null
-                ? new HashSet<string>(parsed.AlwaysAllowedKeys, StringComparer.OrdinalIgnoreCase)
+                ? new HashSet<string>(parsed.AlwaysAllowedKeys.Where(k => !string.IsNullOrWhiteSpace(k)), StringComparer.OrdinalIgnoreCase)
                 : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var history = new Dictionary<string, WakelockVerdictHistory>(StringComparer.OrdinalIgnoreCase);
             if (parsed.WakelockHistory is not null)
             {
                 foreach (var kv in parsed.WakelockHistory)
                 {
-                    history[kv.Key] = kv.Value;
+                    if (!string.IsNullOrWhiteSpace(kv.Key) && kv.Value is not null)
+                    {
+                        history[kv.Key] = kv.Value;
+                    }
                 }
             }
             parsed.WakelockHistory = history;

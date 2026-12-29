@@ -156,7 +156,7 @@ public partial class App : Application
                             var win = new PowerActionCountdownWindow(request)
                             {
                                 Topmost = true,
-                                ShowActivated = !request.AllowDelay,
+                                ShowActivated = !request.AllowDelay || NotificationPolicy.IsDestructivePowerAction(request),
                                 WindowStartupLocation = WindowStartupLocation.CenterScreen
                             };
                             win.Closed += (_, _) => tcs.TrySetResult(win.Outcome);

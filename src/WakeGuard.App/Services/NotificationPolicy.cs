@@ -22,12 +22,24 @@ public static class NotificationPolicy
         && string.Equals(store.GetAppSetting(PreSleepCountdownPopupEnabledKey), "true", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
+    /// Returns true when the countdown request is for a destructive power action
+    /// (<see cref="Core.Models.PowerCompletionAction.ShutDown"/>, <see cref="Core.Models.PowerCompletionAction.Restart"/>,
+    /// or <see cref="Core.Models.PowerCompletionAction.LogOff"/>).
+    /// </summary>
+    public static bool IsDestructivePowerAction(PowerActionCountdownRequest request) =>
+        request.Action is { } action && SleepControlCoordinator.IsDestructivePowerAction(action);
+
+    /// <summary>
     /// Automatic pre-sleep warning countdowns (where <see cref="PowerActionCountdownRequest.AllowDelay"/> is true)
-    /// are silenced by default so WakeGuard never steals focus or pops alerts unprompted. Explicit user-triggered
-    /// quick power actions (<c>AllowDelay == false</c>) still show their confirmation countdown.
+    /// are silenced by default for non-destructive actions (Sleep, Hibernate, Lock, Turn Off Displays) so WakeGuard
+    /// never steals focus or pops alerts unprompted. Explicit user-triggered quick power actions
+    /// (<c>AllowDelay == false</c>) and all destructive actions (<c>ShutDown</c>, <c>Restart</c>, <c>LogOff</c>)
+    /// ALWAYS show their cancelable confirmation countdown.
     /// </summary>
     public static bool ShouldShowCountdownWindow(WakeGuardStore? store, PowerActionCountdownRequest request) =>
-        !request.AllowDelay || IsPreSleepCountdownPopupEnabled(store);
+        !request.AllowDelay
+        || IsDestructivePowerAction(request)
+        || IsPreSleepCountdownPopupEnabled(store);
 
     public static bool ShouldAutoShowOnboardingOnStartup() => false;
 

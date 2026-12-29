@@ -142,23 +142,20 @@ public sealed class HotBagThermalGuard
 
         if (currentThermal is >= SustainedAbsoluteCeilingCelsius && combinedInputIdle >= SustainedCeilingDuration)
         {
-            var hasSpan = false;
-            var allAboveCeiling = true;
-            var ceilingStart = nowUtc - SustainedCeilingDuration;
+            DateTimeOffset? sustainedSince = null;
             foreach (var (atUtc, sampleT) in _thermalSamples)
             {
-                if (nowUtc - atUtc >= SustainedCeilingDuration)
+                if (sampleT >= SustainedAbsoluteCeilingCelsius)
                 {
-                    hasSpan = true;
+                    sustainedSince ??= atUtc;
                 }
-                if (atUtc >= ceilingStart && sampleT < SustainedAbsoluteCeilingCelsius)
+                else
                 {
-                    allAboveCeiling = false;
-                    break;
+                    sustainedSince = null;
                 }
             }
 
-            if (hasSpan && allAboveCeiling)
+            if (sustainedSince is { } start && nowUtc - start >= SustainedCeilingDuration)
             {
                 return new HotBagAssessment(
                     true,

@@ -598,4 +598,58 @@ public sealed class KeepAwakeAndAutoSleepTests
         Assert.Equal(45, persisted.KeepAwake.TimerDurationMinutes);
         Assert.Equal(new List<string> { "game" }, persisted.GameFilters.Allowlist);
     }
+
+    [Fact]
+    public async Task Coordinator_DestructiveActions_EnforceMinimumCountdownFloor_AndBlockWithoutPrompter()
+    {
+        using var db = new TempDatabaseFixture();
+        var configStore = new SleepControlConfigStore(db.Store);
+        var telemetry = new FakeTelemetryProvider
+        {
+            KeyboardIdle = TimeSpan.FromMinutes(30),
+            MouseIdle = TimeSpan.FromMinutes(30)
+        };
+        var power = new FakePowerController();
+        var plan = new ActivePowerPlanInfo(PowerBroadcastConstants.SchemeBalanced, "Balanced", 600, 1800);
+        PowerActionCountdownRequest? captured = null;
+
+        using var coordWithPrompt = new SleepControlCoordinator(
+            configStore, db.Store, telemetry, power, () => [], () => plan,
+            req =>
+            {
+                captured = req;
+                return Task.FromResult(CountdownOutcome.Cancelled);
+            },
+            initialNowUtc: T0);
+
+        coordWithPrompt.UpdateSettings(s =>
+        {
+            s.PresenceAndMedia.SleepAction = PowerCompletionAction.ShutDown;
+            s.PresenceAndMedia.PreSleepWarningSeconds = 0;
+        }, nowOverrideUtc: T0);
+        coordWithPrompt.SetMode(SleepControlMode.AutoSleep, ChangeInitiator.User, nowOverrideUtc: T0);
+        await coordWithPrompt.TickAsync(T0.AddMinutes(16));
+        Assert.NotNull(captured);
+        Assert.Equal(PowerCompletionAction.ShutDown, captured!.Action);
+        Assert.True(captured.CountdownSeconds >= SleepControlCoordinator.DestructiveMinimumCountdownSeconds);
+        Assert.DoesNotContain(PowerCompletionAction.ShutDown, power.ExecutedActions);
+
+        // Without a countdown prompter, destructive actions must NEVER run unconfirmed
+        using var db2 = new TempDatabaseFixture();
+        var configStore2 = new SleepControlConfigStore(db2.Store);
+        var power2 = new FakePowerController();
+        using var coordNoPrompt = new SleepControlCoordinator(
+            configStore2, db2.Store, telemetry, power2, () => [], () => plan,
+            countdownPrompter: null,
+            initialNowUtc: T0);
+        coordNoPrompt.UpdateSettings(s =>
+        {
+            s.PresenceAndMedia.SleepAction = PowerCompletionAction.ShutDown;
+            s.PresenceAndMedia.PreSleepWarningSeconds = 0;
+        }, nowOverrideUtc: T0);
+        coordNoPrompt.SetMode(SleepControlMode.AutoSleep, ChangeInitiator.User, nowOverrideUtc: T0);
+        await coordNoPrompt.TickAsync(T0.AddMinutes(16));
+        Assert.DoesNotContain(PowerCompletionAction.ShutDown, power2.ExecutedActions);
+        Assert.Contains(db2.Store.GetChangeLog(50), e => e.ActionType == ChangeActionType.PowerActionCancelled && e.NewValue == "Blocked");
+    }
 }

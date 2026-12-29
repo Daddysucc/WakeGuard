@@ -297,6 +297,8 @@ public sealed partial class UserLearnedProfileStore
     }
 
     public string UserSid { get; }
+    private readonly object _ioLock = new();
+
     public string ProfileFilePath { get; }
     public string BackupFilePath => $"{ProfileFilePath}.bak";
     public string CorruptBackupFilePath => $"{ProfileFilePath}.corrupt";
@@ -304,23 +306,26 @@ public sealed partial class UserLearnedProfileStore
     /// <summary>Deletes the per-SID learned profile along with its .bak and .corrupt backups (used by Factory Reset).</summary>
     public int DeleteAllProfileFiles()
     {
-        var deleted = 0;
-        foreach (var path in new[] { ProfileFilePath, BackupFilePath, CorruptBackupFilePath })
+        lock (_ioLock)
         {
-            try
+            var deleted = 0;
+            foreach (var path in new[] { ProfileFilePath, BackupFilePath, CorruptBackupFilePath })
             {
-                if (File.Exists(path))
+                try
                 {
-                    File.Delete(path);
-                    deleted++;
+                    if (File.Exists(path))
+                    {
+                        File.Delete(path);
+                        deleted++;
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    _diagnosticLogger?.Invoke($"Failed to delete profile file '{path}'", ex);
                 }
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                _diagnosticLogger?.Invoke($"Failed to delete profile file '{path}'", ex);
-            }
+            return deleted;
         }
-        return deleted;
     }
 
     public static string ResolveCurrentUserSid()
@@ -459,59 +464,64 @@ public sealed partial class UserLearnedProfileStore
 
     public HeuristicBaselineState? Load(DateTimeOffset? nowUtc = null)
     {
-        var effectiveNow = nowUtc ?? DateTimeOffset.UtcNow;
-
-        if (!File.Exists(ProfileFilePath))
+        lock (_ioLock)
         {
-            var fromBackup = TryLoadAndMigrateFile(BackupFilePath, effectiveNow, out var backupEx);
-            if (fromBackup is not null)
+            var effectiveNow = nowUtc ?? DateTimeOffset.UtcNow;
+
+            if (!File.Exists(ProfileFilePath))
             {
-                _diagnosticLogger?.Invoke($"Primary learned profile '{ProfileFilePath}' missing; recovered from .bak.", backupEx);
-                TrySaveSilently(fromBackup, effectiveNow);
-                return fromBackup;
+                var fromBackup = TryLoadAndMigrateFile(BackupFilePath, effectiveNow, out var backupEx);
+                if (fromBackup is not null)
+                {
+                    _diagnosticLogger?.Invoke($"Primary learned profile '{ProfileFilePath}' missing; recovered from .bak.", backupEx);
+                    var preserveSavedUtc = fromBackup.LastSavedUtc != default ? fromBackup.LastSavedUtc : effectiveNow;
+                    TrySaveSilently(fromBackup, preserveSavedUtc, backupExistingPrimary: false);
+                    return fromBackup;
+                }
+
+                if (_usedDefaultPath)
+                {
+                    var migrated = TryMigrateFromLegacyLocalAppData(effectiveNow);
+                    if (migrated is not null)
+                    {
+                        return migrated;
+                    }
+                }
+
+                return null;
             }
 
-            if (_usedDefaultPath)
+            var loaded = TryLoadAndMigrateFile(ProfileFilePath, effectiveNow, out var primaryError);
+            if (loaded is not null)
             {
-                var migrated = TryMigrateFromLegacyLocalAppData(effectiveNow);
-                if (migrated is not null)
-                {
-                    return migrated;
-                }
+                return loaded;
+            }
+
+            _diagnosticLogger?.Invoke(
+                $"Failed to load learned profile '{ProfileFilePath}'; attempting .bak recovery.",
+                primaryError);
+            TryCopyCorruptFile(ProfileFilePath, CorruptBackupFilePath);
+
+            var recovered = TryLoadAndMigrateFile(BackupFilePath, effectiveNow, out var backupError);
+            if (recovered is not null)
+            {
+                _diagnosticLogger?.Invoke(
+                    $"Recovered learned profile '{ProfileFilePath}' from backup '{BackupFilePath}'.",
+                    null);
+                var preserveSavedUtc = recovered.LastSavedUtc != default ? recovered.LastSavedUtc : effectiveNow;
+                TrySaveSilently(recovered, preserveSavedUtc, backupExistingPrimary: false);
+                return recovered;
+            }
+
+            if (backupError is not null)
+            {
+                _diagnosticLogger?.Invoke(
+                    $"Backup learned profile '{BackupFilePath}' also failed to load.",
+                    backupError);
             }
 
             return null;
         }
-
-        var loaded = TryLoadAndMigrateFile(ProfileFilePath, effectiveNow, out var primaryError);
-        if (loaded is not null)
-        {
-            return loaded;
-        }
-
-        _diagnosticLogger?.Invoke(
-            $"Failed to load learned profile '{ProfileFilePath}'; attempting .bak recovery.",
-            primaryError);
-        TryCopyCorruptFile(ProfileFilePath, CorruptBackupFilePath);
-
-        var recovered = TryLoadAndMigrateFile(BackupFilePath, effectiveNow, out var backupError);
-        if (recovered is not null)
-        {
-            _diagnosticLogger?.Invoke(
-                $"Recovered learned profile '{ProfileFilePath}' from backup '{BackupFilePath}'.",
-                null);
-            TrySaveSilently(recovered, effectiveNow);
-            return recovered;
-        }
-
-        if (backupError is not null)
-        {
-            _diagnosticLogger?.Invoke(
-                $"Backup learned profile '{BackupFilePath}' also failed to load.",
-                backupError);
-        }
-
-        return null;
     }
 
     private HeuristicBaselineState? TryMigrateFromLegacyLocalAppData(DateTimeOffset nowUtc)
@@ -610,11 +620,11 @@ public sealed partial class UserLearnedProfileStore
         }
     }
 
-    private void TrySaveSilently(HeuristicBaselineState baseline, DateTimeOffset nowUtc)
+    private void TrySaveSilently(HeuristicBaselineState baseline, DateTimeOffset nowUtc, bool backupExistingPrimary = true)
     {
         try
         {
-            Save(baseline, nowUtc);
+            Save(baseline, nowUtc, backupExistingPrimary);
         }
         catch (Exception ex)
         {
@@ -622,48 +632,59 @@ public sealed partial class UserLearnedProfileStore
         }
     }
 
-    public void Save(HeuristicBaselineState baseline, DateTimeOffset nowUtc)
+    public void Save(HeuristicBaselineState baseline, DateTimeOffset nowUtc) =>
+        Save(baseline, nowUtc, backupExistingPrimary: true);
+
+    public void Save(HeuristicBaselineState baseline, DateTimeOffset nowUtc, bool backupExistingPrimary)
     {
         ArgumentNullException.ThrowIfNull(baseline);
-        baseline.SchemaVersion = HeuristicBaselineState.CurrentSchemaVersion;
-        baseline.LastSavedUtc = nowUtc;
-
-        var dir = Path.GetDirectoryName(ProfileFilePath);
-        if (!string.IsNullOrWhiteSpace(dir))
+        lock (_ioLock)
         {
-            Directory.CreateDirectory(dir);
-        }
+            baseline.SchemaVersion = HeuristicBaselineState.CurrentSchemaVersion;
+            baseline.LastSavedUtc = nowUtc;
 
-        var json = JsonSerializer.Serialize(baseline, JsonOptions);
-        var tempPath = $"{ProfileFilePath}.{Guid.NewGuid():N}.tmp";
-        try
-        {
-            File.WriteAllText(tempPath, json);
-            if (File.Exists(ProfileFilePath))
+            var dir = Path.GetDirectoryName(ProfileFilePath);
+            if (!string.IsNullOrWhiteSpace(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+
+            var tempPath = $"{ProfileFilePath}.{Guid.NewGuid():N}.tmp";
+            try
+            {
+                using (var fs = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    JsonSerializer.Serialize(fs, baseline, JsonOptions);
+                    fs.Flush(flushToDisk: true);
+                }
+
+                if (backupExistingPrimary && File.Exists(ProfileFilePath))
+                {
+                    try
+                    {
+                        File.Replace(tempPath, ProfileFilePath, BackupFilePath, ignoreMetadataErrors: true);
+                        return;
+                    }
+                    catch
+                    {
+                        // Fall through to File.Move if atomic File.Replace is unsupported or blocked
+                    }
+                }
+                File.Move(tempPath, ProfileFilePath, overwrite: true);
+            }
+            finally
             {
                 try
                 {
-                    File.Copy(ProfileFilePath, BackupFilePath, overwrite: true);
+                    if (File.Exists(tempPath))
+                    {
+                        File.Delete(tempPath);
+                    }
                 }
                 catch
                 {
-                    // Best-effort rolling backup before atomic replace
+                    // Ignore temp cleanup failure
                 }
-            }
-            File.Move(tempPath, ProfileFilePath, overwrite: true);
-        }
-        finally
-        {
-            try
-            {
-                if (File.Exists(tempPath))
-                {
-                    File.Delete(tempPath);
-                }
-            }
-            catch
-            {
-                // Ignore temp cleanup failure
             }
         }
     }

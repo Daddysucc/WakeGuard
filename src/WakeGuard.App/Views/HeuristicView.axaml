@@ -910,9 +910,18 @@
 
                         <controls:SettingRowControl
                             Title="Hibernate instead when you'll be gone for hours"
-                            Description="On battery: learned from your breaks (3h+ away)"
+                            Description="{Binding AdaptiveHibernateDescription}"
                             IsChecked="{Binding AdaptiveHibernate}"
                             ToggleToolTip="{x:Static svc:PlainEnglishTooltips.AdaptiveHibernateTooltip}" />
+
+                        <controls:SettingRowControl
+                            x:Name="AdaptiveHibernateOnAcRow"
+                            Margin="16,0,0,0"
+                            IsVisible="{Binding AdaptiveHibernate}"
+                            Title="Also hibernate on AC power for long absences"
+                            Description="Off by default. Saves ~0W overnight without waking from sleep, but adds resume time and can affect Wake-on-LAN."
+                            IsChecked="{Binding AdaptiveHibernateOnAc}"
+                            ToggleToolTip="{x:Static svc:PlainEnglishTooltips.AdaptiveHibernateOnAcTooltip}" />
 
                         <controls:SettingRowControl
                             Title="Keep a decision log"

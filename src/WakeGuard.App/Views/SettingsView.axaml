@@ -249,9 +249,9 @@
 
                         <controls:SettingRowControl
                             Title="Show optional pre-sleep warning countdown popup"
-                            Description="Off by default — WakeGuard stays silent and never steals focus before sleep unless enabled here."
+                            Description="Off by default — WakeGuard stays silent and never steals focus before Sleep or Hibernate unless enabled here. Destructive actions (Shut Down, Restart, Log Off) always show a cancelable warning."
                             IsChecked="{Binding PreSleepCountdownPopupEnabled}"
-                            ToggleToolTip="Optional: display a non-focus-stealing countdown window before automatic Heuristic or Auto-Sleep Guard sleep." />
+                            ToggleToolTip="Optional: display a non-focus-stealing countdown window before automatic Sleep or Hibernate. Destructive actions (Shut Down, Restart, Log Off) always show a cancelable warning regardless of this toggle." />
 
                         <Border Classes="divider" />
 

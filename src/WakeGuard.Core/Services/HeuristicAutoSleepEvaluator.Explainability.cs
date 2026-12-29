@@ -35,7 +35,8 @@ public sealed partial class HeuristicAutoSleepEvaluator
             overrideReason, isBurstBridge, emergencyReason);
 
         var yourRoutine = BuildYourRoutineNarrative(
-            nowUtc, routineWindowNote, isLowBatteryOverride, isGhostWakeFastSleepActive, emergencyReason);
+            nowUtc, routineWindowNote, isLowBatteryOverride, isGhostWakeFastSleepActive, emergencyReason,
+            isOnBattery: telemetry?.IsOnBattery ?? false, config: config);
 
         return new HeuristicNarrativeSummary(yourActivity, backgroundActivity, yourRoutine);
     }
@@ -193,11 +194,9 @@ public sealed partial class HeuristicAutoSleepEvaluator
 
         if (telemetry is not null)
         {
-            var ignoredLocks = BuildIgnoredWakelockSummaries(telemetry, nowUtc);
-            var activeLocks = BuildActiveWakelockSummaries(telemetry, phase, nowUtc);
-
             if (phase == HeuristicPhase.ActiveUse)
             {
+                var ignoredLocks = BuildIgnoredWakelockSummaries(telemetry, nowUtc);
                 var activeGroupSummary = BuildActiveUseLockGroupSummary(telemetry);
                 if (activeGroupSummary is not null && ignoredLocks.Count > 0)
                 {
@@ -216,12 +215,14 @@ public sealed partial class HeuristicAutoSleepEvaluator
 
             if (pendingWakelock is { HoldsSystemSleep: true })
             {
+                var activeLocks = BuildActiveWakelockSummaries(telemetry, phase, nowUtc);
                 var detail = activeLocks.Count > 0 ? activeLocks[0] : pendingWakelock.Note;
                 return $"Waiting before sleep because of {detail}.";
             }
 
             if (pendingWakelock is { HoldsDisplay: true })
             {
+                var activeLocks = BuildActiveWakelockSummaries(telemetry, phase, nowUtc);
                 var detail = activeLocks.Count > 0 ? activeLocks[0] : pendingWakelock.Note;
                 return $"Screen stays on for now because of {detail} (this will not stop system sleep).";
             }
@@ -244,9 +245,10 @@ public sealed partial class HeuristicAutoSleepEvaluator
                 return "Ignoring the unattended game's graphics hold so the PC won't stay awake all night.";
             }
 
-            if (ignoredLocks.Count > 0)
+            var ignoredFallback = BuildIgnoredWakelockSummaries(telemetry, nowUtc);
+            if (ignoredFallback.Count > 0)
             {
-                return $"No active jobs. Ignoring {ignoredLocks[0]}.";
+                return $"No active jobs. Ignoring {ignoredFallback[0]}.";
             }
         }
 
@@ -263,7 +265,9 @@ public sealed partial class HeuristicAutoSleepEvaluator
         string? routineWindowNote,
         bool isLowBatteryOverride,
         bool isGhostWakeFastSleepActive,
-        string? emergencyReason)
+        string? emergencyReason,
+        bool isOnBattery = false,
+        HeuristicConfig? config = null)
     {
         if (!string.IsNullOrWhiteSpace(emergencyReason))
         {
@@ -277,21 +281,26 @@ public sealed partial class HeuristicAutoSleepEvaluator
         {
             return "Using a shorter wait because this looks like an accidental wake.";
         }
+        var acHibernateNote = PreferHibernateNow
+            && config is { SleepAction: PowerCompletionAction.Sleep }
+            && !isOnBattery
+            ? " Planning to hibernate instead of sleep on AC power for this long break."
+            : string.Empty;
         if (!string.IsNullOrWhiteSpace(routineWindowNote))
         {
-            return routineWindowNote.TrimEnd('.') + ".";
+            return routineWindowNote.TrimEnd('.') + "." + acHibernateNote;
         }
         if (LastUnifiedPosterior is { PlainEnglishSummary.Length: > 0 } up)
         {
-            return up.PlainEnglishSummary.TrimEnd('.') + ".";
+            return up.PlainEnglishSummary.TrimEnd('.') + "." + acHibernateNote;
         }
         var routine = _tracker.EvaluateRoutine(nowUtc);
         var localDay = nowUtc.ToLocalTime().ToString("dddd", CultureInfo.InvariantCulture);
         return routine.Band switch
         {
-            LearnedRoutineBand.PeakActive => $"On {localDay} around this hour, you're usually active — WakeGuard is being extra patient.",
-            LearnedRoutineBand.QuietOffHours => $"On {localDay} around this hour, you're usually away — WakeGuard can sleep sooner.",
-            _ => $"Still learning your {localDay} routine — using your starting wait times while WakeGuard observes your breaks."
+            LearnedRoutineBand.PeakActive => $"On {localDay} around this hour, you're usually active — WakeGuard is being extra patient.{acHibernateNote}",
+            LearnedRoutineBand.QuietOffHours => $"On {localDay} around this hour, you're usually away — WakeGuard can sleep sooner.{acHibernateNote}",
+            _ => $"Still learning your {localDay} routine — using your starting wait times while WakeGuard observes your breaks.{acHibernateNote}"
         };
     }
 
@@ -310,7 +319,8 @@ public sealed partial class HeuristicAutoSleepEvaluator
         string? departureApp,
         PendingWakelock? pendingWakelock,
         string? activeHoldLabel,
-        bool isEmergencyHibernate = false)
+        bool isEmergencyHibernate = false,
+        bool isOnBattery = false)
     {
         var factors = new List<WaitTimeFactor>();
 
@@ -390,16 +400,40 @@ public sealed partial class HeuristicAutoSleepEvaluator
                 pendingWakelock.Note.TrimEnd('.') + "."));
         }
 
-        var actionWord = PreferHibernateNow || config.SleepAction == PowerCompletionAction.Hibernate
+        if (PreferHibernateNow && config.SleepAction == PowerCompletionAction.Sleep && !isEmergencyHibernate && !isLowBatteryOverride)
+        {
+            if (!isOnBattery)
+            {
+                factors.Add(new WaitTimeFactor(
+                    "Adaptive Hibernate (AC)",
+                    "Hibernate",
+                    $"Choosing Hibernate instead of Sleep on AC power because {HibernateReason ?? "you'll likely be away for hours"} — saves power without waking from sleep."));
+            }
+            else
+            {
+                factors.Add(new WaitTimeFactor(
+                    "Adaptive Hibernate",
+                    "Hibernate",
+                    $"Choosing Hibernate instead of Sleep on battery because {HibernateReason ?? "you'll likely be away for hours"}."));
+            }
+        }
+
+        var actionWord = (PreferHibernateNow && config.SleepAction == PowerCompletionAction.Sleep) || config.SleepAction == PowerCompletionAction.Hibernate
             ? "Hibernate"
             : config.SleepAction switch
             {
                 PowerCompletionAction.TurnOffDisplays => "Turn off displays",
                 PowerCompletionAction.LockPc => "Lock PC",
+                PowerCompletionAction.ShutDown => "Shut down",
+                PowerCompletionAction.Restart => "Restart",
+                PowerCompletionAction.LogOff => "Sign out",
                 _ => "Sleep"
             };
         var sleepPlan = $"{actionWord} at {FormatCompactMinutes(quietTarget)}";
-        var planText = !isModernStandbyS0ix && config.TurnOffDisplaysBeforeSleep && config.SleepAction != PowerCompletionAction.TurnOffDisplays
+        var planText = !isModernStandbyS0ix
+                       && config.TurnOffDisplaysBeforeSleep
+                       && config.SleepAction != PowerCompletionAction.TurnOffDisplays
+                       && displayTarget < quietTarget
             ? $"Turn off displays at {FormatCompactMinutes(displayTarget)} → {sleepPlan}"
             : sleepPlan;
 

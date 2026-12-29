@@ -440,6 +440,13 @@ public sealed class HeuristicConfig
     public bool AdaptiveHibernate { get; set; } = true;
 
     /// <summary>
+    /// Opt-in (off by default): extend Adaptive Hibernate to AC power / desktops when a long absence (3h+) is predicted
+    /// and Windows Hibernate is available. Saves ~0W overnight without waking from sleep, at the cost of slower resume
+    /// and potential Wake-on-LAN caveats.
+    /// </summary>
+    public bool AdaptiveHibernateOnAc { get; set; } = false;
+
+    /// <summary>
     /// On battery-powered laptops: if the lid is closed and battery charge drops rapidly or thermal telemetry rises
     /// while idle ("hot-bag"), bypass heuristic holds and hibernate immediately.
     /// </summary>

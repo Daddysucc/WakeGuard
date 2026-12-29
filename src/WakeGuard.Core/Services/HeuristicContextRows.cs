@@ -44,27 +44,30 @@ public sealed partial class HeuristicAutoSleepEvaluator
     private TickFacts? _tickFacts;
     private readonly Dictionary<string, WakelockNote> _wakelockNotes = new(StringComparer.OrdinalIgnoreCase);
 
-    /// <summary>Records what's happening to a wakelock for the dashboard (the first note for a wakelock wins).</summary>
-    private void NoteWakelock(ExternalRequestInfo r, SystemTelemetrySnapshot t, string state)
+    /// <summary>Records what's happening to a wakelock for the dashboard (the first note for a wakelock wins) and returns its plain-English description.</summary>
+    private string NoteWakelock(ExternalRequestInfo r, SystemTelemetrySnapshot t, string state)
     {
         var key = GetCallerKey(r);
+        string? seems = IsAudioDriverRequest(r) ? null : InferRequestActivity(r, t, _tracker);
+        var description = DescribeRequest(r, t, state, _tracker, seems, hasPreInferredActivity: true);
         if (_wakelockNotes.ContainsKey(key))
         {
-            return;
+            return description;
         }
-        var parts = new List<string>();
+        var parts = new List<string>(2);
         if (IsAudioDriverRequest(r))
         {
             parts.Add(t.ActiveAudioPlaybackApps.Count > 0
                 ? $"Sound playing from {Names(t.ActiveAudioPlaybackApps)}"
                 : r.IsSilentAudioDriverRequest ? "Silent audio stream" : "Audio stream open");
         }
-        else if (InferRequestActivity(r, t, _tracker) is { } seems)
+        else if (seems is not null)
         {
             parts.Add(char.ToUpperInvariant(seems[0]) + seems[1..]);
         }
         parts.Add(parts.Count == 0 ? char.ToUpperInvariant(state[0]) + state[1..] : state);
-        _wakelockNotes[key] = new WakelockNote(FriendlyRequestName(r), string.Join(" · ", parts), DescribeRequest(r, t, state, _tracker));
+        _wakelockNotes[key] = new WakelockNote(FriendlyRequestName(r), string.Join(" · ", parts), description);
+        return description;
     }
 
     // The recurring job Heuristic is currently waiting for, if any
@@ -295,27 +298,27 @@ public sealed partial class HeuristicAutoSleepEvaluator
         {
             return s;
         }
-        var extra = new List<string>();
+        string? extra = null;
         switch (s.SignalKey)
         {
             case HeuristicBaselineTracker.KeyCpu when t.CpuUsagePercent >= 3.0 && !string.IsNullOrWhiteSpace(t.TopCpuProcessName):
-                extra.Add($"mostly {FriendlyAppName(t.TopCpuProcessName)}");
+                extra = $"mostly {FriendlyAppName(t.TopCpuProcessName)}";
                 break;
             case HeuristicBaselineTracker.KeyNetworkDown:
             case HeuristicBaselineTracker.KeyNetworkUp:
             case HeuristicBaselineTracker.KeyNetwork:
                 if (t.TopNetworkKBps >= 100.0 && !string.IsNullOrWhiteSpace(t.TopNetworkProcessName))
                 {
-                    extra.Add($"mostly {FriendlyAppName(t.TopNetworkProcessName)}");
+                    extra = $"mostly {FriendlyAppName(t.TopNetworkProcessName)}";
                 }
                 break;
             case HeuristicBaselineTracker.KeyDiskIo when t.TopDiskKBps >= 100.0 && t.DiskIoMBps >= 1.0 && !string.IsNullOrWhiteSpace(t.TopDiskProcessName):
-                extra.Add($"mostly {FriendlyAppName(t.TopDiskProcessName)}");
+                extra = $"mostly {FriendlyAppName(t.TopDiskProcessName)}";
                 break;
         }
-        return extra.Count == 0 || s.ReasonText.Contains("mostly ", StringComparison.Ordinal)
+        return extra is null || s.ReasonText.Contains("mostly ", StringComparison.Ordinal)
             ? s
-            : s with { ReasonText = $"{s.ReasonText} · {string.Join(" · ", extra)}" };
+            : s with { ReasonText = $"{s.ReasonText} · {extra}" };
     }
 
     private List<HeuristicSignalScore> BuildContextRows()
@@ -477,10 +480,18 @@ public sealed partial class HeuristicAutoSleepEvaluator
             }
             else if (_perCallerDisplayQuietElapsed.TryGetValue(key, out var quiet) && quiet > TimeSpan.Zero)
             {
-                var baseDispCutoff = Math.Clamp(f.Config.StuckDisplayRequestThresholdMinutes, 15, 240);
-                var wlDisp = _tracker.EvaluateWakelockScore(
-                    dr, key, WakelockRequestScope.DisplayOnly, quiet.TotalMinutes, baseDispCutoff, 0, quiet.TotalMinutes, f.NowUtc);
-                var effCutoff = Math.Max(1.0, wlDisp.EffectiveHorizonMinutes);
+                double effCutoff;
+                if (_displayHorizonCache.TryGetValue(key, out var cachedHorizon))
+                {
+                    effCutoff = Math.Max(1.0, cachedHorizon);
+                }
+                else
+                {
+                    var baseDispCutoff = Math.Clamp(f.Config.StuckDisplayRequestThresholdMinutes, 15, 240);
+                    var wlDisp = _tracker.EvaluateWakelockScore(
+                        dr, key, WakelockRequestScope.DisplayOnly, quiet.TotalMinutes, baseDispCutoff, 0, quiet.TotalMinutes, f.NowUtc);
+                    effCutoff = Math.Max(1.0, wlDisp.EffectiveHorizonMinutes);
+                }
                 var trackDisp = _tracker.DescribeWakelockTrackRecordPlain(dr.CallerType, key, WakelockRequestScope.DisplayOnly, f.NowUtc);
                 state = $"idle for {quiet.TotalMinutes:F0} of {effCutoff:F0} min ({trackDisp}): the screen stays on until released or ignored";
                 screenHolding = true;
@@ -490,8 +501,7 @@ public sealed partial class HeuristicAutoSleepEvaluator
                 state = "keeping the screen on while the PC is busy with other work";
                 screenHolding = true;
             }
-            screen.Add(DescribeRequest(dr, t, state, _tracker));
-            NoteWakelock(dr, t, state);
+            screen.Add(NoteWakelock(dr, t, state));
         }
         if (screen.Count > 0)
         {
@@ -499,8 +509,9 @@ public sealed partial class HeuristicAutoSleepEvaluator
             if (fullscreen is not null && !fullscreenIsGame && !videoFullscreen) names.Add(FriendlyAppName(fullscreen));
             names.AddRange(f.DisplayRequests.Select(FriendlyRequestName));
             if (names.Count == 0) names.Add("Presentation mode");
+            var distinctNames = names.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
             rows.Add(ContextRow(
-                "Screen", "Screen", string.Join(", ", names.Distinct(StringComparer.OrdinalIgnoreCase).Take(2)) + (names.Count > 2 ? $" +{names.Count - 2}" : string.Empty),
+                "Screen", "Screen", string.Join(", ", distinctNames.Take(2)) + (distinctNames.Count > 2 ? $" +{distinctNames.Count - 2}" : string.Empty),
                 $"Stuck after {visualCutoff}m idle", screenHolding,
                 screen[0] + (screen.Count > 1 ? $" (+{screen.Count - 1} more; hover for details)" : string.Empty),
                 "Things keeping the screen on: presentation mode, a fullscreen app, or an app asking Windows to keep the display on. They're respected while something is happening; left alone long enough, they're ignored so your screen can turn off.",
@@ -599,10 +610,10 @@ public sealed partial class HeuristicAutoSleepEvaluator
         if (f.Allowed.Count > 0)
         {
             const string allowedState = "on your Allowed list, so it's always respected";
-            var lines = f.Allowed.Select(r => DescribeRequest(r, t, allowedState, _tracker)).ToList();
+            var lines = new List<string>(f.Allowed.Count);
             foreach (var r in f.Allowed)
             {
-                NoteWakelock(r, t, allowedState);
+                lines.Add(NoteWakelock(r, t, allowedState));
             }
             rows.Add(ContextRow(
                 "Allowed", "Allowed", Names(f.Allowed.Select(FriendlyRequestName)), "Always respected", true,

@@ -315,6 +315,7 @@ public static class MachineArchetypeSeeder
                 settings.PresenceAndMedia.UnattendedGameFallbackMinutes = 60;
                 settings.Heuristic.EnableLidClosedHotBagGuard = false;
                 settings.Heuristic.AdaptiveHibernate = false;
+                settings.Heuristic.AdaptiveHibernateOnAc = false;
                 break;
 
             case MachineArchetype.ModernStandbyLaptop:
@@ -322,6 +323,7 @@ public static class MachineArchetypeSeeder
                 settings.Heuristic.LowBatteryForceSleepPercent = 15;
                 settings.Heuristic.EnableLidClosedHotBagGuard = true;
                 settings.Heuristic.AdaptiveHibernate = true;
+                settings.Heuristic.AdaptiveHibernateOnAc = false;
                 settings.Heuristic.TurnOffDisplaysBeforeSleep = true;
                 settings.Heuristic.AllowDisplayOffDuringBackgroundWork = true;
                 settings.PresenceAndMedia.EnableGameDetection = true;
@@ -339,6 +341,7 @@ public static class MachineArchetypeSeeder
                 settings.Heuristic.MediaLeftPlayingMinutes = 240;
                 settings.Heuristic.EnableLidClosedHotBagGuard = false;
                 settings.Heuristic.AdaptiveHibernate = false;
+                settings.Heuristic.AdaptiveHibernateOnAc = false;
                 break;
         }
 

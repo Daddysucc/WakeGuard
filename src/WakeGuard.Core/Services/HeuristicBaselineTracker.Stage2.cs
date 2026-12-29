@@ -37,10 +37,18 @@ public sealed partial class HeuristicBaselineTracker
     public double GetEffectiveSleepLambda(HeuristicSensitivity sensitivity, DateTimeOffset nowUtc)
     {
         _state.EnsureRoutinesNormalized();
-        DecayLambdaOffsetsIfNeeded(nowUtc);
         var (baseLambda, minLambda, maxLambda) = GetSleepLambdaBounds(sensitivity);
         var dp = GetDaypartIndex(nowUtc);
-        var offset = _state.AdaptiveLambdaOffsetByDaypart[dp];
+        var decay = 1.0;
+        if (_state.LastLambdaUpdatedUtc != default && nowUtc > _state.LastLambdaUpdatedUtc)
+        {
+            var days = (nowUtc - _state.LastLambdaUpdatedUtc).TotalDays;
+            if (days > 0.01)
+            {
+                decay = Math.Exp(-days / LambdaMemoryDays);
+            }
+        }
+        var offset = _state.AdaptiveLambdaOffsetByDaypart[dp] * decay;
         return Math.Clamp(baseLambda + offset, minLambda, maxLambda);
     }
 
@@ -52,7 +60,8 @@ public sealed partial class HeuristicBaselineTracker
         var current = _state.AdaptiveLambdaOffsetByDaypart[dp];
         if (prematureOrCancelled)
         {
-            var scale = Math.Clamp(regretWeight, 0.1, 1.0);
+            var safeWeight = double.IsFinite(regretWeight) ? regretWeight : 1.0;
+            var scale = Math.Clamp(safeWeight, 0.1, 1.0);
             var next = Math.Clamp(current - 0.025 * scale, -0.10, 0.025);
             _state.AdaptiveLambdaOffsetByDaypart[dp] = next;
             if (next < current - 0.005)
@@ -85,7 +94,10 @@ public sealed partial class HeuristicBaselineTracker
         {
             _state.AdaptiveLambdaOffsetByDaypart[dp] = Math.Clamp(current + 0.003, -0.10, 0.025);
         }
-        _state.LastLambdaUpdatedUtc = sleepStartUtc;
+        if (_state.LastLambdaUpdatedUtc == default || sleepStartUtc > _state.LastLambdaUpdatedUtc)
+        {
+            _state.LastLambdaUpdatedUtc = sleepStartUtc;
+        }
         _state.LastSavedUtc = sleepStartUtc;
     }
 
@@ -105,6 +117,7 @@ public sealed partial class HeuristicBaselineTracker
         {
             _state.AdaptiveLambdaOffsetByDaypart[i] *= decay;
         }
+        _state.LastLambdaUpdatedUtc = nowUtc;
     }
 
     // ------------------------------------------------------------------------------------------------------------
@@ -128,34 +141,83 @@ public sealed partial class HeuristicBaselineTracker
         }
 
         _state.EnsureRoutinesNormalized();
-        var buf = new double[AwayBuckets.Count];
-        var appN = 0.0;
-        var totalN = 0.0;
-        var appEntropy = 0.0;
-        foreach (var (k, rec) in _state.AppHabits)
-        {
-            if (rec is null || IsSelfProcess(k)) continue;
-            var n = ReadDecayedDistribution(rec.AwayCounts, rec.LastUpdatedUtc, nowUtc, AppHabitMemoryDays, buf);
-            totalN += n;
-            if (string.Equals(k, key, StringComparison.OrdinalIgnoreCase))
-            {
-                appN = n;
-                if (n > 0)
-                {
-                    var h = 0.0;
-                    for (var i = 0; i < buf.Length; i++)
-                    {
-                        if (buf[i] > 1e-12) h -= buf[i] * Math.Log(buf[i]);
-                    }
-                    appEntropy = h / Math.Log(buf.Length);
-                }
-            }
-        }
-
         var isKnownAmbient = AmbientBrowserOrShellApps.Contains(key);
-        if (totalN < 20.0 || appN < 10.0)
+        if (!_state.AppHabits.TryGetValue(key, out var targetRec) || targetRec is null)
         {
             return isKnownAmbient ? 0.65 : 1.0;
+        }
+
+        static double DecayedRawCount(double[]? counts, DateTimeOffset lastUtc, DateTimeOffset now, double memoryDays)
+        {
+            if (counts is null || counts.Length == 0)
+            {
+                return 0.0;
+            }
+            var rawSum = 0.0;
+            for (var i = 0; i < counts.Length; i++)
+            {
+                var c = counts[i];
+                if (double.IsFinite(c) && c > 0.0)
+                {
+                    rawSum += c;
+                }
+            }
+            if (rawSum <= 0.0)
+            {
+                return 0.0;
+            }
+            var decay = 1.0;
+            if (lastUtc != default && now > lastUtc)
+            {
+                decay = Math.Exp(-(now - lastUtc).TotalDays / Math.Max(1.0, memoryDays));
+            }
+            return rawSum * decay;
+        }
+
+        var appN = DecayedRawCount(targetRec.AwayCounts, targetRec.LastUpdatedUtc, nowUtc, AppHabitMemoryDays);
+        if (appN < 10.0)
+        {
+            return isKnownAmbient ? 0.65 : 1.0;
+        }
+
+        var totalN = appN;
+        foreach (var (k, rec) in _state.AppHabits)
+        {
+            if (rec is null || IsSelfProcess(k) || string.Equals(k, key, StringComparison.OrdinalIgnoreCase)) continue;
+            totalN += DecayedRawCount(rec.AwayCounts, rec.LastUpdatedUtc, nowUtc, AppHabitMemoryDays);
+        }
+
+        if (totalN < 20.0)
+        {
+            return isKnownAmbient ? 0.65 : 1.0;
+        }
+
+        var appEntropy = 0.0;
+        var targetCounts = targetRec.AwayCounts;
+        if (targetCounts is not null && targetCounts.Length > 0)
+        {
+            var rawSum = 0.0;
+            for (var i = 0; i < targetCounts.Length; i++)
+            {
+                var c = targetCounts[i];
+                if (double.IsFinite(c) && c > 0.0) rawSum += c;
+            }
+            if (rawSum > 0.0)
+            {
+                var invSum = 1.0 / rawSum;
+                var h = 0.0;
+                var len = Math.Min(targetCounts.Length, AwayBuckets.Count);
+                for (var i = 0; i < len; i++)
+                {
+                    var c = targetCounts[i];
+                    if (double.IsFinite(c) && c > 0.0)
+                    {
+                        var p = c * invSum;
+                        if (p > 1e-12) h -= p * Math.Log(p);
+                    }
+                }
+                appEntropy = h / Math.Log(AwayBuckets.Count);
+            }
         }
 
         var share = appN / Math.Max(20.0, totalN);
@@ -187,10 +249,9 @@ public sealed partial class HeuristicBaselineTracker
         _state.EnsureRoutinesNormalized();
         var nb = AwayBuckets.Count;
         var scratch = new double[nb];
-
-        // 1. Multi-label Activity Empirical-Bayes envelope: S_act(t) = max_{f in activeFlags} S_f(t)
-        var maxActSurv = new double[nb]; // survival strictly above Upper(i) (or edge boundary)
-        var bestActDist = new double[nb];
+        Span<double> maxActSurv = stackalloc double[nb];
+        Span<double> bestActDist = stackalloc double[nb];
+        Span<double> flagDist = stackalloc double[nb];
         var anyFlag = false;
         var dominantActLabel = "Normal";
         var bestActPriorSleep = 0.0;
@@ -212,18 +273,24 @@ public sealed partial class HeuristicBaselineTracker
                 actN = ReadDecayedDistribution(actRec.AwayCounts, actRec.LastUpdatedUtc, absenceStartUtc, ActivityAwayMemoryDays, scratch);
             }
             if (actN > maxLocalActN) maxLocalActN = actN;
-            var wAct = actN > 0 ? actN / (actN + prior.PriorStrengthN0) : 0.0;
-            var flagDist = new double[nb];
-            for (var i = 0; i < nb; i++)
+            if (actN > 0.0)
             {
-                flagDist[i] = wAct * scratch[i] + (1.0 - wAct) * prior.PriorAwayDistribution[i];
+                var wAct = actN / (actN + prior.PriorStrengthN0);
+                for (var i = 0; i < nb; i++)
+                {
+                    flagDist[i] = wAct * scratch[i] + (1.0 - wAct) * prior.PriorAwayDistribution[i];
+                }
+            }
+            else
+            {
+                prior.PriorAwayDistribution.AsSpan(0, nb).CopyTo(flagDist);
             }
             NormalizeInPlace(flagDist);
 
             if (!anyFlag)
             {
                 anyFlag = true;
-                Array.Copy(flagDist, bestActDist, nb);
+                flagDist.CopyTo(bestActDist);
                 for (var i = 0; i < nb; i++) maxActSurv[i] = Survival(flagDist, AwayBuckets.Upper(i));
                 dominantActLabel = FlagKey(flag);
                 bestActPriorSleep = prior.DefaultSleepWaitMinutes;
@@ -246,7 +313,7 @@ public sealed partial class HeuristicBaselineTracker
         if (!anyFlag)
         {
             var normalPrior = ActivityPriors.Get(isSessionLocked ? ActivityFlags.Locked : ActivityFlags.Normal, _state.Archetype);
-            Array.Copy(normalPrior.PriorAwayDistribution, bestActDist, nb);
+            normalPrior.PriorAwayDistribution.AsSpan(0, nb).CopyTo(bestActDist);
             NormalizeInPlace(bestActDist);
             dominantActLabel = isSessionLocked ? nameof(ActivityFlags.Locked) : nameof(ActivityFlags.Normal);
         }
@@ -267,7 +334,7 @@ public sealed partial class HeuristicBaselineTracker
         // Combine in Dirichlet conjugate pseudo-count space: Activity + Schedule + ambient-capped App residual.
         var isProtective = (activeActivities & (ActivityFlags.Gaming | ActivityFlags.WatchingVideo | ActivityFlags.Call | ActivityFlags.Remote | ActivityFlags.Creating)) != 0;
         var n0Act = 6.0 + Math.Min(12.0, maxLocalActN);
-        var alpha = new double[nb];
+        Span<double> alpha = stackalloc double[nb];
         for (var i = 0; i < nb; i++) alpha[i] = n0Act * bestActDist[i];
 
         // 2. 24h x 7d Schedule posterior pseudo-counts + continuous hourly routine tilt
@@ -332,7 +399,7 @@ public sealed partial class HeuristicBaselineTracker
 
         // Normalize Dirichlet posterior into probability distribution
         var dist = new double[nb];
-        Array.Copy(alpha, dist, nb);
+        alpha.CopyTo(dist);
         NormalizeInPlace(dist);
 
         // Apply continuous hourly routine presence tilt (PeakActive beta>0 shifts mass to shorter breaks -> higher E[R] -> waits longer;
@@ -534,8 +601,10 @@ public sealed partial class HeuristicBaselineTracker
     /// </summary>
     public static double ComputeExpectedRegret(double[] dist, double elapsedMinutes, double horizonTauMinutes)
     {
-        var t = Math.Max(0.0, elapsedMinutes);
-        var tau = Math.Max(0.5, horizonTauMinutes);
+        var t = double.IsFinite(elapsedMinutes) ? Math.Max(0.0, elapsedMinutes) : 0.0;
+        var tau = double.IsFinite(horizonTauMinutes) ? Math.Max(0.5, horizonTauMinutes) : 0.5;
+        var invTau = 1.0 / tau;
+        var lnT = t > 0.0 ? Math.Log(t) : double.NegativeInfinity;
         var nb = Math.Min(dist.Length, AwayBuckets.Count);
         var survivalTotal = 0.0;
         var numerator = 0.0;
@@ -546,20 +615,31 @@ public sealed partial class HeuristicBaselineTracker
             var hi = AwayBuckets.Upper(i);
             if (hi <= t) continue;
             var lo = AwayBuckets.Lower(i);
-            var frac = AwayBuckets.FractionAbove(i, t);
+            double frac;
+            double avgR = 0.0;
+            if (t <= lo)
+            {
+                frac = 1.0;
+                for (var q = 0; q < 4; q++)
+                {
+                    var u = AwayBuckets.FullBucketQuadPoint(i, q);
+                    avgR += Math.Exp(-(u - t) * invTau);
+                }
+            }
+            else
+            {
+                var lnA = lnT;
+                var lnB = AwayBuckets.LogUpper(i);
+                frac = (lnB - lnA) * AwayBuckets.InvLogWidth(i);
+                var dLn = (lnB - lnA) * 0.25;
+                for (var q = 0; q < 4; q++)
+                {
+                    var u = Math.Exp(lnA + (q + 0.5) * dLn);
+                    avgR += Math.Exp(-(u - t) * invTau);
+                }
+            }
             var pSurv = p * frac;
             if (pSurv <= 0.0) continue;
-
-            var a = Math.Max(lo, t);
-            var lnA = Math.Log(a);
-            var lnB = Math.Log(hi);
-            var dLn = (lnB - lnA) * 0.25;
-            var avgR = 0.0;
-            for (var q = 0; q < 4; q++)
-            {
-                var u = Math.Exp(lnA + (q + 0.5) * dLn);
-                avgR += Math.Exp(-(u - t) / tau);
-            }
             avgR *= 0.25;
 
             survivalTotal += pSurv;
@@ -575,23 +655,23 @@ public sealed partial class HeuristicBaselineTracker
         double minMinutes,
         double maxMinutes)
     {
-        var lo = Math.Max(0.5, minMinutes);
-        var hi = Math.Max(lo, maxMinutes);
+        var safeMin = double.IsFinite(minMinutes) ? minMinutes : 0.5;
+        var safeMax = double.IsFinite(maxMinutes) ? Math.Min(maxMinutes, AwayBuckets.MaxRecordedMinutes * 2.0) : AwayBuckets.MaxRecordedMinutes;
+        var lo = Math.Clamp(safeMin, 0.5, AwayBuckets.MaxRecordedMinutes * 2.0);
+        var hi = Math.Max(lo, safeMax);
         // Horizon-safe stopping: earliest t in [lo, hi] such that E[R] <= lambda holds for all s in [t, hi],
         // so WakeGuard never sleeps right before an upcoming return peak.
-        double? lastExceed = null;
-        for (var s = lo; s <= hi; s += 0.25)
+        var maxSteps = (int)Math.Floor((hi - lo) / 0.25 + 1e-9);
+        for (var k = maxSteps; k >= 0; k--)
         {
+            var s = lo + k * 0.25;
+            if (s > hi) continue;
             if (ComputeExpectedRegret(dist, s, horizonTauMinutes) > lambda)
             {
-                lastExceed = s;
+                return Math.Min(hi, s + 0.25);
             }
         }
-        if (lastExceed is null)
-        {
-            return lo;
-        }
-        return Math.Min(hi, lastExceed.Value + 0.25);
+        return lo;
     }
 
     public static double EstimatePosteriorMedianRemaining(double[] dist, double awaySoFarMinutes)
@@ -629,7 +709,7 @@ public sealed partial class HeuristicBaselineTracker
         return res;
     }
 
-    private static void NormalizeInPlace(double[] arr)
+    private static void NormalizeInPlace(Span<double> arr)
     {
         var sum = 0.0;
         for (var i = 0; i < arr.Length; i++)
@@ -652,7 +732,7 @@ public sealed partial class HeuristicBaselineTracker
     // ------------------------------------------------------------------------------------------------------------
 
     public static string BuildWakelockPosteriorKey(CallerType callerClass, string callerKey, WakelockRequestScope scope) =>
-        $"{callerClass.ToPowerCfgToken()}:{callerKey.Trim()}:{scope}";
+        $"{callerClass.ToPowerCfgToken()}:{(callerKey ?? string.Empty).Trim()}:{scope}";
 
     public static bool IsGenericSharedWakelockCaller(CallerType callerClass, string? callerName)
     {
@@ -801,6 +881,8 @@ public sealed partial class HeuristicBaselineTracker
             ? Math.Max(0.60, pTrustRaw)
             : Math.Clamp((pTrustRaw - 0.15) / 0.70, 0.0, 1.0);
 
+        silentMinutes = double.IsFinite(silentMinutes) ? Math.Max(0.0, silentMinutes) : 0.0;
+        priorHorizonMinutes = double.IsFinite(priorHorizonMinutes) && priorHorizonMinutes > 0.0 ? priorHorizonMinutes : 30.0;
         var effHorizon = Math.Clamp(priorHorizonMinutes, 2.0, 240.0);
         if (idleRenewals >= 3 && cumulativeSilentMinutes >= 15.0)
         {
@@ -818,29 +900,43 @@ public sealed partial class HeuristicBaselineTracker
         }
 
         var gapN = 0.0;
+        var rawGapSum = 0.0;
         if (gapCounts is not null)
         {
-            for (var i = 0; i < gapCounts.Length; i++) gapN += gapCounts[i] * decay;
+            for (var i = 0; i < gapCounts.Length; i++)
+            {
+                var g = gapCounts[i];
+                if (double.IsFinite(g) && g > 0.0)
+                {
+                    rawGapSum += g;
+                }
+            }
+            gapN = rawGapSum * decay;
         }
+        var invRawGapSum = rawGapSum > 0.0 ? 1.0 / rawGapSum : 0.0;
+        var wGap = gapN > 0.0 ? gapN / (gapN + 4.0) : 0.0;
+        var invScale = 1.0 / Math.Max(0.5, effHorizon * WakelockPriorHorizonShapeScale);
+        var gapLen = gapCounts is not null ? Math.Min(WakelockGapBuckets.Count, gapCounts.Length) : 0;
 
         double SurvivalAt(double tMin)
         {
             var t = Math.Max(0.0, tMin);
-            var s0 = 1.0 / (1.0 + Math.Pow(t / Math.Max(0.5, effHorizon * WakelockPriorHorizonShapeScale), 4.0));
-            if (gapN <= 0.0 || gapCounts is null)
+            var ratio = t * invScale;
+            var r2 = ratio * ratio;
+            var s0 = 1.0 / (1.0 + r2 * r2);
+            if (gapN <= 0.0 || gapCounts is null || rawGapSum <= 0.0)
             {
                 return s0;
             }
-            var rawSum = gapCounts.Sum();
             var empSurv = 0.0;
-            if (rawSum > 0.0)
+            for (var i = 0; i < gapLen; i++)
             {
-                for (var i = 0; i < WakelockGapBuckets.Count && i < gapCounts.Length; i++)
+                var g = gapCounts[i];
+                if (double.IsFinite(g) && g > 0.0)
                 {
-                    if (gapCounts[i] > 0) empSurv += (gapCounts[i] / rawSum) * WakelockGapBuckets.FractionAbove(i, t);
+                    empSurv += (g * invRawGapSum) * WakelockGapBuckets.FractionAbove(i, t);
                 }
             }
-            var wGap = gapN / (gapN + 4.0);
             return Math.Clamp(wGap * empSurv + (1.0 - wGap) * s0, 0.0, 1.0);
         }
 
@@ -851,14 +947,30 @@ public sealed partial class HeuristicBaselineTracker
         var remMin = 0.0;
         if (score >= WakelockHoldScoreThreshold)
         {
-            for (var d = 0.25; d <= 240.0; d += 0.25)
+            // SurvivalAt is monotonically non-increasing in t; binary-search k in [1, 960] (d = k * 0.25)
+            // for the smallest k where pTrust * SurvivalAt(silentMinutes + d) < threshold.
+            const int maxK = 960;
+            if (pTrust * SurvivalAt(silentMinutes + maxK * 0.25) >= WakelockHoldScoreThreshold)
             {
-                if (pTrust * SurvivalAt(silentMinutes + d) < WakelockHoldScoreThreshold)
+                remMin = maxK * 0.25;
+            }
+            else
+            {
+                var loK = 1;
+                var hiK = maxK;
+                while (loK < hiK)
                 {
-                    remMin = d;
-                    break;
+                    var midK = loK + ((hiK - loK) >> 1);
+                    if (pTrust * SurvivalAt(silentMinutes + midK * 0.25) < WakelockHoldScoreThreshold)
+                    {
+                        hiK = midK;
+                    }
+                    else
+                    {
+                        loK = midK + 1;
+                    }
                 }
-                remMin = d;
+                remMin = loK * 0.25;
             }
         }
 
@@ -872,7 +984,7 @@ public sealed partial class HeuristicBaselineTracker
         double silentGapMinutes,
         DateTimeOffset nowUtc)
     {
-        if (silentGapMinutes is < 0.25 or > 120.0)
+        if (!double.IsFinite(silentGapMinutes) || silentGapMinutes is < 0.25 or > 120.0)
         {
             return;
         }
@@ -929,7 +1041,7 @@ public sealed partial class HeuristicBaselineTracker
         }
         var beforeSnapshot = CopyWakelockPosterior(rec);
         var alreadyCounted = rec.LastStuckVerdictUtc is { } sv && (nowUtc - sv).Duration() <= TimeSpan.FromHours(2);
-        rec.Beta += alreadyCounted ? 0.25 : 1.95;
+        rec.Beta = Math.Min(20.0, rec.Beta + (alreadyCounted ? 0.25 : 1.95));
         rec.UncorroboratedOverrideCount++;
         rec.LastUpdatedUtc = nowUtc;
         _state.LastSavedUtc = nowUtc;
@@ -961,7 +1073,8 @@ public sealed partial class HeuristicBaselineTracker
     {
         var rec = EnsureWakelockPosterior(req, callerKey, scope, nowUtc);
         var recoveryMult = IsGenericSharedWakelockCaller(req.CallerType, req.CallerName) ? 1.5 : 1.0;
-        rec.Alpha += 4.0 * recoveryMult * Math.Clamp(regretWeight, 0.2, 1.0);
+        var safeWeight = double.IsFinite(regretWeight) ? regretWeight : 1.0;
+        rec.Alpha += 4.0 * recoveryMult * Math.Clamp(safeWeight, 0.2, 1.0);
         rec.Beta = Math.Max(WakelockPosteriorRecord.PriorBeta, rec.Beta * 0.60);
         rec.RegretCount++;
         rec.AutoIgnoreAdjustmentEmitted = false;

@@ -106,9 +106,10 @@ public sealed class IoAttribution
     /// </summary>
     public IoAttributionResult Attribute(IReadOnlyList<ProcessIoSample> samples, double diskKBps)
     {
+        var safeDiskKBps = double.IsFinite(diskKBps) && diskKBps > 0.0 ? diskKBps : 0.0;
         lock (_gate)
         {
-            if (samples.Count > 0)
+            if (samples.Count > 0 && (_strikes.Count > 0 || _notDisk.Count > 0))
             {
                 var seen = new HashSet<PidProcessKey>();
                 foreach (var s in samples)
@@ -143,13 +144,14 @@ public sealed class IoAttribution
 
             foreach (var s in samples)
             {
+                var rw = double.IsFinite(s.ReadWriteKBps) && s.ReadWriteKBps > 0.0 ? s.ReadWriteKBps : 0.0;
                 var key = new PidProcessKey(s.Pid, s.Name);
-                if (s.ReadWriteKBps < ImpossibleMinKBps || _notDisk.Contains(key))
+                if (rw < ImpossibleMinKBps || _notDisk.Contains(key))
                 {
                     continue;
                 }
 
-                if (s.ReadWriteKBps > Math.Max(0.0, diskKBps) * ImpossibleRatio + ImpossibleSlackKBps)
+                if (rw > safeDiskKBps * ImpossibleRatio + ImpossibleSlackKBps)
                 {
                     var strikes = _strikes.GetValueOrDefault(key) + 1;
                     if (strikes >= StrikesToExclude)
@@ -173,10 +175,12 @@ public sealed class IoAttribution
             double netKBps = 0, diskTopKBps = 0;
             foreach (var s in samples)
             {
+                var rw = double.IsFinite(s.ReadWriteKBps) && s.ReadWriteKBps > 0.0 ? s.ReadWriteKBps : 0.0;
+                var other = double.IsFinite(s.OtherKBps) && s.OtherKBps > 0.0 ? s.OtherKBps : 0.0;
                 var key = new PidProcessKey(s.Pid, s.Name);
                 if (s.HasNetworkConnection)
                 {
-                    var total = s.ReadWriteKBps + s.OtherKBps;
+                    var total = rw + other;
                     if (total > netKBps)
                     {
                         netKBps = total;
@@ -184,9 +188,9 @@ public sealed class IoAttribution
                     }
                 }
 
-                if (!_notDisk.Contains(key) && s.ReadWriteKBps > diskTopKBps)
+                if (!_notDisk.Contains(key) && rw > diskTopKBps)
                 {
-                    diskTopKBps = s.ReadWriteKBps;
+                    diskTopKBps = rw;
                     diskName = s.Name;
                 }
             }
@@ -206,10 +210,12 @@ public sealed class IoAttribution
     /// </summary>
     public double OwnerIoKBps(ProcessIoSample s)
     {
+        var rw = double.IsFinite(s.ReadWriteKBps) && s.ReadWriteKBps > 0.0 ? s.ReadWriteKBps : 0.0;
+        var other = double.IsFinite(s.OtherKBps) && s.OtherKBps > 0.0 ? s.OtherKBps : 0.0;
         if (s.HasNetworkConnection)
         {
-            return s.ReadWriteKBps + s.OtherKBps;
+            return rw + other;
         }
-        return IsNotDisk(s.Pid, s.Name) ? 0.0 : s.ReadWriteKBps;
+        return IsNotDisk(s.Pid, s.Name) ? 0.0 : rw;
     }
 }
