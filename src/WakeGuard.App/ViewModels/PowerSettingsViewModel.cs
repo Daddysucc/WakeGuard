@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.Diagnostics;
 using System.Text;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
@@ -287,6 +288,32 @@ public sealed partial class PowerSettingsViewModel : ObservableObject
 
     [RelayCommand]
     private void CloseDetailPanel() => IsDetailPanelVisible = false;
+
+    [RelayCommand]
+    private void OpenPowerOptions() => LaunchUtility("control.exe", "powercfg.cpl");
+
+    [RelayCommand]
+    private void OpenDisplaySettings() => LaunchUtility("ms-settings:display", null, useShell: true);
+
+    [RelayCommand]
+    private void OpenTaskManager() => LaunchUtility("taskmgr.exe", null);
+
+    private void LaunchUtility(string fileName, string? args, bool useShell = false)
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = fileName,
+                Arguments = args ?? string.Empty,
+                UseShellExecute = useShell || args is null
+            });
+        }
+        catch (Exception ex)
+        {
+            _showFeedback($"Could not open utility ({fileName}): {ex.Message}", true);
+        }
+    }
 
     [RelayCommand]
     private void InspectWolHealth()

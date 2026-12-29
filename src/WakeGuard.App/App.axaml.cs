@@ -304,8 +304,9 @@ public partial class App : Application
             settingsVmRef = settingsVm;
 
             Action openGeneral = () => vmRef?.SelectTabCommand.Execute(AppTab.General);
+            Action openPresenceMedia = () => vmRef?.SelectTabCommand.Execute(AppTab.PresenceMedia);
             var keepAwakeVm = new KeepAwakeViewModel(_sleepControl, _dialogService, (msg, err) => vmRef?.ShowFeedback(msg, err), openGeneral);
-            var autoSleepVm = new AutoSleepViewModel(_sleepControl, runner, _dialogService, (msg, err) => vmRef?.ShowFeedback(msg, err), openGeneral);
+            var autoSleepVm = new AutoSleepViewModel(_sleepControl, runner, _dialogService, (msg, err) => vmRef?.ShowFeedback(msg, err), openGeneral, openPresenceMedia);
             var heuristicVm = new HeuristicViewModel(
                 _sleepControl,
                 _dialogService,
@@ -315,7 +316,8 @@ public partial class App : Application
                 {
                     settingsVmRef?.ReloadChangeLogAndSettingsFromStore();
                     blockersVmRef?.ReloadFromStore();
-                });
+                },
+                openPresenceMedia);
             keepAwakeVmRef = keepAwakeVm;
             autoSleepVmRef = autoSleepVm;
             heuristicVmRef = heuristicVm;

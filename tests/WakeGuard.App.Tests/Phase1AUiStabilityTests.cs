@@ -426,15 +426,23 @@ public sealed class Phase1AUiStabilityTests(AvaloniaHeadlessFixture fx)
                 Assert.True(displayedTarget >= DateTimeOffset.Now.AddMinutes(-1), "Past TargetDateTimeLocal must roll forward.");
                 kHost.Close();
 
-                // 4. SettingsView Incoming Host & Outgoing Client headers rendered
+                // 4. PresenceMediaView Incoming Host & Outgoing Client headers rendered; slim General omits card
+                var presenceView = new PresenceMediaView { DataContext = settingsVm };
+                var pHost = new Window { Width = 1000, Height = 760, Content = presenceView };
+                pHost.Show();
+                pHost.UpdateLayout();
+                var incoming = Assert.IsType<TextBlock>(presenceView.FindControl<TextBlock>("IncomingHostGroupHeader"));
+                var outgoing = Assert.IsType<TextBlock>(presenceView.FindControl<TextBlock>("OutgoingClientGroupHeader"));
+                Assert.Contains("Incoming Host", incoming.Text);
+                Assert.Contains("Outgoing Client", outgoing.Text);
+                pHost.Close();
+
                 var settingsView = new SettingsView { DataContext = settingsVm };
                 var sHost = new Window { Width = 1000, Height = 760, Content = settingsView };
                 sHost.Show();
                 sHost.UpdateLayout();
-                var incoming = Assert.IsType<TextBlock>(settingsView.FindControl<TextBlock>("IncomingHostGroupHeader"));
-                var outgoing = Assert.IsType<TextBlock>(settingsView.FindControl<TextBlock>("OutgoingClientGroupHeader"));
-                Assert.Contains("Incoming Host", incoming.Text);
-                Assert.Contains("Outgoing Client", outgoing.Text);
+                Assert.Null(settingsView.FindControl<Border>("PresenceAndMediaPolicyCard"));
+                Assert.Equal("General", Assert.IsType<TextBlock>(settingsView.FindControl<TextBlock>("SettingsPageTitle")).Text);
                 sHost.Close();
 
                 // 5. SettingsWindow & MainWindow Feedback Dismiss buttons
@@ -1401,6 +1409,193 @@ public sealed class Phase1AUiStabilityTests(AvaloniaHeadlessFixture fx)
                 heurVm.ActiveMitigations.Clear();
                 Assert.Equal("Activity & Locks", heurVm.ActivityTabLabel);
                 host.Close();
+            });
+        }
+        finally
+        {
+            try { if (File.Exists(dbPath)) File.Delete(dbPath); } catch { }
+            try { if (File.Exists(profilePath)) File.Delete(profilePath); } catch { }
+        }
+    }
+
+    [Fact]
+    public void Phase4C_PresenceMediaExtraction_SlimGeneral_AndShortcutsMove()
+    {
+        var dbPath = Path.Combine(Path.GetTempPath(), $"wg-p4c-ui-{Guid.NewGuid():N}.db");
+        var profilePath = Path.Combine(Path.GetTempPath(), $"wg-p4c-prof-{Guid.NewGuid():N}.json");
+        try
+        {
+            var db = new WakeGuardDatabase(dbPath, disablePooling: true);
+            db.Initialize();
+            var store = new WakeGuardStore(db);
+            var configStore = new SleepControlConfigStore(store, new UserLearnedProfileStore(profilePath));
+            var runner = new StubRunner();
+            var normalizer = new CallerNormalizer(new StubDosResolver());
+            var overridesParser = new PowerOverridesParser();
+            var planReader = new StubPlanReader();
+            using var listener = new PowerBroadcastListener();
+            var eval = new PollEvaluator(store, new RequestCrossReferencer(normalizer), normalizer);
+            using var monitoring = new MonitoringService(
+                store, runner, new PowerRequestsParser(), overridesParser, new StubSchemeReader(),
+                new StubIdleProvider(), new StubLastWakeProvider(), eval, listener);
+            var revertAll = new RevertAllService(store, runner);
+            var stateExport = new StateExportService(store, configStore);
+            var seedLoader = new SeedProfileLoader();
+            var seedRecon = new SeedReconciliationService(store, normalizer);
+            var inspector = new WindowsPowerSettingsInspector(store, runner, planReader, new StubRegistry());
+            var settingService = new PowerSettingService(store, runner);
+            var overrideService = new OverrideManagementService(store, runner, overridesParser, normalizer);
+            var timelineService = new DayTimelineService(store, new StubEventReader());
+            var scheduler = new TaskSchedulerService(store, runner);
+            var dialogs = new DialogService(store);
+            using var sleepControl = new SleepControlService(
+                configStore, store, new StubTelemetry(), new StubPower(hibernateAvailable: true),
+                () => false, () => [], () => new ActivePowerPlanInfo(PowerBroadcastConstants.SchemeBalanced, "Balanced", 600, 1800));
+
+            fx.RunOnUi(() =>
+            {
+                MainWindowViewModel? mainVm = null;
+                HeuristicViewModel? heurVm = null;
+                SettingsViewModel? settingsVm = null;
+
+                Action openGeneral = () => mainVm?.SelectTabCommand.Execute(AppTab.General);
+                Action openPresenceMedia = () => mainVm?.SelectTabCommand.Execute(AppTab.PresenceMedia);
+
+                settingsVm = new SettingsViewModel(
+                    store, runner, overridesParser, planReader, normalizer, monitoring,
+                    revertAll, stateExport, seedLoader, seedRecon, inspector, scheduler, dialogs,
+                    configStore, sleepControl, () => throw new NotSupportedException(),
+                    () => heurVm?.RefreshLockedAndLearningLists(), _ => { }, (_, _) => { });
+                var keepVm = new KeepAwakeViewModel(sleepControl, dialogs, (_, _) => { }, openGeneral);
+                var autoSleepVm = new AutoSleepViewModel(sleepControl, runner, dialogs, (_, _) => { }, openGeneral, openPresenceMedia);
+                heurVm = new HeuristicViewModel(
+                    sleepControl, dialogs, (_, _) => { }, openGeneral,
+                    () => settingsVm.ReloadChangeLogAndSettingsFromStore(),
+                    openPresenceMedia);
+                var dashboardVm = new DashboardViewModel(monitoring, overrideService, store, dialogs, sleepControl, timelineService, () => { }, (_, _) => { });
+                var blockersVm = new BlockersViewModel(store, overrideService, monitoring, dialogs, (_, _) => { });
+                var timelineVm = new TimelineViewModel(timelineService, dialogs, _ => { }, (_, _) => { });
+                var powerVm = new PowerSettingsViewModel(store, inspector, settingService, planReader, runner, dialogs, (_, _) => { });
+
+                mainVm = new MainWindowViewModel(
+                    monitoring, store, dashboardVm, keepVm, autoSleepVm, heurVm,
+                    blockersVm, timelineVm, powerVm, settingsVm, sleepControl);
+
+                // 1. Sidebar order: Sleep modes strictly 3 items; Manage starts with Games, Media & Presence
+                var settingsWindow = new SettingsWindow { DataContext = mainVm, Width = 1000, Height = 760 };
+                settingsWindow.Show();
+                settingsWindow.UpdateLayout();
+
+                var navPanel = Assert.IsType<StackPanel>(settingsWindow.FindControl<StackPanel>("SidebarNavPanel"));
+                var groups = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+                string? currentGroup = null;
+                foreach (var child in navPanel.Children)
+                {
+                    if (child is TextBlock tb && tb.Classes.Contains("nav-group"))
+                    {
+                        currentGroup = tb.Text ?? string.Empty;
+                        groups[currentGroup] = [];
+                    }
+                    else if (child is Button btn && currentGroup is not null)
+                    {
+                        var label = btn.GetVisualDescendants().OfType<TextBlock>().FirstOrDefault()?.Text ?? string.Empty;
+                        groups[currentGroup].Add(label);
+                    }
+                }
+
+                Assert.Equal(["Heuristic", "Keep Awake", "Auto-Sleep Guard"], groups["Sleep modes"]);
+                Assert.Equal(["Games, Media & Presence", "Blockers & Overrides", "Power & Wake Devices"], groups["Manage"]);
+
+                mainVm.SelectTabCommand.Execute(AppTab.PresenceMedia);
+                Assert.True(mainVm.IsPresenceMediaSelected);
+                Assert.Equal("Games, Media & Presence", mainVm.SelectedPageTitle);
+                settingsWindow.Close();
+
+                // 2. Slim General: titled "General", Data & Reset intact, PresenceAndMediaPolicyCard absent
+                var settingsView = new SettingsView { DataContext = settingsVm };
+                Assert.Equal("General", Assert.IsType<TextBlock>(settingsView.FindControl<TextBlock>("SettingsPageTitle")).Text);
+                Assert.NotNull(settingsView.FindControl<Border>("DataAndResetCard"));
+                Assert.NotNull(settingsView.FindControl<Button>("ResetLearningButton"));
+                Assert.NotNull(settingsView.FindControl<Button>("ResetEverythingButton"));
+                Assert.Null(settingsView.FindControl<Border>("PresenceAndMediaPolicyCard"));
+
+                // 3. Cross-link navigation: Heuristic & Auto-Sleep Guard -> PresenceMedia; Keep Awake -> General
+                mainVm.SelectedTab = AppTab.Heuristic;
+                var heurView = new HeuristicView { DataContext = heurVm };
+                var heurLink = Assert.IsType<Button>(heurView.FindControl<Button>("HeuristicPresenceMediaLinkButton"));
+                heurLink.Command!.Execute(heurLink.CommandParameter);
+                Assert.Equal(AppTab.PresenceMedia, mainVm.SelectedTab);
+
+                mainVm.SelectedTab = AppTab.AutoSleep;
+                var autoSleepView = new AutoSleepView { DataContext = autoSleepVm };
+                var autoSleepLink = Assert.IsType<Button>(autoSleepView.FindControl<Button>("AutoSleepPresenceMediaLinkButton"));
+                autoSleepLink.Command!.Execute(autoSleepLink.CommandParameter);
+                Assert.Equal(AppTab.PresenceMedia, mainVm.SelectedTab);
+
+                keepVm.OpenGeneralSettingsCommand.Execute(null);
+                Assert.Equal(AppTab.General, mainVm.SelectedTab);
+
+                // 4. Ignored-game 1:1 round-trip via PresenceMediaView -> Locked & Ignored + Change Log
+                var presenceView = new PresenceMediaView { DataContext = settingsVm };
+                Assert.Equal("Games, Media & Presence", Assert.IsType<TextBlock>(presenceView.FindControl<TextBlock>("PresenceMediaPageTitle")).Text);
+                Assert.NotNull(presenceView.FindControl<TextBox>("GameAllowlistTextBox"));
+                Assert.NotNull(presenceView.FindControl<TextBox>("GameIgnoreListTextBox"));
+                settingsVm.GameIgnoreListText = "wow.exe";
+                settingsVm.ApplyGameListsCommand.Execute(null);
+                Assert.Contains("wow", sleepControl.Settings.GameFilters.IgnoreList);
+                heurVm.RefreshLockedAndLearningLists();
+                Assert.Contains(heurVm.LockedOrIgnoredItems, x => x.Key == "game:wow");
+
+                settingsVm.GameIgnoreListText = string.Empty;
+                settingsVm.ApplyGameListsCommand.Execute(null);
+                Assert.DoesNotContain("wow", sleepControl.Settings.GameFilters.IgnoreList);
+                heurVm.RefreshLockedAndLearningLists();
+                Assert.DoesNotContain(heurVm.LockedOrIgnoredItems, x => x.Key == "game:wow");
+
+                // 5. Windows System Shortcuts relocated to PowerSettingsView and removed from AutoSleepView
+                var powerView = new PowerSettingsView { DataContext = powerVm };
+                var shortcutsCard = Assert.IsType<Border>(powerView.FindControl<Border>("WindowsSystemShortcutsCard"));
+                var shortcutLabels = shortcutsCard.GetVisualDescendants().OfType<Button>().Select(b => b.Content?.ToString()).ToList();
+                Assert.Contains("Power Options", shortcutLabels);
+                Assert.Contains("Display Settings", shortcutLabels);
+                Assert.Contains("Task Manager", shortcutLabels);
+                Assert.Null(autoSleepView.FindControl<Border>("WindowsSystemShortcutsCard"));
+                var autoSleepButtons = autoSleepView.GetVisualDescendants().OfType<Button>().Select(b => b.Content?.ToString()).ToList();
+                Assert.DoesNotContain("Power Options", autoSleepButtons);
+                Assert.DoesNotContain("Display Settings", autoSleepButtons);
+                Assert.DoesNotContain("Task Manager", autoSleepButtons);
+
+                // 6. Zero horizontal clipping at 780x640 across PresenceMediaView, SettingsView, AutoSleepView, PowerSettingsView
+                foreach (var (name, view) in new (string, UserControl)[]
+                         {
+                             ("PresenceMediaView", presenceView),
+                             ("SettingsView", settingsView),
+                             ("AutoSleepView", autoSleepView),
+                             ("PowerSettingsView", powerView)
+                         })
+                {
+                    var host = new Window { Width = 780, Height = 640, Content = view };
+                    host.Show();
+                    host.UpdateLayout();
+
+                    var outerScroll = view.GetVisualDescendants().OfType<ScrollViewer>().First();
+                    Assert.True(outerScroll.Extent.Width <= outerScroll.Viewport.Width + 1.5,
+                        $"{name} overflows horizontally at 780x640: extent={outerScroll.Extent.Width:F1}, viewport={outerScroll.Viewport.Width:F1}");
+
+                    foreach (var ctrl in view.GetVisualDescendants().OfType<Control>()
+                                 .Where(c => c is Button or TextBox or ComboBox && c.IsEffectivelyVisible))
+                    {
+                        var topLeft = ctrl.TranslatePoint(default, host);
+                        if (topLeft is { } p && ctrl.Bounds.Width > 0)
+                        {
+                            var label = (ctrl as Button)?.Content?.ToString() ?? ctrl.Name ?? string.Empty;
+                            Assert.True(p.X + ctrl.Bounds.Width <= host.Bounds.Width + 1.5,
+                                $"{name} control {ctrl.GetType().Name}('{label}') clips right edge at 780x640: right={p.X + ctrl.Bounds.Width:F1} > {host.Bounds.Width:F1}");
+                        }
+                    }
+
+                    host.Close();
+                }
             });
         }
         finally

@@ -1250,16 +1250,17 @@
                                 Foreground="{DynamicResource TextPrimaryBrush}"
                                 TextWrapping="Wrap" />
                             <TextBlock
-                                Text="Completion action, pre-sleep warning, mouse jitter, game detection, Incoming Host (RDP/Sunshine/Parsec), Outgoing Client (Moonlight), game filter lists, and launch startup behavior are configured once in General."
+                                Text="Completion action, pre-sleep warning, mouse jitter, game detection, Incoming Host (RDP/Sunshine/Parsec), Outgoing Client (Moonlight), and game filter lists are configured once in Games, Media &amp; Presence."
                                 FontSize="11.5"
                                 Foreground="{DynamicResource TextMutedBrush}"
                                 TextWrapping="Wrap" />
                             <Button
+                                x:Name="HeuristicPresenceMediaLinkButton"
                                 Theme="{StaticResource LinkButton}"
                                 HorizontalAlignment="Left"
-                                Content="Configure in General &#x2192;"
-                                Command="{Binding OpenGeneralSettingsCommand}"
-                                ToolTip.Tip="Open General settings to edit shared presence, games, remote streaming, and startup behavior." />
+                                Content="Configure in Games, Media &amp; Presence &#x2192;"
+                                Command="{Binding OpenPresenceMediaSettingsCommand}"
+                                ToolTip.Tip="Open Games, Media &amp; Presence to edit shared presence, games, and remote streaming settings." />
                         </StackPanel>
                     </Border>
                 </StackPanel>

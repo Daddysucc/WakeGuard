@@ -201,11 +201,12 @@
                                     Foreground="{DynamicResource TextPrimaryBrush}"
                                     TextWrapping="Wrap" />
                                 <Button
-                                    Theme="{StaticResource GhostButton}"
+                                    x:Name="AutoSleepPresenceMediaLinkButton"
+                                    Theme="{StaticResource LinkButton}"
                                     HorizontalAlignment="Left"
-                                    Content="Configure in General"
-                                    Command="{Binding OpenGeneralSettingsCommand}"
-                                    ToolTip.Tip="Open General settings to edit completion action, warning countdown, jitter, games, and remote streaming." />
+                                    Content="Configure in Games, Media &amp; Presence &#x2192;"
+                                    Command="{Binding OpenPresenceMediaSettingsCommand}"
+                                    ToolTip.Tip="Open Games, Media &amp; Presence to edit completion action, warning countdown, jitter, games, and remote streaming." />
                             </StackPanel>
                         </Border>
                     </StackPanel>
@@ -269,7 +270,7 @@
 
                         <controls:SettingRowControl
                             Title="Unattended game menu fallback"
-                            Description="Uses the idle threshold configured in General."
+                            Description="Uses the idle threshold configured in Games, Media &amp; Presence."
                             IsChecked="{Binding EnableUnattendedGameFallback}"
                             ToggleToolTip="{x:Static svc:PlainEnglishTooltips.UnattendedGameFallbackTooltip}" />
                     </StackPanel>
@@ -415,36 +416,6 @@
                     </StackPanel>
                 </Border>
             </Grid>
-
-            <!-- Windows System Shortcuts Footer Utility Bar -->
-            <Border Classes="card" Padding="16,10">
-                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
-                    <TextBlock
-                        Grid.Column="0"
-                        Text="Windows System Shortcuts"
-                        FontSize="12.5"
-                        FontWeight="SemiBold"
-                        Foreground="{DynamicResource TextMutedBrush}"
-                        VerticalAlignment="Center" />
-                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                        <Button
-                            Theme="{StaticResource GhostButton}"
-                            Content="Power Options"
-                            Command="{Binding OpenPowerOptionsCommand}"
-                            ToolTip.Tip="Open classic Windows Control Panel Power Options (powercfg.cpl)." />
-                        <Button
-                            Theme="{StaticResource GhostButton}"
-                            Content="Display Settings"
-                            Command="{Binding OpenDisplaySettingsCommand}"
-                            ToolTip.Tip="Open Windows Display Settings." />
-                        <Button
-                            Theme="{StaticResource GhostButton}"
-                            Content="Task Manager"
-                            Command="{Binding OpenTaskManagerCommand}"
-                            ToolTip.Tip="Open Windows Task Manager." />
-                    </StackPanel>
-                </Grid>
-            </Border>
 
             <!-- Collapsible Technical Details (Default Closed) -->
             <Border Classes="card" Padding="16,14" IsVisible="{Binding IsDetailPanelVisible}">

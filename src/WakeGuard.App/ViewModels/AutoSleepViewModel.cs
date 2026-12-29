@@ -1,5 +1,4 @@
 using System.Collections.ObjectModel;
-using System.Diagnostics;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using WakeGuard.App.Services;
@@ -23,6 +22,7 @@ public sealed partial class AutoSleepViewModel : ObservableObject
     private readonly DialogService _dialogService;
     private readonly Action<string?, bool> _showFeedback;
     private readonly Action? _openGeneralSettings;
+    private readonly Action? _openPresenceMediaSettings;
     private bool _isLoadingFromService;
     private volatile bool _isUiActive = true;
 
@@ -31,13 +31,15 @@ public sealed partial class AutoSleepViewModel : ObservableObject
         IProcessRunner runner,
         DialogService dialogService,
         Action<string?, bool> showFeedback,
-        Action? openGeneralSettings = null)
+        Action? openGeneralSettings = null,
+        Action? openPresenceMediaSettings = null)
     {
         _sleepControl = sleepControl;
         _runner = runner;
         _dialogService = dialogService;
         _showFeedback = showFeedback;
         _openGeneralSettings = openGeneralSettings;
+        _openPresenceMediaSettings = openPresenceMediaSettings;
 
         InputFilterChoices =
         [
@@ -258,6 +260,9 @@ public sealed partial class AutoSleepViewModel : ObservableObject
     private void OpenGeneralSettings() => _openGeneralSettings?.Invoke();
 
     [RelayCommand]
+    private void OpenPresenceMediaSettings() => (_openPresenceMediaSettings ?? _openGeneralSettings)?.Invoke();
+
+    [RelayCommand]
     private void Delay15Min()
     {
         _sleepControl.DelayAutoSleep(15);
@@ -346,32 +351,6 @@ public sealed partial class AutoSleepViewModel : ObservableObject
         catch (Exception ex)
         {
             _showFeedback($"Could not list power plans: {ex.Message}", true);
-        }
-    }
-
-    [RelayCommand]
-    private void OpenPowerOptions() => LaunchUtility("control.exe", "powercfg.cpl");
-
-    [RelayCommand]
-    private void OpenDisplaySettings() => LaunchUtility("ms-settings:display", null, useShell: true);
-
-    [RelayCommand]
-    private void OpenTaskManager() => LaunchUtility("taskmgr.exe", null);
-
-    private void LaunchUtility(string fileName, string? args, bool useShell = false)
-    {
-        try
-        {
-            Process.Start(new ProcessStartInfo
-            {
-                FileName = fileName,
-                Arguments = args ?? string.Empty,
-                UseShellExecute = useShell || args is null
-            });
-        }
-        catch (Exception ex)
-        {
-            _showFeedback($"Could not open utility ({fileName}): {ex.Message}", true);
         }
     }
 

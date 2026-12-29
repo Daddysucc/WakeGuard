@@ -135,7 +135,7 @@
                         </StackPanel>
 
                         <ScrollViewer VerticalScrollBarVisibility="Auto">
-                            <StackPanel Spacing="2">
+                            <StackPanel x:Name="SidebarNavPanel" Spacing="2">
                                 <TextBlock Classes="nav-group" Text="Sleep modes" Margin="12,6,0,4" />
                                 <Button Theme="{StaticResource NavButton}" Classes="nav-item" AutomationProperties.Name="Heuristic" Classes.on="{Binding IsHeuristicSelected}" Command="{Binding SelectTabCommand}" CommandParameter="{x:Static vm:AppTab.Heuristic}">
                                     <StackPanel Orientation="Horizontal" Spacing="10">
@@ -157,6 +157,12 @@
                                 </Button>
 
                                 <TextBlock Classes="nav-group" Text="Manage" />
+                                <Button x:Name="NavPresenceMediaButton" Theme="{StaticResource NavButton}" Classes="nav-item" AutomationProperties.Name="Games, Media &amp; Presence" Classes.on="{Binding IsPresenceMediaSelected}" Command="{Binding SelectTabCommand}" CommandParameter="{x:Static vm:AppTab.PresenceMedia}">
+                                    <StackPanel Orientation="Horizontal" Spacing="10">
+                                        <Path Width="15" Height="15" Stretch="Uniform" Data="M7,6H17A6,6 0 0,1 23,12A6,6 0 0,1 17,18C15.22,18 13.63,17.23 12.53,16H11.47C10.37,17.23 8.78,18 7,18A6,6 0 0,1 1,12A6,6 0 0,1 7,6M6,9V11H4V13H6V15H8V13H10V11H8V9H6M15.5,12A1.5,1.5 0 0,0 14,13.5A1.5,1.5 0 0,0 15.5,15A1.5,1.5 0 0,0 17,13.5A1.5,1.5 0 0,0 15.5,12M18.5,9A1.5,1.5 0 0,0 17,10.5A1.5,1.5 0 0,0 18.5,12A1.5,1.5 0 0,0 20,10.5A1.5,1.5 0 0,0 18.5,9Z" />
+                                        <TextBlock Text="Games, Media &amp; Presence" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </Button>
                                 <Button Theme="{StaticResource NavButton}" Classes="nav-item" AutomationProperties.Name="Blockers &amp; Overrides" Classes.on="{Binding IsBlockersSelected}" Command="{Binding SelectTabCommand}" CommandParameter="{x:Static vm:AppTab.Blockers}">
                                     <StackPanel Orientation="Horizontal" Spacing="10">
                                         <Path Width="15" Height="15" Stretch="Uniform" Data="M12,1L3,5V11C3,16.55 6.84,21.74 12,23C17.16,21.74 21,16.55 21,11V5L12,1M12,7C13.4,7 14.8,8.1 14.8,9.5V11C15.4,11 16,11.6 16,12.2V15.7C16,16.4 15.4,17 14.7,17H9.2C8.6,17 8,16.4 8,15.7V12.2C8,11.6 8.6,11 9.2,11V9.5C9.2,8.1 10.6,7 12,7M12,8.2C11.2,8.2 10.5,8.7 10.5,9.5V11H13.5V9.5C13.5,8.7 12.8,8.2 12,8.2Z" />
@@ -235,6 +241,9 @@
                         </Border>
                         <Border IsVisible="{Binding IsAutoSleepSelected}">
                             <views:AutoSleepView DataContext="{Binding AutoSleep}" />
+                        </Border>
+                        <Border IsVisible="{Binding IsPresenceMediaSelected}">
+                            <views:PresenceMediaView DataContext="{Binding SettingsLog}" />
                         </Border>
                         <Border IsVisible="{Binding IsBlockersSelected}">
                             <views:BlockersView DataContext="{Binding Blockers}" />

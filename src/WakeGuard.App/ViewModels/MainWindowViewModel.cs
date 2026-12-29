@@ -19,7 +19,8 @@ public enum AppTab
     PowerSettings = 4,
     Timeline = 5,
     ChangeLog = 6,
-    General = 7
+    General = 7,
+    PresenceMedia = 8
 }
 
 public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
@@ -216,6 +217,12 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         set { if (value) SelectedTab = AppTab.General; }
     }
 
+    public bool IsPresenceMediaSelected
+    {
+        get => SelectedTab == AppTab.PresenceMedia;
+        set { if (value) SelectedTab = AppTab.PresenceMedia; }
+    }
+
     partial void OnFeedbackMessageChanged(string? value) => OnPropertyChanged(nameof(HasFeedback));
 
     partial void OnIsSidebarCollapsedChanged(bool value)
@@ -234,6 +241,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(IsTimelineSelected));
         OnPropertyChanged(nameof(IsChangeLogSelected));
         OnPropertyChanged(nameof(IsGeneralSelected));
+        OnPropertyChanged(nameof(IsPresenceMediaSelected));
         OnPropertyChanged(nameof(SelectedPageTitle));
         UpdatePreviewPolling();
         LoadSelectedPage();
@@ -248,6 +256,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         AppTab.PowerSettings => "Power & Wake Devices",
         AppTab.Timeline => "Timeline",
         AppTab.ChangeLog => "Change Log",
+        AppTab.PresenceMedia => "Games, Media & Presence",
         _ => "General"
     };
 
@@ -280,6 +289,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
                 _ = PowerSettings.EnsureLoadedAsync();
                 break;
             case AppTab.ChangeLog:
+            case AppTab.PresenceMedia:
             case AppTab.General:
                 _ = SettingsLog.EnsureLoadedAsync();
                 break;

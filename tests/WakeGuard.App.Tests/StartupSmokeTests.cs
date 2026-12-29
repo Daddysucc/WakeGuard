@@ -120,6 +120,7 @@ public sealed class StartupSmokeTests(AvaloniaHeadlessFixture fx)
                 new BlockersView(),
                 new TimelineView(),
                 new PowerSettingsView(),
+                new PresenceMediaView(),
                 new SettingsView(),
                 new ChangeLogView(),
                 new AwakeHistoryChart()

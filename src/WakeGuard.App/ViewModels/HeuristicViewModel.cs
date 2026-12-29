@@ -375,6 +375,7 @@ public sealed partial class HeuristicViewModel : ObservableObject
     private readonly DialogService _dialogService;
     private readonly Action<string?, bool> _showFeedback;
     private readonly Action? _openGeneralSettings;
+    private readonly Action? _openPresenceMediaSettings;
     private readonly Action? _onCrossViewStateMutated;
     private readonly InlineConfirmCoordinator _inlineConfirm = new();
     private bool _isLoadingFromService;
@@ -387,12 +388,14 @@ public sealed partial class HeuristicViewModel : ObservableObject
         DialogService dialogService,
         Action<string?, bool> showFeedback,
         Action? openGeneralSettings = null,
-        Action? onCrossViewStateMutated = null)
+        Action? onCrossViewStateMutated = null,
+        Action? openPresenceMediaSettings = null)
     {
         _sleepControl = sleepControl;
         _dialogService = dialogService;
         _showFeedback = showFeedback;
         _openGeneralSettings = openGeneralSettings;
+        _openPresenceMediaSettings = openPresenceMediaSettings;
         _onCrossViewStateMutated = onCrossViewStateMutated;
 
         _inlineConfirm.ArmedKeyChanged += (_, _) =>
@@ -738,6 +741,9 @@ public sealed partial class HeuristicViewModel : ObservableObject
 
     [RelayCommand]
     private void OpenGeneralSettings() => _openGeneralSettings?.Invoke();
+
+    [RelayCommand]
+    private void OpenPresenceMediaSettings() => (_openPresenceMediaSettings ?? _openGeneralSettings)?.Invoke();
 
     [RelayCommand]
     private void Delay15Min()

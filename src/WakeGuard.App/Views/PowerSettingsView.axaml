@@ -144,18 +144,18 @@
                             <controls:TableViewport
                                 x:Name="PowerPlansTableViewport"
                                 Grid.Row="1"
-                                MinTableWidth="724">
+                                MinTableWidth="672">
                                 <Grid x:Name="PowerPlansTableGrid" RowDefinitions="Auto,*">
                                     <Border Grid.Row="0" Classes="table-header" Padding="12,9,14,9">
-                                        <Grid ColumnSpacing="8">
+                                        <Grid ColumnSpacing="6">
                                             <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="1.5*" MinWidth="120" />
-                                                <ColumnDefinition Width="56" />
-                                                <ColumnDefinition Width="56" />
-                                                <ColumnDefinition Width="76" />
-                                                <ColumnDefinition Width="76" />
-                                                <ColumnDefinition Width="76" />
+                                                <ColumnDefinition Width="1.5*" MinWidth="108" />
+                                                <ColumnDefinition Width="52" />
+                                                <ColumnDefinition Width="52" />
                                                 <ColumnDefinition Width="70" />
+                                                <ColumnDefinition Width="70" />
+                                                <ColumnDefinition Width="72" />
+                                                <ColumnDefinition Width="64" />
                                                 <ColumnDefinition Width="112" />
                                             </Grid.ColumnDefinitions>
                                             <TextBlock Grid.Column="0" Classes="table-col-header" Text="Power Plan" ToolTip.Tip="Windows power scheme name and active status." />
@@ -182,15 +182,15 @@
                                                 <Border
                                                     Classes="table-row"
                                                     Padding="12,8,14,8">
-                                                    <Grid ColumnSpacing="8">
+                                                    <Grid ColumnSpacing="6">
                                                         <Grid.ColumnDefinitions>
-                                                            <ColumnDefinition Width="1.5*" MinWidth="120" />
-                                                            <ColumnDefinition Width="56" />
-                                                            <ColumnDefinition Width="56" />
-                                                            <ColumnDefinition Width="76" />
-                                                            <ColumnDefinition Width="76" />
-                                                            <ColumnDefinition Width="76" />
+                                                            <ColumnDefinition Width="1.5*" MinWidth="108" />
+                                                            <ColumnDefinition Width="52" />
+                                                            <ColumnDefinition Width="52" />
                                                             <ColumnDefinition Width="70" />
+                                                            <ColumnDefinition Width="70" />
+                                                            <ColumnDefinition Width="72" />
+                                                            <ColumnDefinition Width="64" />
                                                             <ColumnDefinition Width="112" />
                                                         </Grid.ColumnDefinitions>
 
@@ -659,6 +659,38 @@
                                 </ItemsControl>
                             </ScrollViewer>
                         </StackPanel>
+                    </Border>
+
+                    <!-- Windows System Shortcuts Footer Utility Bar -->
+                    <Border x:Name="WindowsSystemShortcutsCard" Classes="card" Padding="16,10">
+                        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                            <TextBlock
+                                Grid.Column="0"
+                                Text="Windows System Shortcuts"
+                                FontSize="12.5"
+                                FontWeight="SemiBold"
+                                Foreground="{DynamicResource TextMutedBrush}"
+                                VerticalAlignment="Center" />
+                            <WrapPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                <Button
+                                    Theme="{StaticResource GhostButton}"
+                                    Content="Power Options"
+                                    Margin="0,0,6,0"
+                                    Command="{Binding OpenPowerOptionsCommand}"
+                                    ToolTip.Tip="Open classic Windows Control Panel Power Options (powercfg.cpl)." />
+                                <Button
+                                    Theme="{StaticResource GhostButton}"
+                                    Content="Display Settings"
+                                    Margin="0,0,6,0"
+                                    Command="{Binding OpenDisplaySettingsCommand}"
+                                    ToolTip.Tip="Open Windows Display Settings." />
+                                <Button
+                                    Theme="{StaticResource GhostButton}"
+                                    Content="Task Manager"
+                                    Command="{Binding OpenTaskManagerCommand}"
+                                    ToolTip.Tip="Open Windows Task Manager." />
+                            </WrapPanel>
+                        </Grid>
                     </Border>
                 </StackPanel>
             </ScrollViewer>
