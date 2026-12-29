@@ -213,12 +213,25 @@ public partial class App : Application
                 () => vmRef?.OpenTimelineCommand.Execute(null),
                 (msg, err) => vmRef?.ShowFeedback(msg, err));
 
+            KeepAwakeViewModel? keepAwakeVmRef = null;
+            AutoSleepViewModel? autoSleepVmRef = null;
+            HeuristicViewModel? heuristicVmRef = null;
+            PowerSettingsViewModel? powerSettingsVmRef = null;
+
             var blockersVm = new BlockersViewModel(
                 store,
                 _overrideService,
                 _monitoring,
                 _dialogService,
-                (msg, err) => vmRef?.ShowFeedback(msg, err));
+                (msg, err) => vmRef?.ShowFeedback(msg, err),
+                () => _sleepControl.GetActiveRequestMitigations(),
+                () => _sleepControl.GetAlwaysAllowedCallerKeys(),
+                key => _sleepControl.RestoreLockedItemAsync(key),
+                () =>
+                {
+                    settingsVmRef?.ReloadChangeLogAndSettingsFromStore();
+                    heuristicVmRef?.RefreshLockedAndLearningLists();
+                });
             blockersVmRef = blockersVm;
 
             var timelineVm = new TimelineViewModel(
@@ -244,6 +257,7 @@ public partial class App : Application
                 runner,
                 _dialogService,
                 (msg, err) => vmRef?.ShowFeedback(msg, err));
+            powerSettingsVmRef = powerSettingsVm;
 
             OnboardingDialog CreateOnboarding() => new(new OnboardingViewModel(
                 store,
@@ -256,10 +270,7 @@ public partial class App : Application
                 schedulerService,
                 _dialogService));
 
-            KeepAwakeViewModel? keepAwakeVmRef = null;
-            AutoSleepViewModel? autoSleepVmRef = null;
-            HeuristicViewModel? heuristicVmRef = null;
-
+            var factoryResetService = new FactoryResetService(store, configStore, _sleepControl.Coordinator, revertAllService);
             var settingsVm = new SettingsViewModel(
                 store,
                 runner,
@@ -283,17 +294,28 @@ public partial class App : Application
                     keepAwakeVmRef?.ReloadFromSettings();
                     autoSleepVmRef?.ReloadFromSettings();
                     heuristicVmRef?.ReloadFromSettings();
+                    heuristicVmRef?.RefreshLockedAndLearningLists();
                     _ = powerSettingsVm.RefreshAsync();
                 },
                 ApplyThemePreference,
                 (msg, err) => vmRef?.ShowFeedback(msg, err),
-                _updateService);
+                _updateService,
+                factoryResetService);
             settingsVmRef = settingsVm;
 
             Action openGeneral = () => vmRef?.SelectTabCommand.Execute(AppTab.General);
             var keepAwakeVm = new KeepAwakeViewModel(_sleepControl, _dialogService, (msg, err) => vmRef?.ShowFeedback(msg, err), openGeneral);
             var autoSleepVm = new AutoSleepViewModel(_sleepControl, runner, _dialogService, (msg, err) => vmRef?.ShowFeedback(msg, err), openGeneral);
-            var heuristicVm = new HeuristicViewModel(_sleepControl, _dialogService, (msg, err) => vmRef?.ShowFeedback(msg, err), openGeneral);
+            var heuristicVm = new HeuristicViewModel(
+                _sleepControl,
+                _dialogService,
+                (msg, err) => vmRef?.ShowFeedback(msg, err),
+                openGeneral,
+                () =>
+                {
+                    settingsVmRef?.ReloadChangeLogAndSettingsFromStore();
+                    blockersVmRef?.ReloadFromStore();
+                });
             keepAwakeVmRef = keepAwakeVm;
             autoSleepVmRef = autoSleepVm;
             heuristicVmRef = heuristicVm;

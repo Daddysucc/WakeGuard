@@ -1162,6 +1162,29 @@ public sealed class WakeGuardStore
         return map;
     }
 
+    /// <summary>Clears all rows across all SQLite tables inside a single transaction (used by Factory Reset).</summary>
+    public void ResetAllData()
+    {
+        using var conn = _db.OpenConnection();
+        using var tx = conn.BeginTransaction();
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            DELETE FROM violation_culprits;
+            DELETE FROM sleep_violations;
+            DELETE FROM poll_snapshots;
+            DELETE FROM heuristic_history;
+            DELETE FROM change_log;
+            DELETE FROM request_entity_instances;
+            DELETE FROM request_entities;
+            DELETE FROM managed_settings;
+            DELETE FROM external_notes;
+            DELETE FROM app_settings;
+            """;
+        cmd.ExecuteNonQuery();
+        tx.Commit();
+    }
+
     private static RequestEntity? GetEntityInternal(
         SqliteConnection conn,
         SqliteTransaction? tx,

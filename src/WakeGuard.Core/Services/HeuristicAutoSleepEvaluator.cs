@@ -700,7 +700,8 @@ public sealed partial class HeuristicAutoSleepEvaluator
         var patience = _tracker.RecordAppSleepOutcome(app, cameStraightBack, nowUtc, regretScale);
         if (cameStraightBack && regretScale > 0)
         {
-            events.Add($"You came straight back after a sleep with {app} in front: waiting {patience:0.#}m longer when you leave {app} in front.");
+            var waitText = HeuristicBaselineTracker.FormatPatiencePhrase(patience);
+            events.Add($"You came straight back after a sleep with {app} in front: {waitText} when you leave {app} in front.");
         }
         _appInFrontAtSleep = null;
     }
@@ -3256,11 +3257,9 @@ public sealed partial class HeuristicAutoSleepEvaluator
                         var osFlags = sr.RequestFlags & (PowerRequestTypeFlags.System | PowerRequestTypeFlags.AwayMode);
                         var trackSys = _tracker.DescribeWakelockTrackRecordPlain(sr.CallerType, key, WakelockRequestScope.SystemSleep, nowUtc);
                         var reasonLabel = isConfirmedSilentAudio
-                            ? heldSilent - quiet >= TimeSpan.FromMinutes(1)
-                                ? $"silent audio-driver stream: held with nothing playing for {heldSilent.TotalMinutes:F0}m, {quiet.TotalMinutes:F0}m of it while you were away"
-                                : "silent audio stream with no sound playing"
+                            ? $"silent audio stream with nothing playing ({Math.Max(1, (int)Math.Round((heldSilent > quiet ? heldSilent : quiet).TotalMinutes))}m total)"
                             : renewals >= 3 && cumQuiet >= TimeSpan.FromMinutes(15)
-                                ? $"repeatedly renewed hold {renewals}x across {cumQuiet.TotalMinutes:F0}m of quiet idle"
+                                ? $"repeatedly renewed hold {renewals}× across {cumQuiet.TotalMinutes:F0}m of quiet idle"
                                 : $"idle power hold with no activity ({trackSys})";
                         EnsureStuckRequestMitigation(
                             sr, WakelockRequestScope.SystemSleep, osFlags, quiet, reasonLabel, config, nowUtc, adaptationEvents, mitigationEvents);
@@ -3784,7 +3783,7 @@ public sealed partial class HeuristicAutoSleepEvaluator
                           || nowUtc - combinedInputIdle >= _postWakeObs.StartedUtc + WakeInputGrace);
         if (engaged || anyNonExtWork)
         {
-            _lastPostWakeOutcomeNote = $"Last wake ({_postWakeObs.RawWakeSource}) classified legitimate (real user or background activity detected).";
+            _lastPostWakeOutcomeNote = $"Last wake ({_postWakeObs.RawWakeSource}) was a normal wake (you or an active app woke the PC).";
             _postWakeObs = null;
             _ghostWakeFastSleepActive = false;
             return;
@@ -3956,7 +3955,11 @@ public sealed partial class HeuristicAutoSleepEvaluator
                 CreatedUtc = nowUtc,
                 ExpiresUtc = nowUtc + ttl,
                 RepeatCount = 1,
-                EvidenceSummary = $"{req.RequestFlags} request ({scope}) held across {reasonLabel}."
+                EvidenceSummary = scope == WakelockRequestScope.DisplayOnly
+                    ? $"Silent screen lock keeping monitors on with no activity ({Math.Max(1, (int)Math.Round(quiet.TotalMinutes))}m idle)."
+                    : reasonLabel.StartsWith("silent audio", StringComparison.OrdinalIgnoreCase)
+                        ? $"{char.ToUpperInvariant(reasonLabel[0])}{reasonLabel[1..].Replace("silent audio stream", "silent audio stream holding sleep", StringComparison.OrdinalIgnoreCase)}."
+                        : $"Idle power lock holding sleep across {reasonLabel}."
             };
             _mitigationState.ActiveMitigations.Add(rec);
 
@@ -5461,7 +5464,7 @@ public sealed partial class HeuristicAutoSleepEvaluator
         return remaining > SilentAudioMinAwayQuiet ? remaining : SilentAudioMinAwayQuiet;
     }
 
-    private static bool IsAudioDriverRequest(ExternalRequestInfo r) =>
+    public static bool IsAudioDriverRequest(ExternalRequestInfo r) =>
         r.IsSilentAudioDriverRequest
         || (r.CallerType == CallerType.Driver
             && (ContainsAudioDriverKeyword(r.Reason)

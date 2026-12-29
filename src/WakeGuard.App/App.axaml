@@ -249,6 +249,13 @@
             <Setter Property="VerticalAlignment" Value="Center" />
         </Style>
 
+        <!--  Zero-jitter armed inline confirmation button  -->
+        <Style Selector="Button.confirm-armed /template/ ContentPresenter#PART_ContentPresenter">
+            <Setter Property="Background" Value="{DynamicResource StatusWarnBgBrush}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource StatusWarnBrush}" />
+            <Setter Property="Foreground" Value="{DynamicResource StatusWarnBrush}" />
+        </Style>
+
         <!--  Shared Data Table Primitives  -->
         <Style Selector="Border.table-shell">
             <Setter Property="Background" Value="{DynamicResource CardBrush}" />

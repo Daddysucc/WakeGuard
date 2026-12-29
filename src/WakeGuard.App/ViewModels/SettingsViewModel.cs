@@ -18,25 +18,54 @@ using WakeGuard.Core.Storage;
 
 namespace WakeGuard.App.ViewModels;
 
-public sealed class ChangeLogRowViewModel
+public sealed class ChangeLogRowViewModel : ObservableObject
 {
+    private readonly InlineConfirmCoordinator? _confirm;
+
+    public ChangeLogRowViewModel(InlineConfirmCoordinator? confirm = null)
+    {
+        _confirm = confirm;
+    }
+
     public required ChangeLogEntry Entry { get; init; }
     public long Id => Entry.Id;
-    public string TimestampText => Entry.TimestampUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss");
+    public string TimestampText => DisplayFormatHelper.FormatLocalTimestamp(Entry.TimestampUtc);
     public string ActionText => FormatActionLabel(Entry.ActionType);
     public string TargetDescription => Entry.TargetDescription;
     public string CommandText => string.IsNullOrWhiteSpace(Entry.CommandExecuted) ? "—" : Entry.CommandExecuted!;
     public string TransitionText => FormatTransition(Entry.PreviousValue, Entry.NewValue);
     public bool Succeeded => Entry.Succeeded;
     public bool IsBlockedByLock => Entry.ActionType == ChangeActionType.BlockedByLock;
-    public bool IsStatusOk => Succeeded && !IsBlockedByLock;
-    public bool IsStatusWarn => IsBlockedByLock;
-    public bool IsStatusBad => !Succeeded && !IsBlockedByLock;
-    public string ResultBadgeText => IsBlockedByLock
-        ? "Locked"
-        : Entry.Succeeded
-            ? (string.IsNullOrWhiteSpace(Entry.CommandExecuted) ? "Recorded" : "Verified")
-            : "Failed";
+    public bool IsRestored { get; init; }
+    public string? ReversibleKey =>
+        Entry.SettingKey is not null && Entry.SettingKey.StartsWith("rev:", StringComparison.OrdinalIgnoreCase)
+            ? Entry.SettingKey["rev:".Length..]
+            : null;
+    public bool CanUndo => !IsRestored && !string.IsNullOrWhiteSpace(ReversibleKey);
+    public string UndoConfirmKey => $"cl-undo:{Id}";
+    public bool IsUndoArmed => CanUndo && _confirm?.IsArmed(UndoConfirmKey) == true;
+    public string UndoButtonText => IsUndoArmed ? InlineConfirmCoordinator.ConfirmLabel : "Undo";
+    public string UndoToolTip => IsUndoArmed
+        ? "Click again within 3 seconds to restore"
+        : "Restore automatic learning for this item";
+
+    public void RefreshConfirmState()
+    {
+        OnPropertyChanged(nameof(IsUndoArmed));
+        OnPropertyChanged(nameof(UndoButtonText));
+        OnPropertyChanged(nameof(UndoToolTip));
+    }
+
+    public bool IsStatusOk => Succeeded && !IsBlockedByLock && !IsRestored;
+    public bool IsStatusWarn => IsBlockedByLock && !IsRestored;
+    public bool IsStatusBad => !Succeeded && !IsBlockedByLock && !IsRestored;
+    public string ResultBadgeText => IsRestored
+        ? "Restored"
+        : IsBlockedByLock
+            ? "Locked"
+            : Entry.Succeeded
+                ? (string.IsNullOrWhiteSpace(Entry.CommandExecuted) ? "Recorded" : "Verified")
+                : "Failed";
     public string InitiatorText => FormatInitiator(Entry.Initiator);
 
     public string ResultToolTip => !Entry.Succeeded && !string.IsNullOrWhiteSpace(Entry.ErrorMessage)
@@ -148,6 +177,10 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     private readonly SleepControlService _sleepControl;
     private readonly Action<string?, bool> _showFeedback;
     private readonly UpdateService? _updateService;
+    private readonly FactoryResetService? _factoryResetService;
+    private readonly InlineConfirmCoordinator _inlineConfirm = new();
+
+    public InlineConfirmCoordinator InlineConfirm => _inlineConfirm;
 
     private bool _hasLoadedOnce;
     private bool _isSuppressingSettingSaves;
@@ -173,7 +206,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         Action onStateMutated,
         Action<AppThemePreference> onThemeChanged,
         Action<string?, bool> showFeedback,
-        UpdateService? updateService = null)
+        UpdateService? updateService = null,
+        FactoryResetService? factoryResetService = null)
     {
         _store = store;
         _runner = runner;
@@ -195,6 +229,12 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         _onThemeChanged = onThemeChanged;
         _showFeedback = showFeedback;
         _updateService = updateService;
+        _factoryResetService = factoryResetService ?? new FactoryResetService(store, configStore, sleepControl.Coordinator, revertAllService);
+
+        _inlineConfirm.ArmedKeyChanged += (_, _) =>
+        {
+            foreach (var r in ChangeLogEntries) r.RefreshConfirmState();
+        };
 
         if (_updateService is not null)
         {
@@ -679,16 +719,96 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             (GameAllowlistText ?? string.Empty).Split([',', '\r', '\n', ';'], StringSplitOptions.RemoveEmptyEntries));
         var ignore = GameDetectionClassifier.NormalizeFilterEntries(
             (GameIgnoreListText ?? string.Empty).Split([',', '\r', '\n', ';'], StringSplitOptions.RemoveEmptyEntries));
-        _sleepControl.UpdateSettings(s =>
-        {
-            s.GameFilters ??= new GameFilterLists();
-            s.GameFilters.Allowlist = allow;
-            s.GameFilters.IgnoreList = ignore;
-        });
+        _sleepControl.SyncGameIgnoreList(allow, ignore);
 
         GameAllowlistText = string.Join(", ", allow);
         GameIgnoreListText = string.Join(", ", ignore);
+        ReloadChangeLog();
+        _onStateMutated();
         _showFeedback($"Updated game filter lists (Allowlist: {allow.Count}, Ignore List: {ignore.Count}).", false);
+    }
+
+    public void DisarmInlineConfirm() => _inlineConfirm.Disarm();
+
+    [RelayCommand]
+    private async Task UndoChangeLogRowAsync(ChangeLogRowViewModel? row)
+    {
+        if (row is null || !row.CanUndo || string.IsNullOrWhiteSpace(row.ReversibleKey))
+        {
+            return;
+        }
+        if (!_inlineConfirm.ArmOrConfirm(row.UndoConfirmKey))
+        {
+            return;
+        }
+        if (await _sleepControl.RestoreLockedItemAsync(row.ReversibleKey))
+        {
+            ReloadChangeLogAndSettingsFromStore();
+            _onStateMutated();
+            _showFeedback($"Restored {row.TargetDescription} — WakeGuard resumed learning for it.", false);
+        }
+    }
+
+    [RelayCommand]
+    private async Task ResetLearningAsync()
+    {
+        var (confirmed, _) = await _dialogService.ConfirmDestructiveActionAsync(
+            "Reset Learning",
+            "Erase everything WakeGuard learned?",
+            "This erases learned baselines, your 24h × 7d routine, wakelock trust history, active temporary mitigations, and learned overrides, then restarts with fresh cold-start priors.",
+            confirmButtonText: "Reset Learning",
+            isDestructive: false,
+            detailsNote: "Kept intact: app settings, sensitivity profile, manual game lists, persistent Windows overrides, Timeline, and Change Log.");
+        if (!confirmed)
+        {
+            return;
+        }
+
+        await _sleepControl.ResetLearningAsync().ConfigureAwait(true);
+        ReloadChangeLogAndSettingsFromStore();
+        _onStateMutated();
+        _showFeedback("Reset Learning complete — baselines and routines returned to cold-start priors.", false);
+    }
+
+    [RelayCommand]
+    private async Task ResetEverythingAsync()
+    {
+        var (confirmed, revertOsChanges) = await _dialogService.ConfirmDestructiveActionAsync(
+            "Reset Everything",
+            "Factory reset WakeGuard?",
+            "This clears all learned profiles, backups, app settings, manual game lists, Timeline history, Change Log entries, and decision logs back to just-installed defaults.",
+            confirmButtonText: "Reset Everything",
+            isDestructive: true,
+            detailsNote: "Active temporary mitigations are reverted first before any state is wiped.",
+            checkboxLabel: "Also revert Windows power overrides & wake-device changes applied by WakeGuard",
+            checkboxDefault: true);
+        if (!confirmed)
+        {
+            return;
+        }
+
+        var result = await _factoryResetService!.ExecuteAsync(
+            revertOsChanges: revertOsChanges,
+            readBackVerifier: VerifyRevertStepAsync).ConfigureAwait(true);
+
+        _onThemeChanged(AppThemePreference.System);
+        await RefreshAllAsync().ConfigureAwait(true);
+        _onStateMutated();
+        await _monitoring.TriggerRefreshAsync(forceOverrideRefresh: true);
+
+        if (result.OsRevertErrors > 0)
+        {
+            _showFeedback(
+                $"Factory reset finished with {DisplayFormatHelper.Pluralize(result.OsRevertErrors, "OS revert error")}: {result.Errors.FirstOrDefault()}",
+                true);
+        }
+        else
+        {
+            var revertedSummary = revertOsChanges
+                ? $" Reverted {DisplayFormatHelper.Pluralize(result.PersistentOsChangesReverted, "Windows change")}."
+                : string.Empty;
+            _showFeedback($"WakeGuard reset to fresh defaults.{revertedSummary}", false);
+        }
     }
 
     public async Task EnsureLoadedAsync()
@@ -744,10 +864,35 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     {
         var previousSelectedId = SelectedChangeLogEntry?.Id;
         var entries = _store.GetChangeLog(limit: 500);
+
+        // Compute which reversible keys have already been restored by a later entry (append-only state tracking)
+        var maxRestoredIdByKey = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        foreach (var e in entries)
+        {
+            if (e.SettingKey is not null && e.SettingKey.StartsWith("restored:", StringComparison.OrdinalIgnoreCase))
+            {
+                var rKey = e.SettingKey["restored:".Length..];
+                if (!maxRestoredIdByKey.TryGetValue(rKey, out var prevMax) || e.Id > prevMax)
+                {
+                    maxRestoredIdByKey[rKey] = e.Id;
+                }
+            }
+        }
+        var activeLockedKeys = new HashSet<string>(
+            _sleepControl.GetLockedOrIgnoredItems().Select(i => i.Key),
+            StringComparer.OrdinalIgnoreCase);
+
         ChangeLogEntries.Clear();
         foreach (var e in entries)
         {
-            ChangeLogEntries.Add(new ChangeLogRowViewModel { Entry = e });
+            var isRestored = false;
+            if (e.SettingKey is not null && e.SettingKey.StartsWith("rev:", StringComparison.OrdinalIgnoreCase))
+            {
+                var rKey = e.SettingKey["rev:".Length..];
+                isRestored = (maxRestoredIdByKey.TryGetValue(rKey, out var restoredId) && restoredId > e.Id)
+                             || !activeLockedKeys.Contains(rKey);
+            }
+            ChangeLogEntries.Add(new ChangeLogRowViewModel(_inlineConfirm) { Entry = e, IsRestored = isRestored });
         }
 
         if (previousSelectedId is { } pid)
@@ -924,7 +1069,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             : "Locked Ethernet Wake-on-LAN settings (*WakeOnMagicPacket and S5WakeOnLan) are never modified.";
 
         if (!await _dialogService.ConfirmWriteCommandsAsync(
-                $"Revert All Managed Changes ({plan.Steps.Count} step(s))",
+                $"Revert All Managed Changes ({DisplayFormatHelper.Pluralize(plan.Steps.Count, "step")})",
                 "Execute every managed revert below in strict reverse chronological order with read-back verification:",
                 commands,
                 isStandardBlockOrUnblock: false,
@@ -951,7 +1096,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         else
         {
             _showFeedback(
-                $"Revert All verified: reverted {result.SucceededCount} change(s) in reverse order (locked WoL settings untouched).",
+                $"Revert All verified: reverted {DisplayFormatHelper.Pluralize(result.SucceededCount, "change")} in reverse order (locked WoL settings untouched).",
                 false);
         }
     }
@@ -1064,7 +1209,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             _monitoring.ReloadRuntimeSettings();
             _onStateMutated();
             _showFeedback(
-                $"Imported {res.EntitiesImported} entity(ies), {res.ManagedSettingsImported} setting(s), {res.ExternalNotesImported} note(s)" +
+                $"Imported {DisplayFormatHelper.Pluralize(res.EntitiesImported, "entity", "entities")}, {DisplayFormatHelper.Pluralize(res.ManagedSettingsImported, "setting")}, {DisplayFormatHelper.Pluralize(res.ExternalNotesImported, "note")}" +
                 (res.LearnedProfileImported ? ", and learned profile." : "."),
                 false);
         }
@@ -1109,7 +1254,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             ReloadChangeLogAndSettingsFromStore();
             _onStateMutated();
             _showFeedback(
-                $"Imported learned profile (schema v{res.SourceSchemaVersion} → v{res.MigratedToVersion}, pruned {res.PrunedEntries} stale app entry/entries).",
+                $"Imported learned profile (schema v{res.SourceSchemaVersion} → v{res.MigratedToVersion}, pruned {DisplayFormatHelper.Pluralize(res.PrunedEntries, "stale app entry", "stale app entries")}).",
                 false);
         }
         catch (Exception ex)

@@ -889,6 +889,24 @@ public sealed record LearningChangeEvent
     public bool IsIgnoreAction { get; init; }
 }
 
+public enum LockedOverrideKind
+{
+    IgnoredGame = 0,
+    SuppressedAppActivity = 1,
+    UndoneWaitShift = 2,
+    UndoneWakelockIgnore = 3,
+    AlwaysAllowedCaller = 4
+}
+
+/// <summary>One active suppression, undone adjustment, or Always Allow pin shown in "Locked &amp; Ignored".</summary>
+public sealed record LockedOrIgnoredItem(
+    string Key,
+    LockedOverrideKind Kind,
+    string CategoryLabel,
+    string Subject,
+    string PlainSummary,
+    DateTimeOffset LockedAtUtc);
+
 public sealed record HeuristicEvaluationResult(
     HeuristicPhase Phase,
     bool ShouldHoldSystemAwake,

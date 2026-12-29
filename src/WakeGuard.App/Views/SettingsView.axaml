@@ -669,6 +669,72 @@
                         </WrapPanel>
                     </StackPanel>
                 </Border>
+
+                <!-- Data & Reset -->
+                <Border x:Name="DataAndResetCard" Classes="card" Padding="16,14">
+                    <StackPanel Spacing="10">
+                        <StackPanel Spacing="2">
+                            <TextBlock Classes="card-title" Text="Data &amp; Reset" />
+                            <TextBlock
+                                Classes="card-subtitle"
+                                Text="Reset learned habits without losing your setup, or restore WakeGuard completely to just-installed defaults."
+                                TextWrapping="Wrap" />
+                        </StackPanel>
+
+                        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="16">
+                            <StackPanel Grid.Column="0" Spacing="1" VerticalAlignment="Center">
+                                <TextBlock
+                                    Text="Reset Learning"
+                                    FontSize="13"
+                                    FontWeight="SemiBold"
+                                    Foreground="{DynamicResource TextPrimaryBrush}" />
+                                <TextBlock
+                                    Text="Clears learned baselines, 24h × 7d routines, wakelock trust, and learned overrides. Keeps settings, manual game lists, persistent OS overrides, and history."
+                                    FontSize="11.5"
+                                    Foreground="{DynamicResource TextMutedBrush}"
+                                    TextWrapping="Wrap" />
+                            </StackPanel>
+                            <Button
+                                x:Name="ResetLearningButton"
+                                Grid.Column="1"
+                                Content="Reset Learning"
+                                Theme="{StaticResource SecondaryButton}"
+                                MinWidth="136"
+                                HorizontalContentAlignment="Center"
+                                VerticalAlignment="Center"
+                                Command="{Binding ResetLearningCommand}"
+                                ToolTip.Tip="Erase everything WakeGuard learned and restart from cold-start priors while keeping your settings and history." />
+                        </Grid>
+
+                        <Border Classes="divider" />
+
+                        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="16">
+                            <StackPanel Grid.Column="0" Spacing="1" VerticalAlignment="Center">
+                                <TextBlock
+                                    Text="Reset Everything"
+                                    FontSize="13"
+                                    FontWeight="SemiBold"
+                                    Foreground="{DynamicResource DangerTextBrush}" />
+                                <TextBlock
+                                    Text="Factory reset: reverts temporary mitigations (and optionally Windows overrides), then clears all learned profiles, settings, history, and logs."
+                                    FontSize="11.5"
+                                    Foreground="{DynamicResource TextMutedBrush}"
+                                    TextWrapping="Wrap" />
+                            </StackPanel>
+                            <Button
+                                x:Name="ResetEverythingButton"
+                                Grid.Column="1"
+                                Content="Reset Everything"
+                                Theme="{StaticResource SecondaryButton}"
+                                Classes="danger"
+                                MinWidth="136"
+                                HorizontalContentAlignment="Center"
+                                VerticalAlignment="Center"
+                                Command="{Binding ResetEverythingCommand}"
+                                ToolTip.Tip="Revert WakeGuard changes and wipe all profiles, settings, SQLite history, and decision logs back to fresh defaults." />
+                        </Grid>
+                    </StackPanel>
+                </Border>
             </StackPanel>
         </ScrollViewer>
     </Grid>

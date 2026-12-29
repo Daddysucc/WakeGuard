@@ -96,20 +96,48 @@ public static class AwakeHistoryBuilder
             runStart = i;
         }
 
-        var markers = new List<ChartMarker>();
-        foreach (var s in spans.Where(s => s.Kind is "Sleep" or "PoweredOff").OrderBy(s => s.Start))
+        var rawMarkers = new List<ChartMarker>();
+        foreach (var s in spans.Where(s => s.Kind is "Sleep" or "PoweredOff" && (s.End - s.Start) >= TimeSpan.FromMinutes(2)).OrderBy(s => s.Start))
         {
             var what = s.Kind == "Sleep" ? "Slept" : "Shut down";
-            if (s.Start > startUtc) markers.Add(new ChartMarker(s.Start, what, s.Tip));
-            if (s.End < endUtc) markers.Add(new ChartMarker(s.End, "Woke", s.Tip));
+            if (s.Start > startUtc) rawMarkers.Add(new ChartMarker(s.Start, what, s.Tip));
+            if (s.End < endUtc) rawMarkers.Add(new ChartMarker(s.End, "Woke", s.Tip));
         }
+        var markers = DeduplicateMarkers(rawMarkers);
 
         var screenOff = spans
             .Where(s => s.Kind == "DisplayOff")
             .Select(s => new ChartStateSpan(s.Start, s.End, ChartStateKind.Idle, "Screen off"))
             .ToList();
 
-        return new AwakeHistoryData(startUtc, endUtc, points, hold, release, Merge(states), markers, screenOff);
+        var ribbonKinds = (ChartStateKind[])kinds.Clone();
+        foreach (var s in spans.Where(s => s.Kind == "DisplayOff"))
+        {
+            var a = Math.Max(0, Index(s.Start));
+            var b = Math.Min(minutes, (int)Math.Ceiling((s.End - startUtc).TotalMinutes));
+            for (var i = a; i < b; i++)
+            {
+                if (ribbonKinds[i] is not (ChartStateKind.Asleep or ChartStateKind.PoweredOff or ChartStateKind.YouActive or ChartStateKind.Gaming))
+                {
+                    ribbonKinds[i] = ChartStateKind.ScreenOff;
+                }
+            }
+        }
+        var ribbonRuns = new List<ChartStateSpan>();
+        var rStart = 0;
+        for (var i = 1; i <= minutes; i++)
+        {
+            if (i < minutes && ribbonKinds[i] == ribbonKinds[rStart]) continue;
+            ribbonRuns.Add(new ChartStateSpan(
+                startUtc.AddMinutes(rStart),
+                i == minutes ? endUtc : startUtc.AddMinutes(i),
+                ribbonKinds[rStart],
+                Describe(ribbonKinds[rStart])));
+            rStart = i;
+        }
+        var ribbonStates = CoalesceRibbonStates(ribbonRuns, endUtc - startUtc);
+
+        return new AwakeHistoryData(startUtc, endUtc, points, hold, release, Merge(states), markers, screenOff, ribbonStates);
 
         int Index(DateTimeOffset t) => (int)Math.Floor((t - startUtc).TotalMinutes);
 
@@ -181,6 +209,113 @@ public static class AwakeHistoryBuilder
     private static bool IsGame(string? label) =>
         label is not null && label.StartsWith("Active game", StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>
+    /// Deduplicates sleep/wake transition markers so aborted blips and consecutive identical labels
+    /// (e.g. "Slept 00:10" followed by "Slept 05:10" across an awake Screen-off span) never appear.
+    /// </summary>
+    public static IReadOnlyList<ChartMarker> DeduplicateMarkers(IReadOnlyList<ChartMarker> markers)
+    {
+        if (markers.Count <= 1)
+        {
+            return markers;
+        }
+
+        static bool IsSleepEntry(string title) =>
+            string.Equals(title, "Slept", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(title, "Shut down", StringComparison.OrdinalIgnoreCase);
+
+        var sorted = markers.OrderBy(m => m.TimeUtc).ToList();
+        var cleaned = new List<ChartMarker>(sorted.Count);
+        foreach (var m in sorted)
+        {
+            if (cleaned.Count == 0)
+            {
+                cleaned.Add(m);
+                continue;
+            }
+
+            var prev = cleaned[^1];
+            var sameGroup = IsSleepEntry(prev.Title) == IsSleepEntry(m.Title);
+            if (sameGroup)
+            {
+                // Keep the latest sleep-entry boundary or the earliest wake boundary
+                if (IsSleepEntry(m.Title))
+                {
+                    cleaned[^1] = m;
+                }
+                continue;
+            }
+
+            if ((m.TimeUtc - prev.TimeUtc) < TimeSpan.FromMinutes(2))
+            {
+                // Collapse <2m bounce pairs (e.g. immediate failed sleep + wake)
+                cleaned.RemoveAt(cleaned.Count - 1);
+                continue;
+            }
+
+            cleaned.Add(m);
+        }
+
+        return cleaned;
+    }
+
+    /// <summary>
+    /// Coalesces tiny micro-slivers in the docked ribbon so 24h view stays crisp instead of "|| ||" noise,
+    /// while preserving finer granularity in the 6h view.
+    /// </summary>
+    public static IReadOnlyList<ChartStateSpan> CoalesceRibbonStates(IReadOnlyList<ChartStateSpan> spans, TimeSpan windowSpan)
+    {
+        if (spans.Count <= 1)
+        {
+            return spans;
+        }
+
+        var minSliver = windowSpan > TimeSpan.FromHours(12)
+            ? TimeSpan.FromMinutes(3)
+            : TimeSpan.FromMinutes(1);
+
+        var result = new List<ChartStateSpan>(spans.Count);
+        foreach (var s in spans)
+        {
+            var dur = s.EndUtc - s.StartUtc;
+            var isProtected = s.Kind is ChartStateKind.Asleep or ChartStateKind.PoweredOff or ChartStateKind.Blocked;
+            if (result.Count > 0 && !isProtected && dur < minSliver)
+            {
+                var prev = result[^1];
+                if (prev.Kind is not (ChartStateKind.Asleep or ChartStateKind.PoweredOff or ChartStateKind.Blocked))
+                {
+                    result[^1] = prev with { EndUtc = s.EndUtc };
+                    continue;
+                }
+            }
+
+            if (result.Count > 0 && result[^1].Kind == s.Kind)
+            {
+                result[^1] = result[^1] with { EndUtc = s.EndUtc };
+                continue;
+            }
+
+            result.Add(s);
+        }
+
+        // Second pass: if a short awake sliver sits right before a longer non-sleep span after sleep, fold forward
+        for (var i = 0; i < result.Count - 1; i++)
+        {
+            var cur = result[i];
+            var next = result[i + 1];
+            var isProtected = cur.Kind is ChartStateKind.Asleep or ChartStateKind.PoweredOff or ChartStateKind.Blocked;
+            var nextProtected = next.Kind is ChartStateKind.Asleep or ChartStateKind.PoweredOff or ChartStateKind.Blocked;
+            if (!isProtected && !nextProtected && (cur.EndUtc - cur.StartUtc) < minSliver)
+            {
+                result[i + 1] = next with { StartUtc = cur.StartUtc };
+                result.RemoveAt(i);
+                i--;
+            }
+        }
+
+        return result;
+    }
+
     private static string Describe(ChartStateKind kind) => kind switch
     {
         ChartStateKind.Gaming => "You were playing a game",
@@ -190,6 +325,7 @@ public static class AwakeHistoryBuilder
         ChartStateKind.Blocked => "Sleep was blocked past your timeout",
         ChartStateKind.Asleep => "Asleep",
         ChartStateKind.PoweredOff => "Shut down",
+        ChartStateKind.ScreenOff => "Awake (screen off)",
         _ => "Awake (Heuristic mode was not running)"
     };
 

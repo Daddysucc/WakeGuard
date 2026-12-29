@@ -116,20 +116,29 @@ public sealed class PhaseBDashboardAndBlockersTests(AvaloniaHeadlessFixture fx)
 
             vm.ApplySnapshot(CreateSnapshot(plan, activeDisplayEval.EvaluatedRequests, false, false, activeBanner.Color, activeBanner.Line));
             Assert.Equal(TrayStatusColor.Green, vm.StatusColor);
+            Assert.True(vm.IsStatusPillAccent);
+            Assert.False(vm.IsStatusPillOk);
             Assert.Equal("1 Keeping Screen On", vm.StatusPillText);
             Assert.Equal("Keeping Screen On", Assert.Single(vm.ActiveRequests).StatusText);
             Assert.True(Assert.Single(vm.ActiveRequests).IsScreenHolding);
+            Assert.True(Assert.Single(vm.ActiveRequests).IsNeutralHighlight);
             Assert.False(Assert.Single(vm.ActiveRequests).IsSleepHolding);
 
             vm.ApplySnapshot(CreateSnapshot(plan, violDisplayEval.EvaluatedRequests, true, false, violBanner.Color, violBanner.Line));
             Assert.Equal(TrayStatusColor.Amber, vm.StatusColor);
+            Assert.True(vm.IsStatusPillWarn);
             Assert.Equal("1 Display Held", vm.StatusPillText);
             Assert.Equal("Display Held", Assert.Single(vm.ActiveRequests).StatusText);
 
             vm.ApplySnapshot(CreateSnapshot(plan, mitEval.EvaluatedRequests, false, false, mitBanner.Color, mitBanner.Line));
             Assert.Equal(TrayStatusColor.Green, vm.StatusColor);
+            Assert.False(vm.IsStatusPillOk);
+            Assert.False(vm.IsStatusPillAccent);
+            Assert.False(vm.IsStatusPillWarn);
+            Assert.False(vm.IsStatusPillBad);
             Assert.Equal("1 Temp Overridden", vm.StatusPillText);
             Assert.Equal("Temp Overridden", Assert.Single(vm.ActiveRequests).StatusText);
+            Assert.False(Assert.Single(vm.ActiveRequests).IsNeutralHighlight);
             Assert.Equal("Undo", Assert.Single(vm.ActiveRequests).ActionLabel);
 
             vm.Dispose();
@@ -173,13 +182,61 @@ public sealed class PhaseBDashboardAndBlockersTests(AvaloniaHeadlessFixture fx)
         });
 
         var ovRow = Assert.Single(vm!.FilteredEntities, r => r.Id == overridden.Id);
-        Assert.Equal(today.ToLocalTime().ToString("yyyy-MM-dd HH:mm"), ovRow.LastOccurrenceText);
+        Assert.Equal(DisplayFormatHelper.FormatLocalTimestamp(today), ovRow.LastOccurrenceText);
         Assert.Equal("Overridden", ovRow.StatusBadgeText);
         Assert.Equal("Restore", ovRow.ToggleLabel);
 
         var alRow = Assert.Single(vm.FilteredEntities, r => r.Id == allowed.Id);
         Assert.Equal("Allowed", alRow.StatusBadgeText);
         Assert.Equal("Override", alRow.ToggleLabel);
+    }
+
+    [Fact]
+    public void BlockersViewModel_CleansNtPathNames_AndShowsActiveTempOverriddenBadge()
+    {
+        using var ctx = new PhaseBTestContext();
+        var now = DateTimeOffset.UtcNow;
+        var ntSvc = ctx.Store.UpsertEntity(new RequestEntity
+        {
+            CallerType = CallerType.Service,
+            CanonicalName = @"\Device\HarddiskVolume3\Windows\System32\svchost.exe (defragsvc)",
+            CanonicalKey = "SERVICE:defragsvc",
+            Status = EntityStatus.Unblocked,
+            DateAddedUtc = now,
+            FirstSeenUtc = now,
+            LastSeenUtc = now
+        });
+
+        var mitigations = new List<TemporaryMitigationRecord>
+        {
+            new()
+            {
+                MitigationId = "sr_1",
+                Kind = MitigationKind.TemporaryRequestOverride,
+                State = MitigationState.Active,
+                TargetName = ntSvc.CanonicalName,
+                CanonicalKey = ntSvc.CanonicalKey,
+                RawTargetName = ntSvc.CanonicalName,
+                CallerType = CallerType.Service,
+                CreatedUtc = now,
+                ExpiresUtc = now.AddHours(12),
+                EvidenceSummary = "Idle lock"
+            }
+        };
+
+        BlockersViewModel? vm = null;
+        fx.RunOnUi(() =>
+        {
+            vm = new BlockersViewModel(ctx.Store, ctx.OverrideService, ctx.Monitoring, ctx.Dialogs, (_, _) => { }, () => mitigations);
+        });
+
+        var row = Assert.Single(vm!.FilteredEntities, r => r.Id == ntSvc.Id);
+        Assert.Equal("svchost.exe (defragsvc)", row.DisplayName);
+        Assert.Contains(@"\Device\HarddiskVolume3", row.NameToolTip);
+        Assert.Equal("Temp Overridden", row.StatusBadgeText);
+        Assert.False(row.IsStatusOk);
+        Assert.False(row.IsStatusWarn);
+        Assert.False(row.IsStatusAccent);
     }
 
     private static LiveMonitorSnapshot CreateSnapshot(

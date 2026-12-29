@@ -301,6 +301,28 @@ public sealed partial class UserLearnedProfileStore
     public string BackupFilePath => $"{ProfileFilePath}.bak";
     public string CorruptBackupFilePath => $"{ProfileFilePath}.corrupt";
 
+    /// <summary>Deletes the per-SID learned profile along with its .bak and .corrupt backups (used by Factory Reset).</summary>
+    public int DeleteAllProfileFiles()
+    {
+        var deleted = 0;
+        foreach (var path in new[] { ProfileFilePath, BackupFilePath, CorruptBackupFilePath })
+        {
+            try
+            {
+                if (File.Exists(path))
+                {
+                    File.Delete(path);
+                    deleted++;
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _diagnosticLogger?.Invoke($"Failed to delete profile file '{path}'", ex);
+            }
+        }
+        return deleted;
+    }
+
     public static string ResolveCurrentUserSid()
     {
         try

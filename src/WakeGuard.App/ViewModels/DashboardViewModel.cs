@@ -58,7 +58,7 @@ public sealed class ActiveRequestRowViewModel : ActiveRequestRowViewModelLike
     public bool IsTemporarilyOverridden => Classification == RequestClassification.TemporarilyOverridden;
     public bool IsOverridden => Classification == RequestClassification.Ignored;
     public bool IsIgnored => IsOverridden;
-    public bool IsNeutralHighlight => (IsScreenHolding && !IsDisplayViolating) || IsWakeGuardHold || IsTemporarilyOverridden;
+    public bool IsNeutralHighlight => (IsScreenHolding && !IsDisplayViolating) || IsWakeGuardHold;
     public string StatusText => Classification switch
     {
         RequestClassification.Blocking when IsSleepHolding => "Holding Sleep",
@@ -160,6 +160,10 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
     [ObservableProperty] private string _statusSubtext = "Running initial Windows power request inspection";
     [ObservableProperty] private string _statusPillText = "Checking";
     [ObservableProperty] private TrayStatusColor _statusColor = TrayStatusColor.Gray;
+    [ObservableProperty] private bool _isStatusPillBad;
+    [ObservableProperty] private bool _isStatusPillWarn;
+    [ObservableProperty] private bool _isStatusPillAccent;
+    [ObservableProperty] private bool _isStatusPillOk;
 
     [ObservableProperty] private string _effectiveIdleText = "00:00";
     [ObservableProperty] private string _idleClampHint = string.Empty;
@@ -369,6 +373,10 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
         var isOwnHoldActive = snapshot.Evaluation.EvaluatedRequests.Any(r => r.Classification == RequestClassification.WakeGuardHold);
 
         StatusColor = snapshot.StatusColor;
+        IsStatusPillBad = false;
+        IsStatusPillWarn = false;
+        IsStatusPillAccent = false;
+        IsStatusPillOk = false;
         if (snapshot.IsPaused)
         {
             StatusBannerText = "Monitoring Paused";
@@ -378,6 +386,7 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
         else if (sleepHoldingCount > 0)
         {
             StatusColor = TrayStatusColor.Red;
+            IsStatusPillBad = true;
             StatusBannerText = $"Sleep Held by {sleepHoldingCallerCount} {(sleepHoldingCallerCount == 1 ? "Caller" : "Callers")}";
             StatusPillText = $"{sleepHoldingCount} Holding Sleep";
             StatusSubtext = screenOnlyCount > 0
@@ -387,6 +396,7 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
         else if (screenOnlyCount > 0 && snapshot.Evaluation.IsDisplayViolating)
         {
             StatusColor = TrayStatusColor.Amber;
+            IsStatusPillWarn = true;
             StatusBannerText = $"Display Held Past Timeout by {screenOnlyCallerCount} {(screenOnlyCallerCount == 1 ? "Caller" : "Callers")}";
             StatusPillText = $"{screenOnlyCount} Display Held";
             StatusSubtext = $"{screenOnlyCallerCount} {(screenOnlyCallerCount == 1 ? "caller" : "callers")} keeping screen on past display timeout · 0 holding sleep";
@@ -394,6 +404,7 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
         else if (screenOnlyCount > 0)
         {
             StatusColor = TrayStatusColor.Green;
+            IsStatusPillAccent = true;
             StatusBannerText = "Ready to Sleep";
             StatusPillText = $"{screenOnlyCount} Keeping Screen On";
             StatusSubtext = $"{screenOnlyCallerCount} {(screenOnlyCallerCount == 1 ? "caller" : "callers")} keeping screen on while you're active · 0 holding sleep";
@@ -401,6 +412,7 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
         else if (isOwnHoldActive)
         {
             StatusColor = TrayStatusColor.Green;
+            IsStatusPillAccent = true;
             StatusBannerText = "Kept Awake by WakeGuard";
             StatusPillText = "WakeGuard Hold";
             var otherOverridden = overriddenCount + tempOverriddenCount;
@@ -412,6 +424,7 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
         {
             var ovTotal = tempOverriddenCount + overriddenCount;
             StatusColor = TrayStatusColor.Green;
+            // Muted neutral/slate pill (IsStatusPillOk stays false) so bright green is reserved for active/clear states
             StatusBannerText = "Ready to Sleep";
             StatusPillText = tempOverriddenCount > 0 && overriddenCount == 0
                 ? $"{tempOverriddenCount} Temp Overridden"
@@ -421,6 +434,7 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
         else
         {
             StatusColor = TrayStatusColor.Green;
+            IsStatusPillOk = true;
             StatusBannerText = "Ready to Sleep";
             StatusPillText = "All Clear";
             StatusSubtext = "No active power requests holding sleep";
@@ -511,7 +525,7 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
                 var narrated = HeuristicStatusNarrator.Narrate(h, live.Telemetry);
                 HeadlineText = narrated.Headline;
                 HeadlineDetailText = narrated.Detail;
-                items.AddRange(narrated.Items);
+                items.AddRange(BuildCompactHomeBullets(h, live.Telemetry, narrated));
                 _ownHoldReason = $"keeping the PC awake on purpose: {narrated.Detail}";
                 break;
             case SleepControlMode.KeepAwake:
@@ -605,38 +619,144 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
     }
 
     /// <summary>
-    /// What a request row says: Heuristic's note on it when there is one; otherwise Windows' reason, plus what
-    /// WakeGuard can tell it's doing (or a best guess when Windows gave no reason).
+    /// Compact single-line summary bullets for the Home card (max 3): skips duplicate "You" (already in top header),
+    /// skips Screen/Wakelocks when live caller rows already list them, and combines Network Down+Up into one crisp line.
+    /// </summary>
+    public static IReadOnlyList<StatusItem> BuildCompactHomeBullets(
+        HeuristicEvaluationResult h,
+        SystemTelemetrySnapshot? t,
+        NarratedStatus narrated)
+    {
+        var result = new List<StatusItem>(3);
+        var hasExternalRequests = t is { ExternalRequests.Count: > 0 };
+
+        foreach (var item in narrated.Items)
+        {
+            if (item.Title is "You" or "Wakelocks" or "Network Down" or "Network Up" or "Learning")
+            {
+                continue;
+            }
+            if (item.Title == "Screen" && hasExternalRequests && !item.Text.Contains("Presentation mode", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            if (item.Title is "Media" or "Calls" or "Game" or "Remote" or "Streaming" or "Allowed" or "Scheduled job")
+            {
+                result.Add(item);
+                if (result.Count >= 3) return result;
+            }
+        }
+
+        // Concise combined live resource spikes
+        if (t is not null && result.Count < 3)
+        {
+            var netDownSignal = h.Signals.FirstOrDefault(s => s.SignalKey == HeuristicBaselineTracker.KeyNetworkDown);
+            var netUpSignal = h.Signals.FirstOrDefault(s => s.SignalKey == HeuristicBaselineTracker.KeyNetworkUp);
+            var netBusy = (netDownSignal is { EffectiveContribution: >= 0.3 } or { IsRelativeSurge: true })
+                          || (netUpSignal is { EffectiveContribution: >= 0.3 } or { IsRelativeSurge: true });
+            if (netBusy)
+            {
+                var down = t.NetworkDownloadKBps;
+                var up = t.NetworkUploadKBps;
+                var parts = new List<string>(2);
+                if (down >= 10.0) parts.Add($"{KeepAwakeRuleEvaluator.FormatThroughput(down)} down");
+                if (up >= 10.0) parts.Add($"{KeepAwakeRuleEvaluator.FormatThroughput(up)} up");
+                var app = !string.IsNullOrWhiteSpace(t.TopNetworkProcessName) && t.TopNetworkKBps >= 50.0
+                    ? $" ({HeuristicAutoSleepEvaluator.FriendlyAppName(t.TopNetworkProcessName)})"
+                    : string.Empty;
+                var text = parts.Count > 0 ? string.Join(" · ", parts) + app : $"Active traffic{app}";
+                var tip = string.Join(Environment.NewLine, new[] { netDownSignal?.ReasonText, netUpSignal?.ReasonText }.Where(x => !string.IsNullOrWhiteSpace(x)));
+                result.Add(new StatusItem("Network", text, tip, (netDownSignal?.EffectiveContribution ?? 0) >= h.HoldThreshold || (netUpSignal?.EffectiveContribution ?? 0) >= h.HoldThreshold));
+                if (result.Count >= 3) return result;
+            }
+
+            foreach (var key in new[] { HeuristicBaselineTracker.KeyCpu, HeuristicBaselineTracker.KeyGpu, HeuristicBaselineTracker.KeyDiskIo })
+            {
+                if (result.Count >= 3) break;
+                var sig = h.Signals.FirstOrDefault(s => s.SignalKey == key);
+                if (sig is null || sig.Status == SignalReliabilityStatus.Unavailable || (sig.EffectiveContribution < 0.3 && !sig.IsRelativeSurge))
+                    continue;
+                var topProc = key switch
+                {
+                    HeuristicBaselineTracker.KeyCpu => t.TopCpuProcessName,
+                    HeuristicBaselineTracker.KeyGpu => t.TopGpuProcessName,
+                    HeuristicBaselineTracker.KeyDiskIo => t.TopDiskProcessName,
+                    _ => null
+                };
+                var app = !string.IsNullOrWhiteSpace(topProc) ? $" ({HeuristicAutoSleepEvaluator.FriendlyAppName(topProc)})" : string.Empty;
+                result.Add(new StatusItem(sig.DisplayName, $"{sig.CurrentReadingText}{app}", sig.ReasonText, sig.EffectiveContribution >= h.HoldThreshold || sig.IsRelativeSurge));
+            }
+        }
+
+        // Fill remaining slots with Fixes / Wake-ups / Sleep timing
+        foreach (var item in narrated.Items)
+        {
+            if (result.Count >= 3) break;
+            if (item.Title is "Fixes" or "Wake-ups" or "Battery" or "Woke by itself" or "Work done")
+            {
+                result.Add(item);
+            }
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// What a request row says: concise single-line plain English, with the full explanation in the tooltip.
     /// </summary>
     private (string Name, string Reason, string? ToolTip) DescribeRequestRow(
         ExternalRequestInfo info, string windowsReason, bool isOwnHold)
     {
+        var cleanCaller = BlockerEntityRowViewModel.FormatCleanCallerName(info.CallerName);
         var friendly = HeuristicAutoSleepEvaluator.FriendlyRequestName(info);
-        // "Microsoft Edge (msedge.exe)", "Audio output (Legacy Kernel Caller)"; plain names stay as Windows gives them
+        // "Microsoft Edge (msedge.exe)", "Audio output (Legacy Kernel Caller)"; plain names stay clean without NT paths
         var plain = info.CallerType == CallerType.Process
-            ? System.IO.Path.GetFileNameWithoutExtension(info.CallerName.Trim())
-            : info.CallerName.Trim();
+            ? System.IO.Path.GetFileNameWithoutExtension(cleanCaller)
+            : cleanCaller;
         var name = !string.Equals(friendly, plain, StringComparison.OrdinalIgnoreCase)
-            ? $"{friendly} ({info.CallerName})"
-            : info.CallerName;
+            && !string.Equals(friendly, cleanCaller, StringComparison.OrdinalIgnoreCase)
+            ? $"{friendly} ({cleanCaller})"
+            : cleanCaller;
         if (isOwnHold)
         {
             var own = $"WakeGuard itself, {_ownHoldReason}";
             return (name, own, own);
         }
         var live = _latestLive;
+        var isAudioReq = HeuristicAutoSleepEvaluator.IsAudioDriverRequest(info)
+                         || windowsReason.Contains("audio stream is currently in use", StringComparison.OrdinalIgnoreCase);
+        if (isAudioReq)
+        {
+            var playing = live?.Telemetry?.ActiveAudioPlaybackApps;
+            var shortAudio = playing is { Count: > 0 }
+                ? $"Playing audio from {HeuristicAutoSleepEvaluator.FriendlyAppName(playing[0])}"
+                : "Audio stream open, no sound playing";
+            if (live is { Mode: SleepControlMode.Heuristic, HeuristicEval.Phase: HeuristicPhase.ActiveUse })
+            {
+                shortAudio += " · unjudged while using PC";
+            }
+            var fullAudio = live is { Mode: SleepControlMode.Heuristic, HeuristicEval.WakelockNotes: { } audioNotes }
+                            && audioNotes.TryGetValue(info.CanonicalKey ?? info.CallerName, out var aNote)
+                ? aNote.Full
+                : shortAudio;
+            return (name, shortAudio, fullAudio);
+        }
         if (live is { Mode: SleepControlMode.Heuristic, HeuristicEval.WakelockNotes: { } notes }
             && notes.TryGetValue(info.CanonicalKey ?? info.CallerName, out var note))
         {
-            return (name, note.Summary, note.Full);
+            var compact = note.Summary
+                .Replace("not judged while you're using the PC", "unjudged while using PC", StringComparison.OrdinalIgnoreCase)
+                .Replace("An audio stream is currently in use. · ", string.Empty, StringComparison.OrdinalIgnoreCase);
+            return (name, compact, note.Full);
         }
-        var seems = live?.Telemetry is { } t ? HeuristicAutoSleepEvaluator.InferRequestActivity(info, t) : null;
+        var seems = live?.Telemetry is { } tm ? HeuristicAutoSleepEvaluator.InferRequestActivity(info, tm) : null;
         if (!string.IsNullOrWhiteSpace(windowsReason))
         {
-            var text = seems is null ? windowsReason : $"{windowsReason} · {char.ToUpperInvariant(seems[0])}{seems[1..]}";
+            var cleanWin = windowsReason.Trim().TrimEnd('.');
+            var text = seems is null ? cleanWin : $"{cleanWin} · {char.ToUpperInvariant(seems[0])}{seems[1..]}";
             return (name, text, text);
         }
-        var guess = seems is null ? "No reason given" : $"No reason given · what WakeGuard can see: {seems}";
+        var guess = seems is null ? "No reason given" : $"No reason given · {char.ToUpperInvariant(seems[0])}{seems[1..]}";
         return (name, guess, guess);
     }
 
@@ -675,6 +795,11 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
             var isBlocking = group.Any(x => x.Classification == RequestClassification.Blocking);
             var isTempOverridden = !isBlocking && group.Any(x => x.Classification == RequestClassification.TemporarilyOverridden);
             var isOwnHold = !isBlocking && !isTempOverridden && group.Any(x => x.Classification == RequestClassification.WakeGuardHold);
+            // Hide WakeGuard's own self-hold row when the user is simply active at the PC in Heuristic mode
+            if (isOwnHold && _latestLive is { Mode: SleepControlMode.Heuristic, HeuristicEval.Phase: HeuristicPhase.ActiveUse })
+            {
+                continue;
+            }
             var mitigationId = isTempOverridden
                 ? activeMitigations.FirstOrDefault(m =>
                     string.Equals(m.CanonicalKey, first.Identity.CanonicalKey, StringComparison.OrdinalIgnoreCase)

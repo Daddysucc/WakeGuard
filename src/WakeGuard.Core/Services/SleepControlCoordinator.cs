@@ -560,6 +560,70 @@ public sealed class SleepControlCoordinator : IDisposable
         }
 
         var first = undone[0];
+        var revSettingKey = (string?)null;
+        var targetDesc = $"Undid a learned adjustment ({first.Subject})";
+        var prevDesc = first.Description;
+        var nextDesc = "Undone by you";
+
+        // Cross-view sync for ignored games: add directly into Settings.GameFilters.IgnoreList (unified with General)
+        if (first.Kind == LearnedAdjustmentKind.AppActivity && (first.AppActivityKind & ActivityFlags.Gaming) != 0)
+        {
+            var normExe = GameDetectionClassifier.NormalizeFilterEntries([first.Subject]).FirstOrDefault();
+            if (!string.IsNullOrWhiteSpace(normExe))
+            {
+                lock (_settingsGate)
+                {
+                    var next = SleepControlConfigStore.Clone(_settings);
+                    next.GameFilters ??= new GameFilterLists();
+                    if (!next.GameFilters.IgnoreList.Contains(normExe, StringComparer.OrdinalIgnoreCase))
+                    {
+                        next.GameFilters.IgnoreList.Add(normExe);
+                        next.GameFilters.IgnoreList = GameDetectionClassifier.NormalizeFilterEntries(next.GameFilters.IgnoreList);
+                        _settings = next;
+                        _configStore.Save(next, now);
+                    }
+                }
+                revSettingKey = $"rev:{HeuristicBaselineTracker.BuildLockedGameKey(normExe)}";
+                targetDesc = $"Ignored recognized game ({normExe})";
+                prevDesc = "Recognized as game";
+                nextDesc = "Ignored";
+            }
+        }
+        else if (first.Kind == LearnedAdjustmentKind.WakelockAutoIgnore)
+        {
+            var friendlyTarget = first.WakelockCanonicalKey ?? first.Subject;
+            revSettingKey = $"rev:{HeuristicBaselineTracker.BuildLockedWakelockKey(first.Subject)}";
+            targetDesc = $"Always Allowed power lock ({friendlyTarget})";
+            prevDesc = "Auto-ignored";
+            nextDesc = "Always Allowed";
+
+            // Reflect Always Allowed in SQLite Blockers & Overrides if entity exists
+            if (!string.IsNullOrWhiteSpace(first.WakelockCanonicalKey))
+            {
+                var entity = _store.GetEntityByCanonicalKey(first.WakelockCanonicalKey, includeInstances: false);
+                if (entity is not null && entity.Status != EntityStatus.Allowed && entity.Status != EntityStatus.Blocked)
+                {
+                    entity.Status = EntityStatus.Allowed;
+                    entity.IsManaged = true;
+                    entity.IsDrifted = false;
+                    entity.DesiredOverrideTypes = PowerRequestTypeFlags.None;
+                    _store.UpsertEntity(entity);
+                }
+            }
+        }
+        else if (first.Kind == LearnedAdjustmentKind.AppActivity)
+        {
+            var nonGame = first.AppActivityKind & ~ActivityFlags.Gaming;
+            if (nonGame != ActivityFlags.Normal)
+            {
+                revSettingKey = $"rev:{HeuristicBaselineTracker.BuildLockedAppActivityKey(first.Subject, nonGame)}";
+            }
+        }
+        else
+        {
+            revSettingKey = $"rev:{HeuristicBaselineTracker.BuildLockedWaitKey(first.Kind, first.Subject)}";
+        }
+
         foreach (var adj in undone)
         {
             if (adj.Kind == LearnedAdjustmentKind.WakelockAutoIgnore && !string.IsNullOrWhiteSpace(adj.WakelockCanonicalKey))
@@ -587,20 +651,441 @@ public sealed class SleepControlCoordinator : IDisposable
                 }
             }
         }
-        AppendLog(
+
+        AppendLogWithKey(
             ChangeActionType.HeuristicAdapted,
-            target: $"Undid a learned adjustment ({first.Subject})",
-            prev: first.Description,
-            next: "Undone by you",
-            cmd: null,
-            exitCode: null,
-            succeeded: true,
+            settingKey: revSettingKey,
+            target: targetDesc,
+            prev: prevDesc,
+            next: nextDesc,
             err: undone.Count > 1
                 ? $"Also undid {undone.Count - 1} later adjustment(s) about {first.Subject} that built on it."
                 : null,
             initiator: ChangeInitiator.User,
             nowUtc: now);
         return true;
+    }
+
+    private void AppendLogWithKey(
+        ChangeActionType actionType,
+        string? settingKey,
+        string target,
+        string? prev,
+        string? next,
+        string? err = null,
+        ChangeInitiator initiator = ChangeInitiator.User,
+        DateTimeOffset? nowUtc = null)
+    {
+        var ts = nowUtc ?? DateTimeOffset.UtcNow;
+        try
+        {
+            _store.AppendChangeLog(new ChangeLogEntry
+            {
+                TimestampUtc = ts,
+                ActionType = actionType,
+                SettingKey = settingKey,
+                TargetDescription = target,
+                PreviousValue = prev,
+                NewValue = next,
+                Succeeded = true,
+                ErrorMessage = err,
+                Initiator = initiator
+            });
+            _onChangeLogMutated?.Invoke();
+        }
+        catch
+        {
+            // Logging must not block user actions
+        }
+    }
+
+    /// <summary>
+    /// Returns every active suppression, undone adjustment, ignored game, and Always Allow pin
+    /// merged across Settings, baseline state, and mitigation state.
+    /// </summary>
+    public IReadOnlyList<LockedOrIgnoredItem> GetLockedOrIgnoredItems()
+    {
+        var result = new List<LockedOrIgnoredItem>();
+        var coveredCallers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        var ignoreList = Settings.GameFilters?.IgnoreList ?? [];
+        foreach (var rawExe in ignoreList)
+        {
+            var exe = rawExe.Trim();
+            if (exe.Length == 0) continue;
+            var key = HeuristicBaselineTracker.BuildLockedGameKey(exe);
+            var appKey = HeuristicBaselineTracker.AppKey(exe);
+            var at = _baselineTracker.State.LearnedAppKinds.TryGetValue(appKey, out var rec) && rec.LastSeenUtc != default
+                ? rec.LastSeenUtc
+                : _baselineTracker.State.LastSavedUtc != default ? _baselineTracker.State.LastSavedUtc : DateTimeOffset.UtcNow;
+            result.Add(new LockedOrIgnoredItem(
+                key,
+                LockedOverrideKind.IgnoredGame,
+                "Ignored game",
+                exe,
+                $"Won't treat {exe} as a game (synced with General → Game Ignore List).",
+                at));
+        }
+
+        foreach (var item in _baselineTracker.GetLockedOrIgnoredItemsFromBaseline())
+        {
+            if (item.Kind == LockedOverrideKind.UndoneWakelockIgnore)
+            {
+                coveredCallers.Add(item.Subject);
+                if (item.Key.StartsWith("wakelock:", StringComparison.OrdinalIgnoreCase))
+                {
+                    var postKey = item.Key["wakelock:".Length..];
+                    if (_baselineTracker.State.WakelockPosteriors.TryGetValue(postKey, out var wp) && !string.IsNullOrWhiteSpace(wp.CallerKey))
+                    {
+                        coveredCallers.Add(wp.CallerKey);
+                    }
+                }
+            }
+            result.Add(item);
+        }
+
+        foreach (var alwaysKey in _heuristicEvaluator.Mitigations.AlwaysAllowedKeys)
+        {
+            if (string.IsNullOrWhiteSpace(alwaysKey) || coveredCallers.Contains(alwaysKey))
+            {
+                continue;
+            }
+            var friendly = alwaysKey.Contains(':') ? alwaysKey[(alwaysKey.IndexOf(':') + 1)..] : alwaysKey;
+            if (coveredCallers.Contains(friendly))
+            {
+                continue;
+            }
+            result.Add(new LockedOrIgnoredItem(
+                HeuristicBaselineTracker.BuildAlwaysAllowKey(alwaysKey),
+                LockedOverrideKind.AlwaysAllowedCaller,
+                "Always Allowed",
+                friendly,
+                $"Power lock from {friendly} is pinned Always Allowed; Heuristic will never auto-ignore it.",
+                DateTimeOffset.UtcNow));
+        }
+
+        return result.OrderByDescending(i => i.LockedAtUtc).ToList();
+    }
+
+    /// <summary>Returns union of Always Allowed keys and callers whose wakelock auto-ignore was undone.</summary>
+    public IReadOnlySet<string> GetAlwaysAllowedCallerKeys()
+    {
+        var keys = new HashSet<string>(_heuristicEvaluator.Mitigations.AlwaysAllowedKeys, StringComparer.OrdinalIgnoreCase);
+        foreach (var k in _baselineTracker.GetSuppressedWakelockKeys())
+        {
+            keys.Add(k);
+        }
+        return keys;
+    }
+
+    /// <summary>
+    /// Restores any locked/ignored item (game ignore, undone wait shift, undone wakelock auto-ignore, or Always Allow pin),
+    /// keeping Change Log append-only by recording a new <c>restored:&lt;key&gt;</c> entry.
+    /// </summary>
+    public async Task<bool> RestoreLockedItemAsync(string lockedKey, DateTimeOffset? nowOverrideUtc = null)
+    {
+        if (string.IsNullOrWhiteSpace(lockedKey))
+        {
+            return false;
+        }
+        var now = nowOverrideUtc ?? DateTimeOffset.UtcNow;
+        var key = lockedKey.Trim();
+        var restored = false;
+        var subject = key;
+
+        await _tickLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (key.StartsWith("game:", StringComparison.OrdinalIgnoreCase))
+            {
+                var exe = key["game:".Length..].Trim();
+                subject = exe;
+                lock (_settingsGate)
+                {
+                    var next = SleepControlConfigStore.Clone(_settings);
+                    next.GameFilters ??= new GameFilterLists();
+                    var removedCount = next.GameFilters.IgnoreList.RemoveAll(e =>
+                        string.Equals(e.Trim(), exe, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(HeuristicBaselineTracker.AppKey(e), HeuristicBaselineTracker.AppKey(exe), StringComparison.OrdinalIgnoreCase));
+                    if (removedCount > 0)
+                    {
+                        _settings = next;
+                        _configStore.Save(next, now);
+                        restored = true;
+                    }
+                }
+                if (_baselineTracker.RestoreGameLearning(exe, now))
+                {
+                    restored = true;
+                    _configStore.SaveHeuristicBaseline(_baselineTracker.State, now);
+                    _lastBaselinePersistUtc = now;
+                }
+            }
+            else if (key.StartsWith("always-allow:", StringComparison.OrdinalIgnoreCase))
+            {
+                var canonKey = key["always-allow:".Length..].Trim();
+                subject = canonKey.Contains(':') ? canonKey[(canonKey.IndexOf(':') + 1)..] : canonKey;
+                if (_heuristicEvaluator.RemoveAlwaysAllowedKey(canonKey, subject))
+                {
+                    _configStore.SaveHeuristicMitigations(_heuristicEvaluator.Mitigations, now);
+                    restored = true;
+                }
+                // Also clear any matching SQLite Allowed status
+                var entity = _store.GetEntityByCanonicalKey(canonKey, includeInstances: false);
+                if (entity is not null && entity.Status == EntityStatus.Allowed)
+                {
+                    entity.Status = EntityStatus.Unblocked;
+                    entity.IsManaged = false;
+                    _store.UpsertEntity(entity);
+                    restored = true;
+                }
+                // Also clear matching undone wakelock posterior flags
+                foreach (var (pk, wp) in _baselineTracker.State.WakelockPosteriors)
+                {
+                    if (wp is not null && wp.AutoIgnoreSuppressedByUndo
+                        && (string.Equals(wp.CallerKey, canonKey, StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(wp.CallerName, subject, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        wp.AutoIgnoreSuppressedByUndo = false;
+                        wp.LastUpdatedUtc = now;
+                        restored = true;
+                    }
+                }
+                if (restored)
+                {
+                    _configStore.SaveHeuristicBaseline(_baselineTracker.State, now);
+                    _lastBaselinePersistUtc = now;
+                }
+            }
+            else
+            {
+                var (bRestored, bSubject, canonWakelockKey) = _baselineTracker.RestoreLockedItemInBaseline(key, now);
+                if (bRestored)
+                {
+                    restored = true;
+                    if (!string.IsNullOrWhiteSpace(bSubject))
+                    {
+                        subject = bSubject;
+                    }
+                    _configStore.SaveHeuristicBaseline(_baselineTracker.State, now);
+                    _lastBaselinePersistUtc = now;
+                    if (!string.IsNullOrWhiteSpace(canonWakelockKey))
+                    {
+                        if (_heuristicEvaluator.RemoveAlwaysAllowedKey(canonWakelockKey, bSubject))
+                        {
+                            _configStore.SaveHeuristicMitigations(_heuristicEvaluator.Mitigations, now);
+                        }
+                        var entity = _store.GetEntityByCanonicalKey(canonWakelockKey, includeInstances: false);
+                        if (entity is not null && entity.Status == EntityStatus.Allowed)
+                        {
+                            entity.Status = EntityStatus.Unblocked;
+                            entity.IsManaged = false;
+                            _store.UpsertEntity(entity);
+                        }
+                    }
+                }
+            }
+        }
+        finally
+        {
+            _tickLock.Release();
+        }
+
+        if (!restored)
+        {
+            return false;
+        }
+
+        _onMitigationsChanged?.Invoke();
+        AppendLogWithKey(
+            ChangeActionType.HeuristicAdapted,
+            settingKey: $"restored:{key}",
+            target: $"Restored {subject}",
+            prev: "Locked / Ignored",
+            next: "Restored",
+            err: "Learning resumed for this item.",
+            initiator: ChangeInitiator.User,
+            nowUtc: now);
+        return true;
+    }
+
+    /// <summary>
+    /// Synchronizes an updated Game Ignore List from General into baseline game suppression
+    /// and append-only Change Log entries.
+    /// </summary>
+    public void SyncGameIgnoreList(IReadOnlyList<string> allowlist, IReadOnlyList<string> ignoreList, DateTimeOffset? nowOverrideUtc = null)
+    {
+        var now = nowOverrideUtc ?? DateTimeOffset.UtcNow;
+        var normAllow = GameDetectionClassifier.NormalizeFilterEntries(allowlist);
+        var normIgnore = GameDetectionClassifier.NormalizeFilterEntries(ignoreList);
+        List<string> added;
+        List<string> removed;
+
+        lock (_settingsGate)
+        {
+            var prevIgnore = _settings.GameFilters?.IgnoreList ?? [];
+            var prevSet = new HashSet<string>(prevIgnore, StringComparer.OrdinalIgnoreCase);
+            var nextSet = new HashSet<string>(normIgnore, StringComparer.OrdinalIgnoreCase);
+            added = normIgnore.Where(x => !prevSet.Contains(x)).ToList();
+            removed = prevIgnore.Where(x => !nextSet.Contains(x)).ToList();
+
+            var next = SleepControlConfigStore.Clone(_settings);
+            next.GameFilters ??= new GameFilterLists();
+            next.GameFilters.Allowlist = normAllow;
+            next.GameFilters.IgnoreList = normIgnore;
+            _settings = next;
+            _configStore.Save(next, now);
+        }
+
+        var baselineChanged = false;
+        foreach (var exe in added)
+        {
+            _baselineTracker.SuppressGameLearning(exe, now);
+            baselineChanged = true;
+            AppendLogWithKey(
+                ChangeActionType.HeuristicAdapted,
+                settingKey: $"rev:{HeuristicBaselineTracker.BuildLockedGameKey(exe)}",
+                target: $"Ignored recognized game ({exe})",
+                prev: "Allowed",
+                next: "Ignored",
+                initiator: ChangeInitiator.User,
+                nowUtc: now);
+        }
+        foreach (var exe in removed)
+        {
+            if (_baselineTracker.RestoreGameLearning(exe, now))
+            {
+                baselineChanged = true;
+            }
+            AppendLogWithKey(
+                ChangeActionType.HeuristicAdapted,
+                settingKey: $"restored:{HeuristicBaselineTracker.BuildLockedGameKey(exe)}",
+                target: $"Restored {exe}",
+                prev: "Ignored game",
+                next: "Restored",
+                err: "Removed from General Game Ignore List.",
+                initiator: ChangeInitiator.User,
+                nowUtc: now);
+        }
+        if (baselineChanged)
+        {
+            _configStore.SaveHeuristicBaseline(_baselineTracker.State, now);
+            _lastBaselinePersistUtc = now;
+        }
+    }
+
+    public int ClearDecisionLogs() => _decisionLog?.ClearAllLogs() ?? 0;
+
+    /// <summary>Reverts all active temporary Heuristic mitigations (used by Reset Learning and Factory Reset).</summary>
+    public async Task<int> RevertAllActiveMitigationsAsync(DateTimeOffset? nowOverrideUtc = null)
+    {
+        var now = nowOverrideUtc ?? DateTimeOffset.UtcNow;
+        var list = _heuristicEvaluator.Mitigations.ActiveMitigations.ToList();
+        var reverted = 0;
+        foreach (var m in list)
+        {
+            if (m.Kind.IsSystemChange())
+            {
+                await RevertSystemMitigationAsync(m).ConfigureAwait(false);
+            }
+            _heuristicEvaluator.Mitigations.ActiveMitigations.Remove(m);
+            reverted++;
+        }
+        _heuristicEvaluator.Mitigations.WakelockHistory.Clear();
+        _configStore.SaveHeuristicMitigations(_heuristicEvaluator.Mitigations, now);
+        if (reverted > 0)
+        {
+            _onMitigationsChanged?.Invoke();
+        }
+        return reverted;
+    }
+
+    /// <summary>
+    /// Full Reset Learning: erases learned baselines, 24h×7d routines, wakelock trust, and learned overrides,
+    /// while keeping app settings, manual game lists, persistent OS overrides, and history intact.
+    /// </summary>
+    public async Task ResetLearningAsync(DateTimeOffset? nowOverrideUtc = null)
+    {
+        var now = nowOverrideUtc ?? DateTimeOffset.UtcNow;
+        await _tickLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await RevertAllActiveMitigationsAsync(now).ConfigureAwait(false);
+            _heuristicEvaluator.Mitigations.AlwaysAllowedKeys.Clear();
+            _configStore.SaveHeuristicMitigations(_heuristicEvaluator.Mitigations, now);
+
+            _baselineTracker.Reset(now);
+            _baselineTracker.State.Archetype = EffectiveArchetype;
+            if (!string.IsNullOrWhiteSpace(_currentHardwareHash))
+            {
+                _baselineTracker.State.HardwareCapabilityHash = _currentHardwareHash;
+            }
+            var scratchSettings = SleepControlConfigStore.Clone(Settings);
+            MachineArchetypeSeeder.ApplyDefaults(scratchSettings, _baselineTracker.State, EffectiveArchetype);
+            _configStore.SaveHeuristicBaseline(_baselineTracker.State, now);
+            _lastBaselinePersistUtc = now;
+        }
+        finally
+        {
+            _tickLock.Release();
+        }
+
+        AppendLog(
+            ChangeActionType.HeuristicAdapted,
+            target: "Reset Learning",
+            prev: "Learned baselines, routines & wakelock trust",
+            next: "Hardware-scaled cold-start priors",
+            cmd: null,
+            exitCode: null,
+            succeeded: true,
+            err: "App settings, manual game lists, persistent OS overrides, and history were preserved.",
+            initiator: ChangeInitiator.User,
+            nowUtc: now);
+    }
+
+    /// <summary>Re-initializes coordinator state to fresh just-installed defaults after SQLite/profile/log wipe.</summary>
+    public async Task ResetToFactoryDefaultsAsync(DateTimeOffset? nowOverrideUtc = null)
+    {
+        var now = nowOverrideUtc ?? DateTimeOffset.UtcNow;
+        await _tickLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            _heuristicEvaluator.Mitigations.ActiveMitigations.Clear();
+            _heuristicEvaluator.Mitigations.GhostWakeIncidents.Clear();
+            _heuristicEvaluator.Mitigations.AlwaysAllowedKeys.Clear();
+            _heuristicEvaluator.Mitigations.WakelockHistory.Clear();
+            _heuristicEvaluator.Reset(now);
+
+            _baselineTracker.Reset(now);
+            var freshSettings = new SleepControlSettings();
+            var detected = _hardwareProfile is not null
+                ? MachineArchetypeDetector.Detect(_hardwareProfile)
+                : MachineArchetype.DesktopGamingWorkstation;
+            freshSettings.DetectedArchetype = detected;
+            freshSettings.ArchetypeOverride = MachineArchetype.Auto;
+            MachineArchetypeSeeder.ApplyDefaults(freshSettings, _baselineTracker.State, detected);
+            if (!string.IsNullOrWhiteSpace(_currentHardwareHash))
+            {
+                _baselineTracker.State.HardwareCapabilityHash = _currentHardwareHash;
+            }
+
+            lock (_settingsGate)
+            {
+                _settings = freshSettings;
+                _configStore.Save(freshSettings, now);
+            }
+            _configStore.SaveHeuristicBaseline(_baselineTracker.State, now);
+            _configStore.SaveHeuristicMitigations(_heuristicEvaluator.Mitigations, now);
+            _lastBaselinePersistUtc = now;
+            _lastAppPruneUtc = now;
+            _appliedHoldSignature = null;
+        }
+        finally
+        {
+            _tickLock.Release();
+        }
+        _onMitigationsChanged?.Invoke();
+        _onChangeLogMutated?.Invoke();
     }
 
     public void ResetHeuristicBaseline(DateTimeOffset? nowOverrideUtc = null)
@@ -839,15 +1324,14 @@ public sealed class SleepControlCoordinator : IDisposable
                 }
             }
 
-            AppendLog(
+            AppendLogWithKey(
                 ChangeActionType.HeuristicMitigationReverted,
+                settingKey: !string.IsNullOrWhiteSpace(r.CanonicalKey)
+                    ? $"rev:{HeuristicBaselineTracker.BuildAlwaysAllowKey(r.CanonicalKey)}"
+                    : null,
                 target: $"Always Allow enabled for {r.TargetName}",
                 prev: r.Kind.ToString(),
                 next: "AlwaysAllowed",
-                cmd: cmdRes?.CommandText,
-                exitCode: cmdRes?.ExitCode,
-                succeeded: cmdRes?.Succeeded ?? true,
-                err: cmdRes?.ErrorMessage,
                 initiator: ChangeInitiator.User,
                 nowUtc: now);
         }

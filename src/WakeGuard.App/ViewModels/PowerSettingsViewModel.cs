@@ -22,9 +22,9 @@ public sealed class PowerPlanRowViewModel
     public string SleepTimeoutText => FormatTimeout(Plan.SleepTimeoutAcSec);
     public string HibernateTimeoutText => FormatTimeout(Plan.HibernateTimeoutAcSec);
 
-    public string AwayModeAcText => FormatBinaryPolicy(Plan.AwayModeAc, "Disabled (0)", "Allowed (1)");
-    public string AwayModeDcText => FormatBinaryPolicy(Plan.AwayModeDc, "Disabled (0)", "Allowed (1)");
-    public string RtcWakeAcText => FormatBinaryPolicy(Plan.RtcWakeAc, "Disabled (0)", "Enabled (1)");
+    public string AwayModeAcText => FormatBinaryPolicy(Plan.AwayModeAc, "Disabled", "Allowed");
+    public string AwayModeDcText => FormatBinaryPolicy(Plan.AwayModeDc, "Disabled", "Allowed");
+    public string RtcWakeAcText => FormatBinaryPolicy(Plan.RtcWakeAc, "Disabled", "Enabled");
 
     public required string OriginalSummary { get; init; }
     public required bool IsDrifted { get; init; }
@@ -42,9 +42,9 @@ public sealed class PowerPlanRowViewModel
         $"Display Off AC: {DisplayTimeoutText} ({Plan.DisplayTimeoutAcSec?.ToString() ?? "?"} s)\r\n" +
         $"Sleep AC:       {SleepTimeoutText} ({Plan.SleepTimeoutAcSec?.ToString() ?? "?"} s)\r\n" +
         $"Hibernate AC:   {HibernateTimeoutText} ({Plan.HibernateTimeoutAcSec?.ToString() ?? "?"} s)\r\n" +
-        $"Away Mode AC:   {AwayModeAcText} (GUID {PowerBroadcastConstants.GuidAwayModePolicy:D})\r\n" +
-        $"Away Mode DC:   {AwayModeDcText} (GUID {PowerBroadcastConstants.GuidAwayModePolicy:D})\r\n" +
-        $"Wake Timers AC: {RtcWakeAcText} (GUID {PowerBroadcastConstants.GuidRtcWake:D})\r\n" +
+        $"Away Mode AC:   {AwayModeAcText} ({Plan.AwayModeAc?.ToString() ?? "?"}) (GUID {PowerBroadcastConstants.GuidAwayModePolicy:D})\r\n" +
+        $"Away Mode DC:   {AwayModeDcText} ({Plan.AwayModeDc?.ToString() ?? "?"}) (GUID {PowerBroadcastConstants.GuidAwayModePolicy:D})\r\n" +
+        $"Wake Timers AC: {RtcWakeAcText} ({Plan.RtcWakeAc?.ToString() ?? "?"}) (GUID {PowerBroadcastConstants.GuidRtcWake:D})\r\n" +
         $"Originals:      {OriginalSummary}\r\n" +
         $"Apply Cmds:\r\n" +
         $"  {CommandBuilder.FormatForLog(CommandBuilder.BuildSetPowerSettingValue(Plan.PlanGuid, PowerBroadcastConstants.GuidSleepSubgroup, PowerBroadcastConstants.GuidAwayModePolicy, 0, true))}\r\n" +
@@ -153,7 +153,7 @@ public sealed class NicPropertyRowViewModel
     public string SettingKey => Property.SettingKey;
     public string CurrentValueText => string.IsNullOrWhiteSpace(Property.DisplayValue)
         ? Property.CurrentValue
-        : $"{Property.DisplayValue} ({Property.CurrentValue})";
+        : Property.DisplayValue;
     public string OriginalValueText => string.IsNullOrWhiteSpace(Property.StoredOriginalValue)
         ? "—"
         : Property.StoredOriginalValue!;
@@ -179,7 +179,7 @@ public sealed class NicPropertyRowViewModel
         $"Media Type:     {Property.MediaType}\r\n" +
         $"Adapter Status: {Property.AdapterStatus}\r\n" +
         $"Keyword:        {Property.RegistryKeyword} ({Property.PropertyDisplayName})\r\n" +
-        $"Current Value:  {CurrentValueText}\r\n" +
+        $"Current Value:  {(string.IsNullOrWhiteSpace(Property.DisplayValue) ? Property.CurrentValue : $"{Property.DisplayValue} ({Property.CurrentValue})")}\r\n" +
         $"Original Value: {OriginalValueText}\r\n" +
         $"Lock Status:    {(Property.IsLocked ? $"LOCKED — {Property.LockReason}" : "Modifiable")}\r\n" +
         $"Setting Key:    {Property.SettingKey}\r\n" +
@@ -510,11 +510,11 @@ public sealed partial class PowerSettingsViewModel : ObservableObject
 
         if (errors.Count > 0)
         {
-            _showFeedback($"Re-applied {applied} item(s) with {errors.Count} error(s): {errors[0]}", true);
+            _showFeedback($"Re-applied {DisplayFormatHelper.Pluralize(applied, "item")} with {DisplayFormatHelper.Pluralize(errors.Count, "error")}: {errors[0]}", true);
         }
         else
         {
-            _showFeedback($"Re-applied {applied} drifted policy setting(s) and refreshed active scheme.", false);
+            _showFeedback($"Re-applied {DisplayFormatHelper.Pluralize(applied, "drifted policy setting")} and refreshed active scheme.", false);
         }
     }
 
@@ -902,7 +902,7 @@ public sealed partial class PowerSettingsViewModel : ObservableObject
         }
         else
         {
-            _showFeedback($"Updated '{policyDisplayName}' across {PowerPlans.Count} power plan(s).", false);
+            _showFeedback($"Updated '{policyDisplayName}' across {DisplayFormatHelper.Pluralize(PowerPlans.Count, "power plan")}.", false);
         }
     }
 

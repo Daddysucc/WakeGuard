@@ -23,7 +23,8 @@ public enum ChartStateKind
     BackgroundWork,
     Idle,
     Blocked,
-    Awake
+    Awake,
+    ScreenOff
 }
 
 public sealed record ChartStateSpan(DateTimeOffset StartUtc, DateTimeOffset EndUtc, ChartStateKind Kind, string Description);
@@ -39,7 +40,8 @@ public sealed record AwakeHistoryData(
     double ReleaseThreshold,
     IReadOnlyList<ChartStateSpan> States,
     IReadOnlyList<ChartMarker> Markers,
-    IReadOnlyList<ChartStateSpan>? ScreenOff = null);
+    IReadOnlyList<ChartStateSpan>? ScreenOff = null,
+    IReadOnlyList<ChartStateSpan>? RibbonStates = null);
 
 /// <summary>
 /// The dashboard's "last hours" chart, drawn in Afterglow's style: a glowing line with a soft fill for the
@@ -52,13 +54,11 @@ public sealed class AwakeHistoryChart : Control
     public static readonly StyledProperty<AwakeHistoryData?> DataProperty =
         AvaloniaProperty.Register<AwakeHistoryChart, AwakeHistoryData?>(nameof(Data));
 
-    private const double GuideLabelHeight = 30;
-    private const double AxisHeight = 22;
-    private const double StripHeight = 22;
-    private const double StripGap = 6;
-    private const double ScreenLaneHeight = 12;
-    private const double ScreenLaneGap = 4;
-    private const double SidePadding = 8;
+    private const double GuideLabelHeight = 26;
+    private const double AxisHeight = 18;
+    private const double RibbonHeight = 9;
+    private const double LeftPadding = 8;
+    private const double RightPadding = 16;
     private static readonly TimeSpan MaxGap = TimeSpan.FromMinutes(3);
 
     private double? _hoverX;
@@ -75,7 +75,10 @@ public sealed class AwakeHistoryChart : Control
         var span = data.EndUtc - data.StartUtc;
         var bucket = TimeSpan.FromSeconds(span.TotalSeconds / Math.Max(40, plotWidth / 2));
         var sigma = ChartSmoothing.SigmaFor(span);
-        var runs = SplitRuns(data.Points).Where(r => r.Count > 0).Select(r => ChartSmoothing.Smooth(r, bucket, sigma)).ToList();
+        var runs = BuildPlottedRuns(data)
+            .Where(r => r.Count > 0)
+            .Select(r => ChartSmoothing.Smooth(r, bucket, sigma))
+            .ToList();
         _smoothed = (data, plotWidth, runs);
         return runs;
     }
@@ -124,13 +127,12 @@ public sealed class AwakeHistoryChart : Control
         // Hit-testing needs a background
         ctx.FillRectangle(Brushes.Transparent, new Rect(0, 0, w, h));
 
-        var left = SidePadding;
-        var right = w - SidePadding;
+        var left = LeftPadding;
+        var right = w - RightPadding;
         var plotTop = GuideLabelHeight;
-        var stripTop = h - StripHeight;
-        var laneTop = stripTop - ScreenLaneGap - ScreenLaneHeight;
-        var axisTop = laneTop - StripGap - AxisHeight;
-        var plotBottom = axisTop - 4;
+        var axisTop = h - AxisHeight;
+        var ribbonTop = axisTop - 3 - RibbonHeight;
+        var plotBottom = ribbonTop;
         var span = (data.EndUtc - data.StartUtc).TotalSeconds;
 
         double X(DateTimeOffset t) => left + (right - left) * Math.Clamp((t - data.StartUtc).TotalSeconds / span, 0, 1);
@@ -143,7 +145,6 @@ public sealed class AwakeHistoryChart : Control
 
         var accent = Color("AccentColor", Avalonia.Media.Color.FromRgb(0x7A, 0x9C, 0xF0));
         var warn = BrushColor("StatusWarnBrush", Avalonia.Media.Color.FromRgb(0xE0, 0xA0, 0x50));
-        var ok = BrushColor("StatusOkBrush", Avalonia.Media.Color.FromRgb(0x6C, 0xC0, 0x8C));
         var bad = BrushColor("StatusBadBrush", Avalonia.Media.Color.FromRgb(0xE0, 0x6A, 0x6A));
         var night = IsLight ? Avalonia.Media.Color.FromRgb(0x5B, 0x6C, 0xB8) : Avalonia.Media.Color.FromRgb(0x6F, 0x82, 0xD8);
         var label = Brush("ChartLabelBrush", Brushes.Gray);
@@ -153,112 +154,62 @@ public sealed class AwakeHistoryChart : Control
         var textPrimary = Brush("TextPrimaryBrush", Brushes.White);
         var textMuted = Brush("TextMutedBrush", Brushes.Gray);
 
-        // Asleep / powered-off spans tint the plot behind everything, like Afterglow's night shading
+        // Visually quiet asleep / powered-off spans (~6–8% opacity recessed band + subtle bottom hairline)
         foreach (var s in data.States.Where(s => s.Kind is ChartStateKind.Asleep or ChartStateKind.PoweredOff))
         {
             var x0 = X(s.StartUtc);
             var x1 = X(s.EndUtc);
             if (x1 - x0 < 0.5) continue;
-            var (tint, top, bottom) = s.Kind == ChartStateKind.Asleep
-                ? (night, (byte)70, (byte)18)
-                : (Avalonia.Media.Color.FromRgb(0x80, 0x80, 0x80), (byte)34, (byte)8);
-            ctx.FillRectangle(VerticalFade(tint, top, bottom, plotTop, plotBottom), new Rect(x0, plotTop, x1 - x0, plotBottom - plotTop));
+            var (tint, topAlpha, bottomAlpha) = s.Kind == ChartStateKind.Asleep
+                ? (night, (byte)14, (byte)20)
+                : (Avalonia.Media.Color.FromRgb(0x80, 0x80, 0x80), (byte)14, (byte)18);
+            ctx.FillRectangle(VerticalFade(tint, topAlpha, bottomAlpha, plotTop, plotBottom), new Rect(x0, plotTop, x1 - x0, plotBottom - plotTop));
+            ctx.DrawLine(new Pen(new ImmutableSolidColorBrush(tint, 0.30), 1.5), new Point(x0, plotBottom - 0.75), new Point(x1, plotBottom - 0.75));
         }
 
-        // Axis and ticks
+        // Baseline hairline separating plot from docked ribbon
         ctx.DrawLine(new Pen(axis, 1), new Point(left, plotBottom + 0.5), new Point(right, plotBottom + 0.5));
-        var (tickEvery, labelEvery) = span > 12 * 3600
-            ? (TimeSpan.FromHours(1), TimeSpan.FromHours(6))
-            : span > 4 * 3600 ? (TimeSpan.FromMinutes(30), TimeSpan.FromHours(1)) : (TimeSpan.FromMinutes(15), TimeSpan.FromMinutes(30));
-        var localStart = data.StartUtc.ToLocalTime();
-        var first = new DateTimeOffset(localStart.Year, localStart.Month, localStart.Day, localStart.Hour, 0, 0, localStart.Offset);
-        for (var t = first; t <= data.EndUtc; t += tickEvery)
+
+        // Single plain-English threshold line anchored on the left (never collides with live dot on the right)
+        if (data.HoldThreshold > 0)
         {
-            if (t < data.StartUtc) continue;
-            var x = Math.Round(X(t)) + 0.5;
-            var isLabel = (t.ToLocalTime().TimeOfDay.Ticks % labelEvery.Ticks) == 0;
-            ctx.DrawLine(new Pen(tick, 1), new Point(x, plotBottom), new Point(x, plotBottom + (isLabel ? 6 : 3)));
-            if (isLabel)
-            {
-                var ft = Text(t.ToLocalTime().ToString("HH:mm", CultureInfo.InvariantCulture), 11.5, label);
-                var lx = Math.Clamp(x - ft.Width / 2, 0, w - ft.Width);
-                ctx.DrawText(ft, new Point(lx, axisTop + 6));
-            }
+            var yy = Math.Round(Y(data.HoldThreshold)) + 0.5;
+            ctx.DrawLine(new Pen(new ImmutableSolidColorBrush(warn, 0.58), 1, new DashStyle([5, 4], 0)), new Point(left, yy), new Point(right, yy));
+            var ft = Text("Keeps awake", 10.5, new ImmutableSolidColorBrush(warn, 0.90));
+            ctx.DrawText(ft, new Point(left + 4, Math.Max(plotTop, yy - ft.Height - 2)));
         }
 
-        // Horizontal reference lines: clean [0.00, 1.00] linear scale for normalized scores, or compressed log band for legacy > 1.0 scores.
-        var isNormalized = ChartScoreScale.IsNormalizedScale(data.HoldThreshold, peakScore);
-        var faint = new Pen(new ImmutableSolidColorBrush(BrushColor("ChartGuideBrush", Colors.Gray), 0.35), 1, new DashStyle([1, 4], 0));
-        if (isNormalized)
-        {
-            foreach (var gridScore in ChartScoreScale.NormalizedGridLines)
-            {
-                if (Math.Abs(gridScore - data.HoldThreshold) < 0.06 || Math.Abs(gridScore - data.ReleaseThreshold) < 0.06)
-                {
-                    continue;
-                }
-                var gy = Math.Round(Y(gridScore)) + 0.5;
-                ctx.DrawLine(faint, new Point(left, gy), new Point(right, gy));
-                var gl = Text(gridScore.ToString("0.00", CultureInfo.InvariantCulture), 10, textMuted);
-                ctx.DrawText(gl, new Point(left + 2, gy - gl.Height));
-            }
-        }
-        else
-        {
-            var knee = ChartScoreScale.Knee(data.HoldThreshold);
-            foreach (var gridScore in ChartScoreScale.GridLines)
-            {
-                if (gridScore <= knee * 1.15) continue;
-                var gy = Math.Round(Y(gridScore)) + 0.5;
-                ctx.DrawLine(faint, new Point(left, gy), new Point(right, gy));
-                var gl = Text(gridScore.ToString("0.0", CultureInfo.InvariantCulture), 10, textMuted);
-                ctx.DrawText(gl, new Point(left + 2, gy - gl.Height));
-            }
-        }
-
-        // Thresholds
-        DrawThreshold(ctx, data.HoldThreshold, "Holds awake above", warn, Y, left, right);
-        DrawThreshold(ctx, data.ReleaseThreshold, "Sleep allowed below", ok, Y, left, right);
-
-        // Sleep / wake guides with labels above the plot (skipping labels that would collide)
+        // Subtle sleep / wake hairlines with non-overlapping labels above the plot
+        var subtleGuidePen = new Pen(new ImmutableSolidColorBrush(BrushColor("ChartGuideBrush", Colors.Gray), 0.28), 1, new DashStyle([2, 4], 0));
         var lastLabelRight = double.NegativeInfinity;
+        string? lastLabelTitle = null;
         foreach (var m in data.Markers.OrderBy(m => m.TimeUtc))
         {
             var x = Math.Round(X(m.TimeUtc)) + 0.5;
-            ctx.DrawLine(new Pen(guide, 1, new DashStyle([3, 3], 0)), new Point(x, plotTop - 2), new Point(x, plotBottom));
-            var title = Text(m.Title, 11.5, label);
-            var time = Text(m.TimeUtc.ToLocalTime().ToString("HH:mm", CultureInfo.InvariantCulture), 11, textMuted);
+            ctx.DrawLine(subtleGuidePen, new Point(x, plotTop - 2), new Point(x, plotBottom));
+            // Suppress consecutive identical titles if anything slips through
+            if (string.Equals(lastLabelTitle, m.Title, StringComparison.Ordinal))
+            {
+                continue;
+            }
+            var title = Text(m.Title, 11, label);
+            var time = Text(m.TimeUtc.ToLocalTime().ToString("HH:mm", CultureInfo.InvariantCulture), 10.5, textMuted);
             var bw = Math.Max(title.Width, time.Width);
-            var bx = Math.Clamp(x - bw / 2, 0, w - bw);
-            if (bx < lastLabelRight + 6) continue;
+            var bx = Math.Clamp(x - bw / 2, 2, Math.Max(2, w - bw - 4));
+            if (bx < lastLabelRight + 8) continue;
             ctx.DrawText(title, new Point(bx + (bw - title.Width) / 2, 0));
-            ctx.DrawText(time, new Point(bx + (bw - time.Width) / 2, 14));
+            ctx.DrawText(time, new Point(bx + (bw - time.Width) / 2, 12));
             lastLabelRight = bx + bw;
+            lastLabelTitle = m.Title;
         }
 
-        // Score: a faint band for the range the raw score covered, then the smoothed trend as a soft fill, glow and
-        // line; gaps where there is no data, and never smoothed across a sleep
+        // Single smooth area curve (no jagged double silhouette), with calm baseline across quiet/screen-off awake spans
         foreach (var run in smoothed)
         {
             var pts = run.Select(p => new Point(X(p.TimeUtc), Y(p.Score))).ToList();
-            var highs = run.Select(p => new Point(X(p.TimeUtc), Y(p.High))).ToList();
-            var lows = run.Select(p => new Point(X(p.TimeUtc), Y(p.Low))).ToList();
             if (pts.Count == 1)
             {
                 pts.Add(new Point(pts[0].X + 1, pts[0].Y));
-                highs.Add(new Point(highs[0].X + 1, highs[0].Y));
-                lows.Add(new Point(lows[0].X + 1, lows[0].Y));
-            }
-
-            var band = new StreamGeometry();
-            using (var g = band.Open())
-            {
-                g.BeginFigure(highs[0], true);
-                Curve(g, highs);
-                g.LineTo(lows[^1]);
-                lows.Reverse();
-                Curve(g, lows);
-                g.EndFigure(true);
             }
 
             var line = new StreamGeometry();
@@ -279,55 +230,69 @@ public sealed class AwakeHistoryChart : Control
                 g.EndFigure(true);
             }
 
-            ctx.DrawGeometry(new ImmutableSolidColorBrush(accent, IsLight ? 0.10 : 0.13), null, band);
-            ctx.DrawGeometry(VerticalFade(accent, 80, 0, plotTop, plotBottom), null, fill);
-            ctx.DrawGeometry(null, new Pen(new ImmutableSolidColorBrush(accent, 0.22), 6, lineCap: PenLineCap.Round, lineJoin: PenLineJoin.Round), line);
+            ctx.DrawGeometry(VerticalFade(accent, 68, 0, plotTop, plotBottom), null, fill);
+            ctx.DrawGeometry(null, new Pen(new ImmutableSolidColorBrush(accent, 0.18), 5, lineCap: PenLineCap.Round, lineJoin: PenLineJoin.Round), line);
             ctx.DrawGeometry(null, new Pen(new ImmutableSolidColorBrush(accent), 2, lineCap: PenLineCap.Round, lineJoin: PenLineJoin.Round), line);
         }
 
-        // "Now" dot at the live end of the line, with a glow (as Afterglow marks the current time)
+        // "Now" dot at the live end of the line, with soft glow and right-edge breathing room
         if (data.Points.Count > 0 && data.EndUtc - data.Points[^1].TimeUtc <= MaxGap && smoothed.Count > 0)
         {
             var last = smoothed[^1][^1];
             var c = new Point(X(last.TimeUtc), Y(last.Score));
-            ctx.DrawEllipse(new ImmutableSolidColorBrush(accent, 0.18), null, c, 11, 11);
-            ctx.DrawEllipse(new ImmutableSolidColorBrush(accent, 0.35), null, c, 7, 7);
-            ctx.DrawEllipse(new ImmutableSolidColorBrush(IsLight ? accent : Colors.White), null, c, 4, 4);
+            ctx.DrawEllipse(new ImmutableSolidColorBrush(accent, 0.18), null, c, 10, 10);
+            ctx.DrawEllipse(new ImmutableSolidColorBrush(accent, 0.34), null, c, 6.5, 6.5);
+            ctx.DrawEllipse(new ImmutableSolidColorBrush(IsLight ? accent : Colors.White), null, c, 3.5, 3.5);
         }
-        else if (data.Points.Count == 0)
+        else if (data.Points.Count == 0 && smoothed.Count == 0)
         {
             var msg = Text("No heuristic score recorded in this window. The line appears while Heuristic mode runs.", 12, textMuted);
             ctx.DrawText(msg, new Point((w - msg.Width) / 2, (plotTop + plotBottom) / 2 - msg.Height / 2));
         }
 
-        // Screen lane: a slim row above the strip marking when the display was off (sleep implies it)
-        foreach (var s in data.ScreenOff ?? [])
+        // Sleek 9px segmented state ribbon docked flush against the bottom of the plot
+        var ribbonRect = new Rect(left, ribbonTop, Math.Max(1, right - left), RibbonHeight);
+        ctx.DrawRectangle(new ImmutableSolidColorBrush(night, IsLight ? 0.08 : 0.12), null, ribbonRect, 3, 3);
+        var ribbonSegments = data.RibbonStates ?? data.States;
+        var screenOffBrush = BuildScreenOffStripeBrush(night, IsLight);
+        foreach (var s in ribbonSegments)
         {
             var x0 = X(s.StartUtc);
             var x1 = X(s.EndUtc);
-            if (x1 - x0 < 1) continue;
-            var rect = new Rect(x0 + 1, laneTop, Math.Max(1, x1 - x0 - 2), ScreenLaneHeight);
-            ctx.DrawRectangle(new ImmutableSolidColorBrush(night, IsLight ? 0.22 : 0.30), null, rect, 3, 3);
-            var caption = Text("Screen off", 10, new ImmutableSolidColorBrush(night));
-            if (caption.Width + 10 < rect.Width)
+            var segW = x1 - x0;
+            if (segW < 0.75) continue;
+            var rx = x0 + (segW > 3 ? 0.5 : 0);
+            var rw = Math.Max(0.75, segW - (segW > 3 ? 1.0 : 0));
+            var segRect = new Rect(rx, ribbonTop, rw, RibbonHeight);
+            if (s.Kind == ChartStateKind.ScreenOff)
             {
-                ctx.DrawText(caption, new Point(rect.X + (rect.Width - caption.Width) / 2, rect.Y + (rect.Height - caption.Height) / 2));
+                ctx.DrawRectangle(screenOffBrush, null, segRect, 2, 2);
+            }
+            else
+            {
+                var (col, alpha) = RibbonFill(s.Kind, accent, warn, bad, night);
+                ctx.DrawRectangle(new ImmutableSolidColorBrush(col, alpha), null, segRect, segW > 4 ? 2 : 0, segW > 4 ? 2 : 0);
             }
         }
 
-        // State strip
-        foreach (var s in data.States)
+        // Time ticks and labels placed cleanly underneath the ribbon
+        var (tickEvery, labelEvery) = span > 12 * 3600
+            ? (TimeSpan.FromHours(1), TimeSpan.FromHours(6))
+            : span > 4 * 3600 ? (TimeSpan.FromMinutes(30), TimeSpan.FromHours(1)) : (TimeSpan.FromMinutes(15), TimeSpan.FromMinutes(30));
+        var localStart = data.StartUtc.ToLocalTime();
+        var first = new DateTimeOffset(localStart.Year, localStart.Month, localStart.Day, localStart.Hour, 0, 0, localStart.Offset);
+        var ribbonBottom = ribbonTop + RibbonHeight;
+        for (var t = first; t <= data.EndUtc; t += tickEvery)
         {
-            var x0 = X(s.StartUtc);
-            var x1 = X(s.EndUtc);
-            if (x1 - x0 < 1) continue;
-            var col = StateColor(s.Kind, accent, warn, bad, night);
-            var rect = new Rect(x0 + 1, stripTop, Math.Max(1, x1 - x0 - 2), StripHeight);
-            ctx.DrawRectangle(new ImmutableSolidColorBrush(col, IsLight ? 0.16 : 0.22), new Pen(new ImmutableSolidColorBrush(col, 0.55), 1), rect, 5, 5);
-            var name = Text(StateName(s.Kind), 11.5, new ImmutableSolidColorBrush(col));
-            if (name.Width + 12 < rect.Width)
+            if (t < data.StartUtc) continue;
+            var x = Math.Round(X(t)) + 0.5;
+            var isLabel = (t.ToLocalTime().TimeOfDay.Ticks % labelEvery.Ticks) == 0;
+            ctx.DrawLine(new Pen(tick, 1), new Point(x, ribbonBottom), new Point(x, ribbonBottom + (isLabel ? 4 : 2)));
+            if (isLabel)
             {
-                ctx.DrawText(name, new Point(rect.X + (rect.Width - name.Width) / 2, rect.Y + (rect.Height - name.Height) / 2));
+                var ft = Text(t.ToLocalTime().ToString("HH:mm", CultureInfo.InvariantCulture), 11, label);
+                var lx = Math.Clamp(x - ft.Width / 2, 0, Math.Max(0, w - ft.Width));
+                ctx.DrawText(ft, new Point(lx, axisTop + 2));
             }
         }
 
@@ -335,7 +300,7 @@ public sealed class AwakeHistoryChart : Control
         if (_hoverX is { } hx && hx >= left && hx <= right)
         {
             var t = T(hx);
-            ctx.DrawLine(new Pen(Brush("TextDimBrush", Brushes.Gray), 1), new Point(Math.Round(hx) + 0.5, plotTop), new Point(Math.Round(hx) + 0.5, stripTop + StripHeight));
+            ctx.DrawLine(new Pen(Brush("TextDimBrush", Brushes.Gray), 1), new Point(Math.Round(hx) + 0.5, plotTop), new Point(Math.Round(hx) + 0.5, ribbonBottom));
 
             var lines = new List<(string Text, IBrush Brush, double Size)>
             {
@@ -369,7 +334,7 @@ public sealed class AwakeHistoryChart : Control
                 lines.Add(("Screen was off", textMuted, 11.5));
             }
 
-            var marker = data.Markers.FirstOrDefault(m => Math.Abs(X(m.TimeUtc) - hx) <= 4);
+            var marker = data.Markers.FirstOrDefault(m => Math.Abs(X(m.TimeUtc) - hx) <= 5);
             if (marker is not null)
             {
                 lines.Add(($"{marker.Title}: {marker.Detail}", textMuted, 11.5));
@@ -379,13 +344,131 @@ public sealed class AwakeHistoryChart : Control
         }
     }
 
-    private void DrawThreshold(DrawingContext ctx, double value, string caption, Color color, Func<double, double> y, double left, double right)
+    private (Color Color, double Alpha) RibbonFill(ChartStateKind kind, Color accent, Color warn, Color bad, Color night) => kind switch
     {
-        if (value <= 0) return;
-        var yy = Math.Round(y(value)) + 0.5;
-        ctx.DrawLine(new Pen(new ImmutableSolidColorBrush(color, 0.75), 1, new DashStyle([5, 4], 0)), new Point(left, yy), new Point(right, yy));
-        var ft = Text($"{caption} {value:0.00}", 11, new ImmutableSolidColorBrush(color));
-        ctx.DrawText(ft, new Point(right - ft.Width - 2, yy - ft.Height - 1));
+        ChartStateKind.YouActive => (accent, IsLight ? 0.65 : 0.72),
+        ChartStateKind.Gaming => (IsLight ? Avalonia.Media.Color.FromRgb(0x8A, 0x5C, 0xD0) : Avalonia.Media.Color.FromRgb(0xB4, 0x8C, 0xF0), 0.72),
+        ChartStateKind.BackgroundWork => (warn, 0.58),
+        ChartStateKind.Blocked => (bad, 0.65),
+        ChartStateKind.Asleep => (night, IsLight ? 0.22 : 0.24),
+        ChartStateKind.PoweredOff => (Avalonia.Media.Color.FromRgb(0x6E, 0x76, 0x81), 0.30),
+        _ => (Avalonia.Media.Color.FromRgb(0x8B, 0x94, 0x9E), IsLight ? 0.32 : 0.34)
+    };
+
+    private static IBrush BuildScreenOffStripeBrush(Color night, bool isLight)
+    {
+        var baseColor = isLight
+            ? Avalonia.Media.Color.FromArgb(46, night.R, night.G, night.B)
+            : Avalonia.Media.Color.FromArgb(58, night.R, night.G, night.B);
+        var stripeColor = isLight
+            ? Avalonia.Media.Color.FromArgb(108, night.R, night.G, night.B)
+            : Avalonia.Media.Color.FromArgb(128, night.R, night.G, night.B);
+        var group = new DrawingGroup();
+        group.Children.Add(new GeometryDrawing
+        {
+            Brush = new ImmutableSolidColorBrush(baseColor),
+            Geometry = new RectangleGeometry(new Rect(0, 0, 6, 6))
+        });
+        var pen = new Pen(new ImmutableSolidColorBrush(stripeColor), 1.4);
+        group.Children.Add(new GeometryDrawing { Pen = pen, Geometry = new LineGeometry(new Point(0, 6), new Point(6, 0)) });
+        group.Children.Add(new GeometryDrawing { Pen = pen, Geometry = new LineGeometry(new Point(-6, 6), new Point(6, -6)) });
+        group.Children.Add(new GeometryDrawing { Pen = pen, Geometry = new LineGeometry(new Point(0, 12), new Point(12, 0)) });
+        return new DrawingBrush(group)
+        {
+            TileMode = TileMode.Tile,
+            SourceRect = new RelativeRect(0, 0, 6, 6, RelativeUnit.Absolute),
+            DestinationRect = new RelativeRect(0, 0, 6, 6, RelativeUnit.Absolute)
+        };
+    }
+
+    private static List<List<ChartScorePoint>> BuildPlottedRuns(AwakeHistoryData data)
+    {
+        var hasHistoryOrActivity = data.Points.Count > 0 || data.States.Any(s => s.Kind is not ChartStateKind.Awake);
+        if (!hasHistoryOrActivity)
+        {
+            return [];
+        }
+
+        // Fill unlogged awake spans (e.g. quiet/screen-off stretches) with a calm near-zero baseline so there are no blank awake voids
+        var awakeSpans = data.States
+            .Where(s => s.Kind is not (ChartStateKind.Asleep or ChartStateKind.PoweredOff) && s.EndUtc > s.StartUtc)
+            .OrderBy(s => s.StartUtc)
+            .ToList();
+
+        if (awakeSpans.Count == 0)
+        {
+            return SplitRuns(data.Points);
+        }
+
+        var rawSorted = data.Points.OrderBy(p => p.TimeUtc).ToList();
+        var runs = new List<List<ChartScorePoint>>();
+        var pIdx = 0;
+        const double BaselineScore = 0.02;
+
+        foreach (var span in awakeSpans)
+        {
+            var run = new List<ChartScorePoint>();
+            while (pIdx < rawSorted.Count && rawSorted[pIdx].TimeUtc < span.StartUtc)
+            {
+                pIdx++;
+            }
+
+            var spanPoints = new List<ChartScorePoint>();
+            while (pIdx < rawSorted.Count && rawSorted[pIdx].TimeUtc <= span.EndUtc)
+            {
+                spanPoints.Add(rawSorted[pIdx]);
+                pIdx++;
+            }
+
+            // Merge consecutive awake spans when touching so the line stays continuous across state changes
+            if (runs.Count > 0 && runs[^1].Count > 0 && span.StartUtc - runs[^1][^1].TimeUtc <= TimeSpan.FromMinutes(2))
+            {
+                run = runs[^1];
+            }
+            else
+            {
+                runs.Add(run);
+            }
+
+            void AppendBaseline(DateTimeOffset from, DateTimeOffset to)
+            {
+                if (to <= from) return;
+                for (var t = from; t < to; t += TimeSpan.FromMinutes(2))
+                {
+                    if (run.Count == 0 || t > run[^1].TimeUtc)
+                        run.Add(new ChartScorePoint(t, BaselineScore, false, HeuristicPhase.DisplayDimmed, null));
+                }
+                if (run.Count == 0 || to > run[^1].TimeUtc)
+                {
+                    run.Add(new ChartScorePoint(to, BaselineScore, false, HeuristicPhase.DisplayDimmed, null));
+                }
+            }
+
+            var cursor = span.StartUtc;
+            foreach (var pt in spanPoints)
+            {
+                if (pt.TimeUtc - cursor > MaxGap)
+                {
+                    if (run.Count > 0 && cursor == span.StartUtc)
+                        AppendBaseline(cursor, pt.TimeUtc - TimeSpan.FromMinutes(1));
+                    else
+                        AppendBaseline(cursor + TimeSpan.FromMinutes(1), pt.TimeUtc - TimeSpan.FromMinutes(1));
+                }
+                if (run.Count == 0 || pt.TimeUtc > run[^1].TimeUtc)
+                {
+                    run.Add(pt);
+                }
+                cursor = pt.TimeUtc;
+            }
+
+            if (span.EndUtc - cursor > MaxGap)
+            {
+                var startFill = spanPoints.Count > 0 ? cursor + TimeSpan.FromMinutes(1) : span.StartUtc;
+                AppendBaseline(startFill, span.EndUtc);
+            }
+        }
+
+        return runs.Where(r => r.Count > 0).ToList();
     }
 
     private void DrawReadout(DrawingContext ctx, List<(string Text, IBrush Brush, double Size)> lines, double x, double top, double width)
@@ -480,6 +563,7 @@ public sealed class AwakeHistoryChart : Control
         ChartStateKind.BackgroundWork => "Working",
         ChartStateKind.Blocked => "Blocked",
         ChartStateKind.Awake => "Awake",
+        ChartStateKind.ScreenOff => "Screen off",
         _ => "Idle"
     };
 

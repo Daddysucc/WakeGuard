@@ -103,6 +103,34 @@ public sealed class DecisionLog
 
     public string Directory => _directory;
 
+    /// <summary>Deletes all local decision-log JSONL files (used by Factory Reset).</summary>
+    public int ClearAllLogs()
+    {
+        lock (_gate)
+        {
+            if (!System.IO.Directory.Exists(_directory))
+            {
+                return 0;
+            }
+            var deleted = 0;
+            foreach (var file in System.IO.Directory.GetFiles(_directory, FilePrefix + "*.jsonl"))
+            {
+                try
+                {
+                    File.Delete(file);
+                    deleted++;
+                }
+                catch
+                {
+                    // Best-effort cleanup
+                }
+            }
+            _lastTickUtc = DateTimeOffset.MinValue;
+            _lastPhase = null;
+            return deleted;
+        }
+    }
+
     /// <summary>Beside WakeGuard's database: %ProgramData%\WakeGuard\decision-log.</summary>
     public static string DefaultDirectory() =>
         Path.Combine(Path.GetDirectoryName(Storage.WakeGuardDatabase.GetDefaultDatabasePath()) ?? ".", "decision-log");

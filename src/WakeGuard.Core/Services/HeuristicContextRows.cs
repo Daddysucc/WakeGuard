@@ -304,10 +304,6 @@ public sealed partial class HeuristicAutoSleepEvaluator
             case HeuristicBaselineTracker.KeyNetworkDown:
             case HeuristicBaselineTracker.KeyNetworkUp:
             case HeuristicBaselineTracker.KeyNetwork:
-                if (t.NetworkUploadKBps + t.NetworkDownloadKBps >= 1.0)
-                {
-                    extra.Add($"↓ {KeepAwakeRuleEvaluator.FormatThroughput(t.NetworkDownloadKBps)} ↑ {KeepAwakeRuleEvaluator.FormatThroughput(t.NetworkUploadKBps)}");
-                }
                 if (t.TopNetworkKBps >= 100.0 && !string.IsNullOrWhiteSpace(t.TopNetworkProcessName))
                 {
                     extra.Add($"mostly {FriendlyAppName(t.TopNetworkProcessName)}");

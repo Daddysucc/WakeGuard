@@ -303,7 +303,7 @@ public sealed class HeuristicMitigationAndGhostWakeTests
         // Input makes wake legitimate
         eval.BeginPostWakeObservation(new LastWakeInfo(T0, "HID Keyboard", "", "EventLog"), T0, cfg);
         var rInput = eval.Evaluate(cfg, QuietSnapshot(kbIdle: TimeSpan.FromSeconds(5)), T0.AddMinutes(1));
-        Assert.Contains("legitimate", rInput.PostWakeObservationNote, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("normal wake", rInput.PostWakeObservationNote, StringComparison.OrdinalIgnoreCase);
 
         // Audible audio makes wake legitimate
         eval.BeginPostWakeObservation(new LastWakeInfo(T0, "Audio Timer", "", "EventLog"), T0.AddMinutes(2), cfg);

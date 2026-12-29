@@ -70,11 +70,72 @@ public sealed class HeuristicSignalRowViewModel : ObservableObject
     public bool IsStatusAccent => !Score.IsUnjudged && Score.Status == SignalReliabilityStatus.WarmingUp;
     public bool IsStatusWarn => !Score.IsUnjudged && Score.Status == SignalReliabilityStatus.DownWeighted;
     public bool IsStatusBad => !Score.IsUnjudged && Score.Status == SignalReliabilityStatus.Pruned;
-    public string ReasonText => string.IsNullOrWhiteSpace(Score.ReasonText)
-        ? string.Empty
-        : Score.ReasonText
-            .Replace("Overridden (TTL)", "Temporarily ignored", StringComparison.Ordinal)
-            .Replace(" (score ", " (", StringComparison.Ordinal);
+    public string ReasonText
+    {
+        get
+        {
+            if (Score.IsUnjudged && Score.SignalKey == HeuristicAutoSleepEvaluator.ContextRowPrefix + "Screen")
+            {
+                var who = string.IsNullOrWhiteSpace(Score.CurrentReadingText) ? "App" : Score.CurrentReadingText;
+                return $"{who} · keeping screen on · unjudged while using PC";
+            }
+            if (Score.IsUnjudged && Score.SignalKey == "ExternalSystemReq")
+            {
+                var who = string.IsNullOrWhiteSpace(Score.CurrentReadingText) ? "Power lock" : Score.CurrentReadingText;
+                return $"{who} · power lock · unjudged while using PC";
+            }
+            if (string.IsNullOrWhiteSpace(Score.ReasonText))
+            {
+                return string.Empty;
+            }
+            var text = Score.ReasonText
+                .Replace("Overridden (TTL)", "Temporarily ignored", StringComparison.Ordinal)
+                .Replace(" (score ", " (", StringComparison.Ordinal)
+                .Replace("not judged while you're using the PC", "unjudged while using PC", StringComparison.OrdinalIgnoreCase);
+
+            if (IsLearnedLoadSignal(Score.SignalKey))
+            {
+                text = CompactLoadNote(text);
+            }
+            return text;
+        }
+    }
+
+    private static string CompactLoadNote(string raw)
+    {
+        var parts = raw.Split(" · ", StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        var formatted = new List<string>(parts.Length);
+        foreach (var p in parts)
+        {
+            const string avgMarker = " on average over the last ";
+            var avgIdx = p.IndexOf(avgMarker, StringComparison.OrdinalIgnoreCase);
+            if (avgIdx > 0)
+            {
+                var val = p[..avgIdx].Trim();
+                var win = p[(avgIdx + avgMarker.Length)..].Trim();
+                formatted.Add($"{win} avg {val}");
+                continue;
+            }
+            if (p.StartsWith("usually ", StringComparison.OrdinalIgnoreCase) && p.EndsWith(" when busy", StringComparison.OrdinalIgnoreCase))
+            {
+                var workVal = p["usually ".Length..^" when busy".Length].Trim();
+                formatted.Add($"busy ~{workVal}");
+                continue;
+            }
+            if (p.StartsWith("mostly ", StringComparison.OrdinalIgnoreCase))
+            {
+                formatted.Add(p["mostly ".Length..].Trim());
+                continue;
+            }
+            if (p.Equals("still learning its idle level", StringComparison.OrdinalIgnoreCase))
+            {
+                formatted.Add("learning idle");
+                continue;
+            }
+            formatted.Add(p);
+        }
+        return string.Join(" · ", formatted);
+    }
 
     public string RowToolTipText
     {
@@ -156,7 +217,7 @@ public sealed class LearnedAdjustmentRowViewModel(LearnedAdjustment adjustment)
 {
     public string Id => adjustment.Id;
     public string Description => adjustment.Description + ".";
-    public string WhenText => adjustment.AtUtc.ToLocalTime().ToString("MMM d, h:mm tt");
+    public string WhenText => DisplayFormatHelper.FormatLocalTimestamp(adjustment.AtUtc);
     public string KindText => adjustment.Kind switch
     {
         LearnedAdjustmentKind.SignalTrust => "Signal trust",
@@ -166,42 +227,60 @@ public sealed class LearnedAdjustmentRowViewModel(LearnedAdjustment adjustment)
         LearnedAdjustmentKind.ActivityDisplayPatience => "Wait before screen off",
         LearnedAdjustmentKind.MediaPatience => "Media",
         LearnedAdjustmentKind.HibernateCaution => "Hibernate caution",
-        LearnedAdjustmentKind.AppActivity => "Recognised app",
+        LearnedAdjustmentKind.AppActivity => "Recognized app",
         LearnedAdjustmentKind.WakelockAutoIgnore => "Ignored power lock",
         _ => adjustment.Kind.ToString()
     };
 }
 
 /// <summary>One timestamped plain-English entry in the "What Changed &amp; Why" feed.</summary>
-public sealed class LearningChangeRowViewModel(LearningChangeEvent evt)
+public sealed partial class LearningChangeRowViewModel(LearningChangeEvent evt, InlineConfirmCoordinator? confirm = null) : ObservableObject
 {
+    private readonly InlineConfirmCoordinator? _confirm = confirm;
     public string Id => evt.Id;
     public string CategoryLabel => string.IsNullOrWhiteSpace(evt.CategoryLabel) ? "Habit update" : evt.CategoryLabel;
     public string Title => evt.Title;
     public string PlainReason => evt.PlainReason;
-    public string WhenText => FormatWhen(evt.AtUtc);
+    public string WhenText => DisplayFormatHelper.FormatLocalTimestamp(evt.AtUtc);
     public string? ReversibleAdjustmentId => evt.ReversibleAdjustmentId;
     public bool CanUndo => !string.IsNullOrWhiteSpace(evt.ReversibleAdjustmentId);
+    public string ConfirmKey => $"learn:{ReversibleAdjustmentId ?? Id}";
     public string ActionLabel => evt.IsIgnoreAction ? "Ignore" : "Undo";
-    public string ActionToolTip => evt.IsIgnoreAction
-        ? "Stop recognizing this app automatically"
-        : "Put back how WakeGuard behaved before this change";
+    public bool IsConfirmArmed => _confirm?.IsArmed(ConfirmKey) == true;
+    public string DisplayActionLabel => IsConfirmArmed ? InlineConfirmCoordinator.ConfirmLabel : ActionLabel;
+    public string ActionToolTip => IsConfirmArmed
+        ? "Click again within 3 seconds to confirm"
+        : evt.IsIgnoreAction
+            ? "Stop recognizing this app automatically"
+            : "Put back how WakeGuard behaved before this change";
 
-    private static string FormatWhen(DateTimeOffset atUtc)
+    public void RefreshConfirmState()
     {
-        var local = atUtc.ToLocalTime();
-        var today = DateTimeOffset.Now.Date;
-        if (local.Date == today)
-            return $"Today {local:h:mm tt}";
-        if (local.Date == today.AddDays(-1))
-            return $"Yesterday {local:h:mm tt}";
-        return local.ToString("MMM d, h:mm tt");
+        OnPropertyChanged(nameof(IsConfirmArmed));
+        OnPropertyChanged(nameof(DisplayActionLabel));
+        OnPropertyChanged(nameof(ActionToolTip));
     }
+}
+
+/// <summary>One active suppression, undone adjustment, ignored game, or Always Allow pin in "Locked &amp; Ignored".</summary>
+public sealed class LockedOrIgnoredRowViewModel(LockedOrIgnoredItem item)
+{
+    public string Key => item.Key;
+    public string CategoryLabel => item.CategoryLabel;
+    public string Subject => item.Subject;
+    public string PlainSummary => item.PlainSummary;
+    public string WhenText => DisplayFormatHelper.FormatLocalTimestamp(item.LockedAtUtc);
 }
 
 public sealed class HeuristicMitigationRowViewModel : ObservableObject
 {
     private TemporaryMitigationRecord _record = null!;
+    private readonly InlineConfirmCoordinator? _confirm;
+
+    public HeuristicMitigationRowViewModel(InlineConfirmCoordinator? confirm = null)
+    {
+        _confirm = confirm;
+    }
 
     public required TemporaryMitigationRecord Record
     {
@@ -214,6 +293,21 @@ public sealed class HeuristicMitigationRowViewModel : ObservableObject
     }
     public string MitigationId => Record.MitigationId;
     public string TargetName => Record.TargetName;
+    public string AlwaysAllowConfirmKey => $"mit-allow:{MitigationId}";
+    public string UndoConfirmKey => $"mit-undo:{MitigationId}";
+    public bool IsAlwaysAllowArmed => _confirm?.IsArmed(AlwaysAllowConfirmKey) == true;
+    public bool IsUndoArmed => _confirm?.IsArmed(UndoConfirmKey) == true;
+    public string AlwaysAllowLabel => IsAlwaysAllowArmed ? InlineConfirmCoordinator.ConfirmLabel : "Always Allow";
+    public string UndoLabel => IsUndoArmed ? InlineConfirmCoordinator.ConfirmLabel : "Undo";
+
+    public void RefreshConfirmState()
+    {
+        OnPropertyChanged(nameof(IsAlwaysAllowArmed));
+        OnPropertyChanged(nameof(IsUndoArmed));
+        OnPropertyChanged(nameof(AlwaysAllowLabel));
+        OnPropertyChanged(nameof(UndoLabel));
+    }
+
     public string KindBadgeText => Record.Kind switch
     {
         MitigationKind.SoftStuckRequest => "Soft Stuck-Hold Ignore",
@@ -223,7 +317,7 @@ public sealed class HeuristicMitigationRowViewModel : ObservableObject
         MitigationKind.TemporaryWakeTimerDisable => "Temp Wake-Timer Disable",
         _ => Record.Kind.ToString()
     };
-    public string StateBadgeText => Record.State == MitigationState.Probing ? "Probing Now" : "Active (Reversible)";
+    public string StateBadgeText => Record.State == MitigationState.Probing ? "Re-checking Now" : "Active (Reversible)";
     public string RemainingText
     {
         get
@@ -231,12 +325,41 @@ public sealed class HeuristicMitigationRowViewModel : ObservableObject
             var now = DateTimeOffset.UtcNow;
             if (Record.State == MitigationState.Probing && Record.ProbeEndsUtc.HasValue)
             {
-                return $"Probe remaining: {KeepAwakeRuleEvaluator.FormatTimeSpanCompact(Record.ProbeEndsUtc.Value - now)}";
+                return $"Re-check remaining: {DisplayFormatHelper.FormatMitigationRemaining(Record.ProbeEndsUtc.Value - now)}";
             }
-            return $"Time remaining: {KeepAwakeRuleEvaluator.FormatTimeSpanCompact(Record.ExpiresUtc - now)} (seen {Record.RepeatCount}×)";
+            return $"Time remaining: {DisplayFormatHelper.FormatMitigationRemaining(Record.ExpiresUtc - now)} (seen {Record.RepeatCount}×)";
         }
     }
-    public string EvidenceSummary => Record.EvidenceSummary;
+    public string EvidenceSummary => SanitizeEvidenceSummary(Record.EvidenceSummary);
+
+    public static string SanitizeEvidenceSummary(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return string.Empty;
+        }
+        var cleaned = raw
+            .Replace(" (SystemSleep)", string.Empty, StringComparison.OrdinalIgnoreCase)
+            .Replace(" (DisplayOnly)", string.Empty, StringComparison.OrdinalIgnoreCase)
+            .Replace(", 0m of it while you were away", string.Empty, StringComparison.OrdinalIgnoreCase)
+            .Replace("TTL", "expiry", StringComparison.Ordinal);
+        cleaned = System.Text.RegularExpressions.Regex.Replace(
+            cleaned,
+            @"silent audio-driver stream: held with nothing playing for (\d+m)",
+            "Silent audio stream holding sleep with nothing playing ($1 total)",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        return cleaned;
+    }
+}
+
+/// <summary>One recent unintended wakeup formatted with local human-readable timestamp.</summary>
+public sealed class GhostWakeRowViewModel(GhostWakeIncident incident)
+{
+    public GhostWakeIncident Incident { get; } = incident;
+    public string CanonicalWakeSource => Incident.CanonicalWakeSource;
+    public DateTimeOffset WakeTimeUtc => Incident.WakeTimeUtc;
+    public string WhenLocalText => DisplayFormatHelper.FormatLocalTimestamp(Incident.WakeTimeUtc);
+    public string EvidenceSummary => Incident.EvidenceSummary;
 }
 
 public sealed partial class HeuristicViewModel : ObservableObject
@@ -245,19 +368,31 @@ public sealed partial class HeuristicViewModel : ObservableObject
     private readonly DialogService _dialogService;
     private readonly Action<string?, bool> _showFeedback;
     private readonly Action? _openGeneralSettings;
+    private readonly Action? _onCrossViewStateMutated;
+    private readonly InlineConfirmCoordinator _inlineConfirm = new();
     private bool _isLoadingFromService;
     private volatile bool _isUiActive = true;
+
+    public InlineConfirmCoordinator InlineConfirm => _inlineConfirm;
 
     public HeuristicViewModel(
         SleepControlService sleepControl,
         DialogService dialogService,
         Action<string?, bool> showFeedback,
-        Action? openGeneralSettings = null)
+        Action? openGeneralSettings = null,
+        Action? onCrossViewStateMutated = null)
     {
         _sleepControl = sleepControl;
         _dialogService = dialogService;
         _showFeedback = showFeedback;
         _openGeneralSettings = openGeneralSettings;
+        _onCrossViewStateMutated = onCrossViewStateMutated;
+
+        _inlineConfirm.ArmedKeyChanged += (_, _) =>
+        {
+            foreach (var r in LearningChanges) r.RefreshConfirmState();
+            foreach (var m in ActiveMitigations) m.RefreshConfirmState();
+        };
 
         SensitivityChoices =
         [
@@ -334,13 +469,44 @@ public sealed partial class HeuristicViewModel : ObservableObject
     public IReadOnlyList<EnumChoice<PowerCompletionAction>> SleepActionChoices { get; }
     public ObservableCollection<HeuristicSignalRowViewModel> SignalRows { get; } = [];
     public ObservableCollection<HeuristicMitigationRowViewModel> ActiveMitigations { get; } = [];
-    public ObservableCollection<GhostWakeIncident> RecentGhostWakes { get; } = [];
+    public ObservableCollection<GhostWakeRowViewModel> RecentGhostWakes { get; } = [];
     public ObservableCollection<LearnedAdjustmentRowViewModel> LearnedFromYou { get; } = [];
     public ObservableCollection<LearningChangeRowViewModel> LearningChanges { get; } = [];
+    public ObservableCollection<LockedOrIgnoredRowViewModel> LockedOrIgnoredItems { get; } = [];
     public ObservableCollection<WaitTimeFactor> WaitTimeFactors { get; } = [];
     [ObservableProperty] private bool _hasLearnedFromYou;
     [ObservableProperty] private bool _hasLearningChanges;
     [ObservableProperty] private bool _hasNoLearningChanges = true;
+    [ObservableProperty] private bool _isLockedTabSelected;
+    [ObservableProperty] private bool _hasLockedOrIgnored;
+    [ObservableProperty] private bool _hasNoLockedOrIgnored = true;
+    [ObservableProperty] private int _lockedOrIgnoredCount;
+    public bool IsRecentTabSelected => !IsLockedTabSelected;
+    public string LockedTabLabel => $"Locked & Ignored ({LockedOrIgnoredCount})";
+    public bool ShowRecentEmptyState => IsRecentTabSelected && HasNoLearningChanges;
+    public bool ShowRecentList => IsRecentTabSelected && HasLearningChanges;
+    public bool ShowLockedEmptyState => IsLockedTabSelected && HasNoLockedOrIgnored;
+    public bool ShowLockedList => IsLockedTabSelected && HasLockedOrIgnored;
+
+    partial void OnIsLockedTabSelectedChanged(bool value)
+    {
+        _inlineConfirm.Disarm();
+        OnPropertyChanged(nameof(IsRecentTabSelected));
+        OnPropertyChanged(nameof(ShowRecentEmptyState));
+        OnPropertyChanged(nameof(ShowRecentList));
+        OnPropertyChanged(nameof(ShowLockedEmptyState));
+        OnPropertyChanged(nameof(ShowLockedList));
+    }
+
+    partial void OnLockedOrIgnoredCountChanged(int value) => OnPropertyChanged(nameof(LockedTabLabel));
+
+    [RelayCommand]
+    private void SelectRecentChangesTab() => IsLockedTabSelected = false;
+
+    [RelayCommand]
+    private void SelectLockedIgnoredTab() => IsLockedTabSelected = true;
+
+    public void DisarmInlineConfirm() => _inlineConfirm.Disarm();
     [ObservableProperty] private string _narrativeYourActivityText = "Turn on Heuristic Auto-Sleep to see live plain-English explanations of what WakeGuard notices.";
     [ObservableProperty] private string _narrativeBackgroundActivityText = "No background jobs are being tracked while another mode is active.";
     [ObservableProperty] private string _narrativeYourRoutineText = "Your learned schedule will appear here once Heuristic Auto-Sleep is active.";
@@ -568,8 +734,10 @@ public sealed partial class HeuristicViewModel : ObservableObject
     private async Task UndoMitigationAsync(string? mitigationId)
     {
         if (string.IsNullOrWhiteSpace(mitigationId)) return;
+        if (!_inlineConfirm.ArmOrConfirm($"mit-undo:{mitigationId}")) return;
         if (await _sleepControl.UndoHeuristicMitigationAsync(mitigationId))
         {
+            _onCrossViewStateMutated?.Invoke();
             _showFeedback("Reverted temporary mitigation and restored prior behavior.", false);
         }
     }
@@ -578,9 +746,24 @@ public sealed partial class HeuristicViewModel : ObservableObject
     private async Task UndoLearnedAdjustmentAsync(string? adjustmentId)
     {
         if (string.IsNullOrWhiteSpace(adjustmentId)) return;
+        if (!_inlineConfirm.ArmOrConfirm($"learn:{adjustmentId}")) return;
         if (await _sleepControl.UndoLearnedAdjustmentAsync(adjustmentId))
         {
-            _showFeedback("Undid that adjustment: WakeGuard is back to how it behaved before it.", false);
+            RefreshLockedAndLearningLists();
+            _onCrossViewStateMutated?.Invoke();
+            _showFeedback("Updated — you can review or restore it anytime under Locked & Ignored.", false);
+        }
+    }
+
+    [RelayCommand]
+    private async Task RestoreLockedItemAsync(string? lockedKey)
+    {
+        if (string.IsNullOrWhiteSpace(lockedKey)) return;
+        if (await _sleepControl.RestoreLockedItemAsync(lockedKey))
+        {
+            RefreshLockedAndLearningLists();
+            _onCrossViewStateMutated?.Invoke();
+            _showFeedback("Restored item — WakeGuard resumed learning for it.", false);
         }
     }
 
@@ -588,9 +771,10 @@ public sealed partial class HeuristicViewModel : ObservableObject
     private async Task ProbeMitigationNowAsync(string? mitigationId)
     {
         if (string.IsNullOrWhiteSpace(mitigationId)) return;
+        _inlineConfirm.Disarm();
         if (await _sleepControl.ProbeHeuristicMitigationNowAsync(mitigationId))
         {
-            _showFeedback("Started manual Re-Observation Probe for this target.", false);
+            _showFeedback("Started manual re-check for this target.", false);
         }
     }
 
@@ -598,10 +782,45 @@ public sealed partial class HeuristicViewModel : ObservableObject
     private async Task AlwaysAllowMitigationAsync(string? mitigationId)
     {
         if (string.IsNullOrWhiteSpace(mitigationId)) return;
+        if (!_inlineConfirm.ArmOrConfirm($"mit-allow:{mitigationId}")) return;
         if (await _sleepControl.AlwaysAllowHeuristicTargetAsync(mitigationId))
         {
-            _showFeedback("Marked target Always Allowed; Heuristic will no longer mitigate it.", false);
+            RefreshLockedAndLearningLists();
+            _onCrossViewStateMutated?.Invoke();
+            _showFeedback("Marked target Always Allowed; Heuristic will no longer auto-ignore it.", false);
         }
+    }
+
+    public void RefreshLockedAndLearningLists()
+    {
+        CollectionSync.Sync(
+            LearnedFromYou, _sleepControl.GetLearnedAdjustments(),
+            a => a.Id, r => r.Id,
+            a => new LearnedAdjustmentRowViewModel(a),
+            (_, _) => { });
+        HasLearnedFromYou = LearnedFromYou.Count > 0;
+
+        CollectionSync.Sync(
+            LearningChanges, _sleepControl.GetRecentLearningChanges(),
+            e => e.Id, r => r.Id,
+            e => new LearningChangeRowViewModel(e, _inlineConfirm),
+            (_, _) => { });
+        HasLearningChanges = LearningChanges.Count > 0;
+        HasNoLearningChanges = LearningChanges.Count == 0;
+
+        CollectionSync.Sync(
+            LockedOrIgnoredItems, _sleepControl.GetLockedOrIgnoredItems(),
+            i => i.Key, r => r.Key,
+            i => new LockedOrIgnoredRowViewModel(i),
+            (_, _) => { });
+        LockedOrIgnoredCount = LockedOrIgnoredItems.Count;
+        HasLockedOrIgnored = LockedOrIgnoredCount > 0;
+        HasNoLockedOrIgnored = !HasLockedOrIgnored;
+
+        OnPropertyChanged(nameof(ShowRecentEmptyState));
+        OnPropertyChanged(nameof(ShowRecentList));
+        OnPropertyChanged(nameof(ShowLockedEmptyState));
+        OnPropertyChanged(nameof(ShowLockedList));
     }
 
     [RelayCommand]
@@ -785,7 +1004,7 @@ public sealed partial class HeuristicViewModel : ObservableObject
 
         if (live.SevenDayOutcomes is { } outcomes)
         {
-            SevenDayOutcomesText = $"{outcomes.PrematureSleeps} premature sleeps · {outcomes.AwakeWhileAwayMinutes:F0}m awake while away";
+            SevenDayOutcomesText = $"{outcomes.PrematureSleeps} premature {(outcomes.PrematureSleeps == 1 ? "sleep" : "sleeps")} · {outcomes.AwakeWhileAwayMinutes:F0}m awake while away";
             SevenDayOutcomesDetailText = $"Last {outcomes.Days} days ({outcomes.Sleeps} {(outcomes.Sleeps == 1 ? "sleep" : "sleeps")} recorded)";
         }
 
@@ -849,8 +1068,6 @@ public sealed partial class HeuristicViewModel : ObservableObject
             PowerPlanConflictBannerText = eval.PowerPlanConflictNote ?? string.Empty;
 
             var routineParts = new List<string>();
-            if (!string.IsNullOrWhiteSpace(eval.RoutineWindowNote))
-                routineParts.Add(eval.RoutineWindowNote);
             if (eval.IsPostJobCooldownActive)
                 routineParts.Add("Post-job cooldown active (sleeping sooner after completed workload)");
             if (eval.IsOsMaintenanceDampened)
@@ -896,12 +1113,13 @@ public sealed partial class HeuristicViewModel : ObservableObject
             CollectionSync.Sync(
                 ActiveMitigations, eval.ActiveMitigations ?? [],
                 m => m.MitigationId, r => r.MitigationId,
-                m => new HeuristicMitigationRowViewModel { Record = m },
+                m => new HeuristicMitigationRowViewModel(_inlineConfirm) { Record = m },
                 (r, m) => r.Record = m);
             CollectionSync.Sync(
                 RecentGhostWakes, eval.RecentGhostWakes ?? [],
-                g => GhostWakeKey(g), GhostWakeKey,
-                g => g,
+                g => $"{g.WakeTimeUtc.UtcTicks}|{g.CanonicalWakeSource}",
+                r => $"{r.WakeTimeUtc.UtcTicks}|{r.CanonicalWakeSource}",
+                g => new GhostWakeRowViewModel(g),
                 (_, _) => { });
 
             HasActiveMitigations = ActiveMitigations.Count > 0;
@@ -945,21 +1163,8 @@ public sealed partial class HeuristicViewModel : ObservableObject
             WaitReceiptPlanText = "Switch to Heuristic Auto-Sleep to see your live wait-time plan.";
         }
 
-        // Lessons stay listed (and undoable) while Heuristic is paused
-        CollectionSync.Sync(
-            LearnedFromYou, _sleepControl.GetLearnedAdjustments(),
-            a => a.Id, r => r.Id,
-            a => new LearnedAdjustmentRowViewModel(a),
-            (_, _) => { });
-        HasLearnedFromYou = LearnedFromYou.Count > 0;
-
-        CollectionSync.Sync(
-            LearningChanges, _sleepControl.GetRecentLearningChanges(),
-            e => e.Id, r => r.Id,
-            e => new LearningChangeRowViewModel(e),
-            (_, _) => { });
-        HasLearningChanges = LearningChanges.Count > 0;
-        HasNoLearningChanges = LearningChanges.Count == 0;
+        // Lessons and Locked & Ignored items stay listed (and reversible) while Heuristic is paused
+        RefreshLockedAndLearningLists();
 
         UpdateHibernateWarningBanner();
         OnPropertyChanged(nameof(HasAnySituationalBanner));
@@ -997,7 +1202,4 @@ public sealed partial class HeuristicViewModel : ObservableObject
             HeuristicPhase.PreSleepCountdown => "Pre-Sleep Countdown",
             _ => "Disarmed"
         };
-
-    private static string GhostWakeKey(GhostWakeIncident g) =>
-        $"{g.WakeTimeUtc.UtcTicks}|{g.CanonicalWakeSource}";
 }

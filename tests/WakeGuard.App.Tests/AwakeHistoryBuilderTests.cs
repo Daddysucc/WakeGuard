@@ -94,4 +94,65 @@ public sealed class AwakeHistoryBuilderTests
         Assert.Equal(start.AddMinutes(45), off.StartUtc);
         Assert.Equal(start.AddHours(1), off.EndUtc);
     }
+
+    [Fact]
+    public void TransitionMarkers_DeduplicateAbortedBlipsAndConsecutiveSameLabels()
+    {
+        var dec28 = new DateOnly(2026, 12, 28);
+        var start = new DateTimeOffset(2026, 12, 28, 0, 0, 0, TimeSpan.Zero);
+        var end = start.AddHours(24);
+        var days = new List<(DateOnly, IReadOnlyList<TimelineBarSegment>)>
+        {
+            (dec28,
+            [
+                Seg(0.16, 0.17, "Sleep"),       // < 2m aborted blip at ~00:10
+                Seg(0.17, 5.16, "DisplayOff"),  // awake screen-off stretch
+                Seg(5.16, 7.55, "Sleep"),       // real sleep
+                Seg(10.4, 13.2, "Sleep")
+            ])
+        };
+
+        var data = AwakeHistoryBuilder.Build(start, end, [], days, Utc, 0.45, 0.27);
+        Assert.Equal(["Slept", "Woke", "Slept", "Woke"], data.Markers.Select(m => m.Title));
+
+        var manual = AwakeHistoryBuilder.DeduplicateMarkers(
+        [
+            new ChartMarker(start.AddMinutes(10), "Slept", "blip"),
+            new ChartMarker(start.AddHours(5).AddMinutes(10), "Slept", "real"),
+            new ChartMarker(start.AddHours(7).AddMinutes(33), "Woke", "wake"),
+            new ChartMarker(start.AddHours(7).AddMinutes(34), "Slept", "bounce"),
+            new ChartMarker(start.AddHours(10), "Woke", "extra")
+        ]);
+        for (var i = 1; i < manual.Count; i++)
+        {
+            Assert.NotEqual(manual[i - 1].Title, manual[i].Title);
+        }
+    }
+
+    [Fact]
+    public void RibbonStates_CoalesceSub3MinSliversIn24h_AndPreserveIn6h_AndOverlayScreenOff()
+    {
+        var dec28 = new DateOnly(2026, 12, 28);
+        var start = new DateTimeOffset(2026, 12, 28, 0, 0, 0, TimeSpan.Zero);
+        var history = new List<HeuristicHistoryPoint>();
+        for (var m = 0; m < 10; m++)
+        {
+            history.Add(new HeuristicHistoryPoint(start.AddMinutes(m), 0.7, 0.45, 0.27, HeuristicPhase.ActiveUse, true, "Keyboard"));
+        }
+        // 2-minute quiet sliver surrounded by active use
+        history.Add(new HeuristicHistoryPoint(start.AddMinutes(10), 0.1, 0.45, 0.27, HeuristicPhase.QuietObservation, false, null));
+        history.Add(new HeuristicHistoryPoint(start.AddMinutes(11), 0.1, 0.45, 0.27, HeuristicPhase.QuietObservation, false, null));
+        for (var m = 12; m < 25; m++)
+        {
+            history.Add(new HeuristicHistoryPoint(start.AddMinutes(m), 0.7, 0.45, 0.27, HeuristicPhase.ActiveUse, true, "Keyboard"));
+        }
+        var days = new List<(DateOnly, IReadOnlyList<TimelineBarSegment>)> { (dec28, [Seg(1.0, 2.0, "DisplayOff")]) };
+
+        var d24 = AwakeHistoryBuilder.Build(start, start.AddHours(24), history, days, Utc, 0.45, 0.27);
+        Assert.DoesNotContain(d24.RibbonStates!, s => s.Kind == ChartStateKind.Idle && (s.EndUtc - s.StartUtc) < TimeSpan.FromMinutes(3));
+        Assert.Contains(d24.RibbonStates!, s => s.Kind == ChartStateKind.ScreenOff);
+
+        var d6 = AwakeHistoryBuilder.Build(start, start.AddHours(6), history, days, Utc, 0.45, 0.27);
+        Assert.Contains(d6.RibbonStates!, s => s.Kind == ChartStateKind.Idle && (s.EndUtc - s.StartUtc) == TimeSpan.FromMinutes(2));
+    }
 }

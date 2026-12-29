@@ -37,8 +37,20 @@ public partial class WriteConfirmationDialog : Window, IResultWindow<bool>
         {
             DontAskAgainCheckBox.IsVisible = true;
         }
+        else
+        {
+            // OS-level mutations must not default Enter to Execute
+            ConfirmButton.IsDefault = false;
+        }
 
-        Opened += (_, _) => WindowCorners.Round(TryGetPlatformHandle()?.Handle ?? 0);
+        Opened += (_, _) =>
+        {
+            WindowCorners.Round(TryGetPlatformHandle()?.Handle ?? 0);
+            if (!allowSkipFuturePrompts)
+            {
+                CancelButton.Focus();
+            }
+        };
         Closing += (_, _) =>
         {
             if (!_decided)

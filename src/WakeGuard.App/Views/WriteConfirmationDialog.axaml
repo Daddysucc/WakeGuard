@@ -101,6 +101,7 @@
                     HorizontalAlignment="Right"
                     Spacing="8">
                     <Button
+                        x:Name="CancelButton"
                         Content="Cancel"
                         Theme="{StaticResource SecondaryButton}"
                         IsCancel="True"

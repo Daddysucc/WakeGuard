@@ -35,6 +35,7 @@ public sealed class Phase1AUiStabilityTests(AvaloniaHeadlessFixture fx)
                 new OnboardingDialog(),
                 new AlertDialog("Title", "Body"),
                 new WriteConfirmationDialog("Header", "Desc", ["powercfg /requests"], allowSkipFuturePrompts: true),
+                new DestructiveConfirmationDialog("Title", "Header", "Body", "Confirm", isDestructive: true),
                 new AddManualOverrideDialog(),
                 new EditRequestTypesDialog("app.exe", Core.Models.PowerRequestTypeFlags.System),
                 new PowerActionCountdownWindow(),
@@ -79,6 +80,7 @@ public sealed class Phase1AUiStabilityTests(AvaloniaHeadlessFixture fx)
                          "ActiveMitigationsScrollViewer",
                          "RecentGhostWakesScrollViewer",
                          "LearnedFromYouScrollViewer",
+                         "LockedIgnoredScrollViewer",
                          "WaitFactorsScrollViewer"
                      })
             {
@@ -240,7 +242,7 @@ public sealed class Phase1AUiStabilityTests(AvaloniaHeadlessFixture fx)
                 learningConfidence: confidence);
 
             Assert.Contains("Decision Reason:    Veto: Presentation mode", details, StringComparison.Ordinal);
-            Assert.Contains("7-Day Outcomes:     1 premature sleeps (1 total) | 9m awake while away", details, StringComparison.Ordinal);
+            Assert.Contains("7-Day Outcomes:     1 premature sleep (1 total) | 9m awake while away", details, StringComparison.Ordinal);
             Assert.Contains("Learning Status:    Still learning (0/8 local breaks)", details, StringComparison.Ordinal);
             Assert.Contains("Background Score:", details, StringComparison.Ordinal);
 
@@ -908,8 +910,8 @@ public sealed class Phase1AUiStabilityTests(AvaloniaHeadlessFixture fx)
                             Assert.NotNull(heurView.FindControl<Border>("WhatChangedCard"));
                             Assert.False(expander.IsExpanded);
 
-                            // No raw CS/math jargon visible anywhere outside the collapsed Technical Details expander
-                            var forbidden = new[] { "E[R]", "WorkP50", "LocalEpisodes", "prior n0=", "p_trust", "ES_CONTINUOUS", "lambda" };
+                            // No raw CS/math jargon or internal enum/TTL terms visible anywhere outside the collapsed Technical Details expander
+                            var forbidden = new[] { "E[R]", "WorkP50", "LocalEpisodes", "prior n0=", "p_trust", "ES_CONTINUOUS", "lambda", "SystemSleep", "TTL" };
                             foreach (var tb in heurView.GetVisualDescendants().OfType<TextBlock>())
                             {
                                 if (!tb.IsEffectivelyVisible || string.IsNullOrWhiteSpace(tb.Text)) continue;
@@ -935,6 +937,379 @@ public sealed class Phase1AUiStabilityTests(AvaloniaHeadlessFixture fx)
             {
                 fx.RunOnUi(() => fx.App.RequestedThemeVariant = originalTheme);
             }
+        }
+        finally
+        {
+            try { if (File.Exists(dbPath)) File.Delete(dbPath); } catch { }
+            try { if (File.Exists(profilePath)) File.Delete(profilePath); } catch { }
+        }
+    }
+
+    [Fact]
+    public void PolishPass_DashboardFitsDefaultViewport_And_HeuristicTableHasZeroVerticalJitter()
+    {
+        var dbPath = Path.Combine(Path.GetTempPath(), $"wg-polish-ui-{Guid.NewGuid():N}.db");
+        var profilePath = Path.Combine(Path.GetTempPath(), $"wg-polish-prof-{Guid.NewGuid():N}.json");
+        try
+        {
+            var db = new WakeGuardDatabase(dbPath, disablePooling: true);
+            db.Initialize();
+            var store = new WakeGuardStore(db);
+            var configStore = new SleepControlConfigStore(store, new UserLearnedProfileStore(profilePath));
+            var runner = new StubRunner();
+            var normalizer = new CallerNormalizer(new StubDosResolver());
+            var overridesParser = new PowerOverridesParser();
+            using var listener = new PowerBroadcastListener();
+            var eval = new PollEvaluator(store, new RequestCrossReferencer(normalizer), normalizer);
+            using var monitoring = new MonitoringService(
+                store, runner, new PowerRequestsParser(), overridesParser, new StubSchemeReader(),
+                new StubIdleProvider(), new StubLastWakeProvider(), eval, listener);
+            var overrideService = new OverrideManagementService(store, runner, overridesParser, normalizer);
+            var dialogs = new DialogService(store);
+            var timelineService = new DayTimelineService(store, new StubEventReader());
+            using var sleepControl = new SleepControlService(
+                configStore, store, new StubTelemetry(), new StubPower(hibernateAvailable: true),
+                () => false, () => [], () => new ActivePowerPlanInfo(PowerBroadcastConstants.SchemeBalanced, "Balanced", 600, 1800));
+
+            fx.RunOnUi(() =>
+            {
+                // 1. Dashboard fits inside default 860x760 window with 3 Right now caller rows visible (not clipped off bottom)
+                var dashVm = new DashboardViewModel(monitoring, overrideService, store, dialogs, sleepControl, timelineService, () => { }, (_, _) => { })
+                {
+                    HeadlineText = "In use",
+                    HeadlineModeText = "Heuristic",
+                    HeadlineDetailText = "You're using the PC. Once you leave and nothing else needs it, it sleeps after about 8 min.",
+                    PlanChipText = "Heuristic · Responsive · ~8m target",
+                    StatusSubtext = "1 caller keeping screen on · 0 holding sleep",
+                    StatusPillText = "1 Keeping Screen On",
+                    IsStatusPillAccent = true
+                };
+                dashVm.WhatsHappening.Add(new StatusItem("Network", "1.5 MB/s down · 2.4 MB/s up (Brave Browser)", "Full details", false));
+                dashVm.WhatsHappening.Add(new StatusItem("Fixes", "2 temporary fixes active", "Full details", false));
+                for (var i = 1; i <= 3; i++)
+                {
+                    dashVm.ActiveRequests.Add(new ActiveRequestRowViewModel
+                    {
+                        CallerType = CallerType.Process,
+                        CallerTypeText = "PROCESS",
+                        DisplayName = $"app{i}.exe",
+                        RawCallerName = $"app{i}.exe",
+                        CanonicalKey = $"PROCESS:app{i}.exe",
+                        RequestFlags = PowerRequestTypeFlags.Display,
+                        OverridableFlags = PowerRequestTypeFlags.Display,
+                        RequestTypesText = "DISPLAY",
+                        RequestTypesToolTip = "Display",
+                        ReasonText = "Keeping screen on while you use this app",
+                        Classification = RequestClassification.Blocking,
+                        BlockingFlags = PowerRequestTypeFlags.Display
+                    });
+                }
+
+                var dashView = new DashboardView { DataContext = dashVm };
+                var dHost = new Window { Width = 860, Height = 760, Content = dashView };
+                dHost.Show();
+                dHost.UpdateLayout();
+
+                var rightNowScroll = Assert.IsType<ScrollViewer>(dashView.FindControl<ScrollViewer>("RightNowScrollViewer"));
+                var reqList = Assert.IsType<ItemsControl>(dashView.FindControl<ItemsControl>("ActiveRequestsItemsControl"));
+                var rowBorders = reqList.GetVisualDescendants().OfType<Border>().Where(b => b.DataContext is ActiveRequestRowViewModel && b.BorderThickness == new Thickness(0, 1, 0, 0)).ToList();
+                Assert.Equal(3, rowBorders.Count);
+                for (var i = 0; i < 3; i++)
+                {
+                    var bottomInWin = (rowBorders[i].TranslatePoint(new Point(0, rowBorders[i].Bounds.Height), dHost)?.Y ?? double.MaxValue);
+                    Assert.True(bottomInWin <= dHost.ClientSize.Height + 1.0,
+                        $"Right now caller row {i + 1} clipped off bottom of 860x760 window: bottom={bottomInWin:F1}, height={dHost.ClientSize.Height:F1}");
+                }
+                Assert.True(rightNowScroll.Viewport.Height >= 60);
+                dHost.Close();
+                dashVm.Dispose();
+
+                // 2. HeuristicView Signal Health table: fixed 38px row height & 0.0px Y shift on card below when Notes grows 12 -> 180 chars
+                var heurVm = new HeuristicViewModel(sleepControl, dialogs, (_, _) => { });
+                var netRow = new HeuristicSignalRowViewModel
+                {
+                    Score = new HeuristicSignalScore(
+                        HeuristicBaselineTracker.KeyNetworkDown, "Network Down", "872 KB/s", "floor 7.8 KB/s (edge 25.6 KB/s)",
+                        0.93, 1.0, 0.93, SignalReliabilityStatus.Active, false, "short note")
+                };
+                heurVm.SignalRows.Add(netRow);
+                heurVm.SignalRows.Add(new HeuristicSignalRowViewModel
+                {
+                    Score = new HeuristicSignalScore(
+                        HeuristicBaselineTracker.KeyCpu, "CPU", "9.1%", "floor 3.7% (edge 6.7%)",
+                        0.21, 1.0, 0.21, SignalReliabilityStatus.Active, false, "30s avg 9.7%")
+                });
+                var gwTime = new DateTimeOffset(2026, 12, 27, 10, 15, 15, TimeSpan.Zero);
+                heurVm.RecentGhostWakes.Add(new GhostWakeRowViewModel(new GhostWakeIncident
+                {
+                    WakeTimeUtc = gwTime,
+                    CanonicalWakeSource = "USB Root Hub",
+                    RawWakeSource = "USB Root Hub",
+                    EvidenceSummary = "No user input after wake."
+                }));
+                heurVm.HasRecentGhostWakes = true;
+                Assert.DoesNotContain("+00:00", heurVm.RecentGhostWakes[0].WhenLocalText, StringComparison.Ordinal);
+
+                heurVm.ActiveMitigations.Add(new HeuristicMitigationRowViewModel
+                {
+                    Record = new TemporaryMitigationRecord
+                    {
+                        MitigationId = "m1",
+                        Kind = MitigationKind.SoftStuckRequest,
+                        State = MitigationState.Active,
+                        TargetName = "NVIDIA High Definition Audio",
+                        CanonicalKey = "DRIVER:nvidia",
+                        RawTargetName = "NVIDIA High Definition Audio",
+                        CallerType = CallerType.Driver,
+                        CreatedUtc = gwTime,
+                        ExpiresUtc = gwTime.AddHours(24),
+                        EvidenceSummary = "System request (SystemSleep) held across silent audio-driver stream: held with nothing playing for 1m, 0m of it while you were away."
+                    }
+                });
+                Assert.DoesNotContain("SystemSleep", heurVm.ActiveMitigations[0].EvidenceSummary, StringComparison.OrdinalIgnoreCase);
+                Assert.DoesNotContain("0m of it while you were away", heurVm.ActiveMitigations[0].EvidenceSummary, StringComparison.OrdinalIgnoreCase);
+                Assert.Contains("1m total)", heurVm.ActiveMitigations[0].EvidenceSummary, StringComparison.OrdinalIgnoreCase);
+
+                var heurView = new HeuristicView { DataContext = heurVm };
+                var hHost = new Window { Width = 1000, Height = 760, Content = heurView };
+                hHost.Show();
+                hHost.UpdateLayout();
+                hHost.UpdateLayout();
+
+                var signalList = Assert.IsType<ListBox>(heurView.FindControl<ListBox>("SignalRowsListBox"));
+                var stuckCard = Assert.IsType<Border>(heurView.FindControl<Border>("StuckPowerLocksCard"));
+                var initialListHeight = signalList.Bounds.Height;
+                var initialCardY = stuckCard.TranslatePoint(default, heurView)?.Y ?? 0;
+                var initialHeights = signalList.GetVisualDescendants().OfType<Border>()
+                    .Where(b => b.Classes.Contains("table-row"))
+                    .Select(b => b.Bounds.Height)
+                    .ToList();
+                Assert.All(initialHeights, ht => Assert.Equal(38.0, ht, 0.5));
+
+                // Mutate Notes from short to 180 chars
+                netRow.Score = netRow.Score with { ReasonText = new string('W', 180) + " · mostly VeryLongProcessNameWithoutSpaces" };
+                hHost.UpdateLayout();
+                hHost.UpdateLayout();
+
+                var afterListHeight = signalList.Bounds.Height;
+                var afterCardY = stuckCard.TranslatePoint(default, heurView)?.Y ?? 0;
+                var afterHeights = signalList.GetVisualDescendants().OfType<Border>()
+                    .Where(b => b.Classes.Contains("table-row"))
+                    .Select(b => b.Bounds.Height)
+                    .ToList();
+                Assert.Equal(initialListHeight, afterListHeight, 0.01);
+                Assert.Equal(initialCardY, afterCardY, 0.01);
+                Assert.Equal(initialHeights, afterHeights);
+                hHost.Close();
+            });
+        }
+        finally
+        {
+            try { if (File.Exists(dbPath)) File.Delete(dbPath); } catch { }
+            try { if (File.Exists(profilePath)) File.Delete(profilePath); } catch { }
+        }
+    }
+
+    [Fact]
+    public void InlineConfirm_ResetPlacement_AndFormatting_PassZeroJitterAndSafetyChecks()
+    {
+        var dbPath = Path.Combine(Path.GetTempPath(), $"wg-confirm-ui-{Guid.NewGuid():N}.db");
+        var profilePath = Path.Combine(Path.GetTempPath(), $"wg-confirm-prof-{Guid.NewGuid():N}.json");
+        try
+        {
+            var db = new WakeGuardDatabase(dbPath, disablePooling: true);
+            db.Initialize();
+            var store = new WakeGuardStore(db);
+            var configStore = new SleepControlConfigStore(store, new UserLearnedProfileStore(profilePath));
+            var dialogs = new DialogService(store);
+            using var sleepControl = new SleepControlService(configStore, store, new StubTelemetry(), new StubPower(true), () => false, () => [], () => null);
+
+            fx.RunOnUi(() =>
+            {
+                var heurVm = new HeuristicViewModel(sleepControl, dialogs, (_, _) => { });
+                var now = DateTimeOffset.UtcNow;
+                var changeEvt = new LearningChangeEvent
+                {
+                    Id = "e1",
+                    AtUtc = now,
+                    CategoryLabel = "Recognized app",
+                    Title = "Recognized wow",
+                    PlainReason = "Observed heavy 3D sessions.",
+                    ReversibleAdjustmentId = "adj-1",
+                    IsIgnoreAction = true
+                };
+                heurVm.LearningChanges.Add(new LearningChangeRowViewModel(changeEvt, heurVm.InlineConfirm));
+                heurVm.HasLearningChanges = true;
+                heurVm.HasNoLearningChanges = false;
+                heurVm.ActiveMitigations.Add(new HeuristicMitigationRowViewModel(heurVm.InlineConfirm)
+                {
+                    Record = new TemporaryMitigationRecord
+                    {
+                        MitigationId = "mit-1",
+                        Kind = MitigationKind.SoftStuckRequest,
+                        State = MitigationState.Active,
+                        TargetName = "NVIDIA Audio",
+                        CanonicalKey = "DRIVER:nvidia",
+                        RawTargetName = "NVIDIA Audio",
+                        CallerType = CallerType.Driver,
+                        CreatedUtc = now,
+                        ExpiresUtc = now.AddHours(23).AddMinutes(58).AddSeconds(45),
+                        EvidenceSummary = "Silent audio stream holding sleep with nothing playing (2m total)."
+                    }
+                });
+                heurVm.HasActiveMitigations = true;
+
+                Assert.DoesNotContain("45s", heurVm.ActiveMitigations[0].RemainingText, StringComparison.OrdinalIgnoreCase);
+                Assert.Contains("h ", heurVm.ActiveMitigations[0].RemainingText, StringComparison.Ordinal);
+
+                var heurView = new HeuristicView { DataContext = heurVm };
+                var hHost = new Window { Width = 1000, Height = 800, Content = heurView };
+                hHost.Show();
+                hHost.UpdateLayout();
+
+                var allHeurButtons = heurView.GetVisualDescendants().OfType<Button>().ToList();
+                Assert.DoesNotContain(allHeurButtons, b => string.Equals(b.Content?.ToString(), "Reset Learning", StringComparison.Ordinal));
+                Assert.DoesNotContain(allHeurButtons, b => string.Equals(b.Content?.ToString(), "Probe Now", StringComparison.Ordinal));
+                Assert.Contains(allHeurButtons, b => string.Equals(b.Content?.ToString(), "Re-check Now", StringComparison.Ordinal));
+
+                var ignoreBtn = Assert.Single(allHeurButtons, b => string.Equals(b.Content?.ToString(), "Ignore", StringComparison.Ordinal));
+                var ignoreWidthBefore = ignoreBtn.Bounds.Width;
+                var ignoreXBefore = ignoreBtn.TranslatePoint(default, heurView)?.X ?? 0;
+                Assert.False(heurVm.InlineConfirm.ArmOrConfirm("learn:adj-1"));
+                hHost.UpdateLayout();
+                Assert.Equal("Confirm?", ignoreBtn.Content?.ToString());
+                Assert.Equal(ignoreWidthBefore, ignoreBtn.Bounds.Width, 0.01);
+                Assert.Equal(ignoreXBefore, ignoreBtn.TranslatePoint(default, heurView)?.X ?? 0, 0.01);
+                heurVm.InlineConfirm.TickTimeoutForTest();
+                hHost.UpdateLayout();
+                Assert.Equal("Ignore", ignoreBtn.Content?.ToString());
+
+                var allowBtn = Assert.Single(allHeurButtons, b => string.Equals(b.Content?.ToString(), "Always Allow", StringComparison.Ordinal));
+                var undoBtn = Assert.Single(allHeurButtons, b => string.Equals(b.Content?.ToString(), "Undo", StringComparison.Ordinal));
+                var allowW0 = allowBtn.Bounds.Width;
+                var undoW0 = undoBtn.Bounds.Width;
+                var undoX0 = undoBtn.TranslatePoint(default, heurView)?.X ?? 0;
+                var allowX0 = allowBtn.TranslatePoint(default, heurView)?.X ?? 0;
+                heurVm.InlineConfirm.ArmOrConfirm("mit-allow:mit-1");
+                hHost.UpdateLayout();
+                Assert.Equal("Confirm?", allowBtn.Content?.ToString());
+                Assert.Equal(allowW0, allowBtn.Bounds.Width, 0.01);
+                Assert.Equal(allowX0, allowBtn.TranslatePoint(default, heurView)?.X ?? 0, 0.01);
+                Assert.Equal(undoW0, undoBtn.Bounds.Width, 0.01);
+                Assert.Equal(undoX0, undoBtn.TranslatePoint(default, heurView)?.X ?? 0, 0.01);
+                heurVm.InlineConfirm.ArmOrConfirm("mit-undo:mit-1");
+                hHost.UpdateLayout();
+                Assert.Equal("Always Allow", allowBtn.Content?.ToString());
+                Assert.Equal("Confirm?", undoBtn.Content?.ToString());
+                Assert.Equal(undoW0, undoBtn.Bounds.Width, 0.01);
+                Assert.Equal(undoX0, undoBtn.TranslatePoint(default, heurView)?.X ?? 0, 0.01);
+                hHost.Close();
+
+                var settingsView = new SettingsView();
+                Assert.NotNull(settingsView.FindControl<Button>("ResetLearningButton"));
+                Assert.NotNull(settingsView.FindControl<Button>("ResetEverythingButton"));
+
+                var dlg = new DestructiveConfirmationDialog("Reset Everything", "Factory reset?", "Wipes data.", "Reset Everything", isDestructive: true, checkboxLabel: "Also revert Windows changes", checkboxDefault: true);
+                Assert.False(dlg.ConfirmButtonControl.IsDefault);
+                Assert.True(dlg.CancelButtonControl.IsCancel);
+                Assert.True(dlg.IsOptionChecked);
+                dlg.Show();
+                dlg.UpdateLayout();
+                Assert.True(dlg.CancelButtonControl.IsFocused);
+                dlg.Close();
+
+                var planRow = new PowerPlanRowViewModel
+                {
+                    Plan = new PowerPlanSnapshot(Guid.NewGuid(), "Balanced", true, 600, 1800, 0, 0, 1, 0),
+                    OriginalSummary = "Not stored yet",
+                    IsDrifted = false,
+                    DriftBadgeText = "OK",
+                    DriftToolTip = "",
+                    CanApplyRecommended = true,
+                    CanRevert = false
+                };
+                Assert.Equal("Disabled", planRow.AwayModeAcText);
+                Assert.Equal("Allowed", planRow.AwayModeDcText);
+                Assert.Equal("Disabled", planRow.RtcWakeAcText);
+                Assert.Contains("(0)", planRow.TechnicalDetails, StringComparison.Ordinal);
+                Assert.Contains("(1)", planRow.TechnicalDetails, StringComparison.Ordinal);
+
+                var nicRow = new NicPropertyRowViewModel
+                {
+                    Property = new NicWakePropertyInfo("Ethernet", "Intel I225-V", "802.3", "Up", true, "*WakeOnMagicPacket", "Wake on Magic Packet", "1", "Enabled", true, "WoL locked", "nic.eth.wol", null, false)
+                };
+                Assert.Equal("Enabled", nicRow.CurrentValueText);
+                Assert.DoesNotContain("(1)", nicRow.CurrentValueText, StringComparison.Ordinal);
+                Assert.Contains("Enabled (1)", nicRow.TechnicalDetails, StringComparison.Ordinal);
+
+                Assert.Equal("1 event", DisplayFormatHelper.Pluralize(1, "event"));
+                Assert.Equal("2 events", DisplayFormatHelper.Pluralize(2, "event"));
+                Assert.Equal("1 violation span", DisplayFormatHelper.Pluralize(1, "violation span"));
+                Assert.Equal("3 violation spans", DisplayFormatHelper.Pluralize(3, "violation span"));
+                Assert.Equal("45s", DisplayFormatHelper.FormatMitigationRemaining(TimeSpan.FromSeconds(45)));
+                Assert.Equal("1m 30s", DisplayFormatHelper.FormatMitigationRemaining(TimeSpan.FromSeconds(90)));
+                Assert.Equal("5m", DisplayFormatHelper.FormatMitigationRemaining(TimeSpan.FromMinutes(4.5)));
+                Assert.Equal("23h 58m", DisplayFormatHelper.FormatMitigationRemaining(new TimeSpan(23, 58, 45)));
+                Assert.DoesNotContain("+00:00", DisplayFormatHelper.FormatLocalTimestamp(new DateTimeOffset(2026, 12, 27, 10, 15, 0, TimeSpan.Zero)), StringComparison.Ordinal);
+
+                // 6. ChangeLogView Undo zero-jitter & full reversible round-trip (syncs General Ignore List, Locked & Ignored, and Change Log)
+                var runner = new StubRunner();
+                var normalizer = new CallerNormalizer(new StubDosResolver());
+                var overridesParser = new PowerOverridesParser();
+                var planReader = new StubPlanReader();
+                using var listener = new PowerBroadcastListener();
+                var pollEval = new PollEvaluator(store, new RequestCrossReferencer(normalizer), normalizer);
+                using var monitoring = new MonitoringService(
+                    store, runner, new PowerRequestsParser(), overridesParser, new StubSchemeReader(),
+                    new StubIdleProvider(), new StubLastWakeProvider(), pollEval, listener);
+                var revertAll = new RevertAllService(store, runner);
+                var stateExport = new StateExportService(store, configStore);
+                var seedLoader = new SeedProfileLoader();
+                var seedRecon = new SeedReconciliationService(store, normalizer);
+                var inspector = new WindowsPowerSettingsInspector(store, runner, planReader, new StubRegistry());
+                var scheduler = new TaskSchedulerService(store, runner);
+                var settingsVm = new SettingsViewModel(
+                    store, runner, overridesParser, planReader, normalizer, monitoring,
+                    revertAll, stateExport, seedLoader, seedRecon, inspector, scheduler, dialogs,
+                    configStore, sleepControl, () => throw new NotSupportedException(),
+                    () => { }, _ => { }, (_, _) => { });
+
+                sleepControl.SyncGameIgnoreList([], ["wow"]);
+                Assert.Contains("wow", sleepControl.Settings.GameFilters.IgnoreList, StringComparer.OrdinalIgnoreCase);
+                Assert.Contains(sleepControl.GetLockedOrIgnoredItems(), i => i.Key == "game:wow");
+                settingsVm.ReloadChangeLog();
+                var revRow = Assert.Single(settingsVm.ChangeLogEntries, r => r.ReversibleKey == "game:wow" && r.CanUndo);
+
+                var clView = new ChangeLogView { DataContext = settingsVm };
+                var clHost = new Window { Width = 780, Height = 640, Content = clView };
+                clHost.Show();
+                clHost.UpdateLayout();
+
+                var clUndoBtn = Assert.Single(
+                    clView.GetVisualDescendants().OfType<Button>(),
+                    b => b.IsVisible && string.Equals(b.Content?.ToString(), "Undo", StringComparison.Ordinal));
+                var clUndoW0 = clUndoBtn.Bounds.Width;
+                var clUndoX0 = clUndoBtn.TranslatePoint(default, clView)?.X ?? 0;
+
+                // First click arms inline confirm to "Confirm?" with zero width/X shift
+                settingsVm.UndoChangeLogRowCommand.Execute(revRow);
+                clHost.UpdateLayout();
+                Assert.Equal("Confirm?", clUndoBtn.Content?.ToString());
+                Assert.Equal(clUndoW0, clUndoBtn.Bounds.Width, 0.01);
+                Assert.Equal(clUndoX0, clUndoBtn.TranslatePoint(default, clView)?.X ?? 0, 0.01);
+
+                // Second click executes restore, marks original row Restored, and appends a new Restored entry
+                settingsVm.UndoChangeLogRowCommand.ExecuteAsync(revRow).GetAwaiter().GetResult();
+                clHost.UpdateLayout();
+                Assert.DoesNotContain("wow", sleepControl.Settings.GameFilters.IgnoreList, StringComparer.OrdinalIgnoreCase);
+                Assert.DoesNotContain(sleepControl.GetLockedOrIgnoredItems(), i => i.Key == "game:wow");
+                var originalAfter = Assert.Single(settingsVm.ChangeLogEntries, r => r.Id == revRow.Id);
+                Assert.True(originalAfter.IsRestored);
+                Assert.False(originalAfter.CanUndo);
+                Assert.Equal("Restored", originalAfter.ResultBadgeText);
+                Assert.Contains(settingsVm.ChangeLogEntries, r => r.Entry.SettingKey == "restored:game:wow");
+                clHost.Close();
+            });
         }
         finally
         {

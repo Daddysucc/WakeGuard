@@ -529,6 +529,16 @@ public sealed record LearningConfidenceInfo(
     string PlainEnglishLabel = "",
     string PlainEnglishDetail = "");
 
+/// <summary>Persisted record of an adjustment the user explicitly undid (shown in "Locked &amp; Ignored" until restored).</summary>
+public sealed class UndoneAdjustmentRecord
+{
+    public string Key { get; set; } = string.Empty;
+    public LearnedAdjustmentKind Kind { get; set; }
+    public string Subject { get; set; } = string.Empty;
+    public string PlainSummary { get; set; } = string.Empty;
+    public DateTimeOffset UndoneAtUtc { get; set; }
+}
+
 public sealed class HeuristicBaselineState
 {
     public const int CurrentSchemaVersion = 3;
@@ -625,6 +635,9 @@ public sealed class HeuristicBaselineState
 
     /// <summary>Bounded rolling feed of plain-English habit and baseline updates, oldest first.</summary>
     public List<LearningChangeEvent> RecentLearningChanges { get; set; } = [];
+
+    /// <summary>Active undone adjustments tracked so users can inspect and restore them from "Locked &amp; Ignored".</summary>
+    public List<UndoneAdjustmentRecord> UndoneAdjustments { get; set; } = [];
 
     /// <summary>Compact rolling 7-day outcome buckets for passive UI observability (PrematureSleeps vs AwakeWhileAwayMinutes).</summary>
     public List<DailyOutcomeBucket> RecentDailyOutcomes { get; set; } = [];
@@ -735,6 +748,8 @@ public sealed class HeuristicBaselineState
         }
         LearnedAdjustments ??= [];
         LearnedAdjustments.RemoveAll(a => a is null);
+        UndoneAdjustments ??= [];
+        UndoneAdjustments.RemoveAll(u => u is null || string.IsNullOrWhiteSpace(u.Key));
         RecentLearningChanges ??= [];
         RecentLearningChanges.RemoveAll(e => e is null || string.IsNullOrWhiteSpace(e.Title));
         if (RecentLearningChanges.Count == 0 && LearnedAdjustments.Count > 0)
@@ -3212,7 +3227,7 @@ public sealed partial class HeuristicBaselineTracker
                 AtUtc = nowUtc,
                 Kind = LearnedAdjustmentKind.AppActivity,
                 Subject = key,
-                Description = $"Recognised {key} as a {activityLabel} from how you use it",
+                Description = $"Recognized {key} as a {activityLabel} from how you use it",
                 BeforeAppKind = beforeSnapshot,
                 AppActivityKind = kind
             });
@@ -3424,14 +3439,14 @@ public sealed partial class HeuristicBaselineTracker
             ? Math.Min(MaxAppDisplayPatienceMinutes, current + AppDisplayPatienceStepMinutes * scale)
             : Math.Max(0.0, current - AppDisplayPatienceStepMinutes * 0.2);
         rec.DisplayPatienceUpdatedUtc = nowUtc;
-        if (premature && rec.DisplayPatienceMinutes > current)
+        if (premature && rec.DisplayPatienceMinutes - beforeValue >= 0.25)
         {
             NoteLearned(new LearnedAdjustment
             {
                 AtUtc = nowUtc,
                 Kind = LearnedAdjustmentKind.AppDisplayPatience,
                 Subject = key,
-                Description = $"You woke the screen right after it turned off with {key} in front: it now stays on {rec.DisplayPatienceMinutes:0.#}m longer with {key} in front",
+                Description = $"You woke the screen right after it turned off with {key} in front: screen now stays on {FormatPatienceDurationPlain(rec.DisplayPatienceMinutes)} longer with {key} in front",
                 BeforeValue = beforeValue,
                 BeforeUpdatedUtc = beforeUtc
             });
@@ -3467,20 +3482,36 @@ public sealed partial class HeuristicBaselineTracker
             rec.PatienceMinutes = Math.Max(0.0, current - AppPatienceStepMinutes * 0.25);
         }
         rec.PatienceUpdatedUtc = nowUtc;
-        if (cameStraightBack && rec.PatienceMinutes > current)
+        if (cameStraightBack && rec.PatienceMinutes - beforeValue >= 0.25)
         {
             NoteLearned(new LearnedAdjustment
             {
                 AtUtc = nowUtc,
                 Kind = LearnedAdjustmentKind.AppSleepPatience,
                 Subject = key,
-                Description = $"You came straight back after a sleep with {key} in front: waiting {rec.PatienceMinutes:0.#}m longer when you leave {key} in front",
+                Description = $"You came straight back after a sleep with {key} in front: {FormatPatiencePhrase(rec.PatienceMinutes)} when you leave {key} in front",
                 BeforeValue = beforeValue,
                 BeforeUpdatedUtc = beforeUtc
             });
         }
         return rec.PatienceMinutes;
     }
+
+    public static string FormatPatienceDurationPlain(double minutes)
+    {
+        if (minutes < 1.0)
+        {
+            var secs = Math.Max(1, (int)Math.Round(minutes * 60.0));
+            return $"{secs}s";
+        }
+        var rounded = (int)Math.Round(minutes);
+        return $"{rounded} min";
+    }
+
+    public static string FormatPatiencePhrase(double minutes) =>
+        minutes < 1.0
+            ? $"waiting slightly longer (+{Math.Max(1, (int)Math.Round(minutes * 60.0))}s)"
+            : $"waiting {(int)Math.Round(minutes)} min longer";
 
     /// <summary>Counter-signal for earned patience when a long, clean absence completes without premature wake objections.</summary>
     public double DecayPatienceOnCleanAbsence(string? app, TimeSpan absenceDuration, DateTimeOffset nowUtc)
@@ -3687,14 +3718,14 @@ public sealed partial class HeuristicBaselineTracker
                 : Math.Max(0.0, current - AppDisplayPatienceStepMinutes * 0.2 * share);
             rec.DisplayPatienceUpdatedUtc = nowUtc;
             maxNew = Math.Max(maxNew, rec.DisplayPatienceMinutes);
-            if (premature && rec.DisplayPatienceMinutes > current)
+            if (premature && rec.DisplayPatienceMinutes - beforeValue >= 0.25)
             {
                 NoteLearned(new LearnedAdjustment
                 {
                     AtUtc = nowUtc,
                     Kind = LearnedAdjustmentKind.ActivityDisplayPatience,
                     Subject = key,
-                    Description = $"You woke the screen right after it turned off during {key}: displays now wait {rec.DisplayPatienceMinutes:0.#}m longer during {key}",
+                    Description = $"You woke the screen right after it turned off during {key}: displays now wait {FormatPatienceDurationPlain(rec.DisplayPatienceMinutes)} longer during {key}",
                     BeforeValue = beforeValue,
                     BeforeUpdatedUtc = beforeUtc
                 });
@@ -4791,8 +4822,248 @@ public sealed partial class HeuristicBaselineTracker
                 break;
             }
         }
+
+        if (target.Kind is LearnedAdjustmentKind.AppSleepPatience
+            or LearnedAdjustmentKind.AppDisplayPatience
+            or LearnedAdjustmentKind.ActivityDisplayPatience
+            or LearnedAdjustmentKind.MediaPatience
+            or LearnedAdjustmentKind.HibernateCaution
+            or LearnedAdjustmentKind.SignalTrust
+            or LearnedAdjustmentKind.AppCare)
+        {
+            _state.EnsureRoutinesNormalized();
+            var lockedKey = BuildLockedWaitKey(target.Kind, target.Subject);
+            var friendly = target.Kind switch
+            {
+                LearnedAdjustmentKind.AppSleepPatience => $"Sleep wait adjustment undone for {FriendlySubject(target.Subject)}",
+                LearnedAdjustmentKind.AppDisplayPatience => $"Screen-off wait adjustment undone for {FriendlySubject(target.Subject)}",
+                LearnedAdjustmentKind.ActivityDisplayPatience => $"Screen-off wait adjustment undone during {target.Subject.ToLowerInvariant()}",
+                LearnedAdjustmentKind.MediaPatience => "Media patience adjustment undone",
+                LearnedAdjustmentKind.HibernateCaution => "Hibernate caution adjustment undone",
+                LearnedAdjustmentKind.SignalTrust => $"Signal trust adjustment undone for {FormatSignalFriendlyName(target.Subject)}",
+                LearnedAdjustmentKind.AppCare => $"Background app priority undone for {FriendlySubject(target.Subject)}",
+                _ => $"Undid adjustment for {FriendlySubject(target.Subject)}"
+            };
+            _state.UndoneAdjustments.RemoveAll(u => string.Equals(u.Key, lockedKey, StringComparison.OrdinalIgnoreCase));
+            _state.UndoneAdjustments.Add(new UndoneAdjustmentRecord
+            {
+                Key = lockedKey,
+                Kind = target.Kind,
+                Subject = target.Subject,
+                PlainSummary = friendly,
+                UndoneAtUtc = nowUtc
+            });
+        }
+
         _state.LastSavedUtc = nowUtc;
         return undone;
+    }
+
+    public static string BuildLockedGameKey(string exeName)
+    {
+        var norm = GameDetectionClassifier.NormalizeFilterEntries([exeName]).FirstOrDefault() ?? exeName.Trim().ToLowerInvariant();
+        return $"game:{norm}";
+    }
+
+    public static string BuildLockedAppActivityKey(string appKey, ActivityFlags kind) =>
+        $"app-activity:{AppKey(appKey)}:{kind}";
+
+    public static string BuildLockedWaitKey(LearnedAdjustmentKind kind, string subject) =>
+        $"wait:{kind}:{subject.Trim().ToLowerInvariant()}";
+
+    public static string BuildLockedWakelockKey(string posteriorKey) =>
+        $"wakelock:{posteriorKey.Trim()}";
+
+    public static string BuildAlwaysAllowKey(string canonicalKey) =>
+        $"always-allow:{canonicalKey.Trim()}";
+
+    /// <summary>Suppresses behavioral game recognition for an ignored game executable (unified with General Ignore List).</summary>
+    public void SuppressGameLearning(string exeName, DateTimeOffset nowUtc)
+    {
+        var key = AppKey(exeName);
+        if (key.Length == 0)
+        {
+            return;
+        }
+        if (!_state.LearnedAppKinds.TryGetValue(key, out var rec) || rec is null)
+        {
+            rec = new LearnedAppKindRecord { LastSeenUtc = nowUtc };
+            _state.LearnedAppKinds[key] = rec;
+        }
+        rec.GameMinutes = 0;
+        rec.GameDays = 0;
+        rec.SuppressedKinds |= ActivityFlags.Gaming;
+        rec.LastSeenUtc = nowUtc;
+        _state.LastSavedUtc = nowUtc;
+    }
+
+    /// <summary>Clears game suppression so behavioral learning can recognize this executable again.</summary>
+    public bool RestoreGameLearning(string exeName, DateTimeOffset nowUtc)
+    {
+        var key = AppKey(exeName);
+        if (key.Length == 0 || !_state.LearnedAppKinds.TryGetValue(key, out var rec) || rec is null)
+        {
+            return false;
+        }
+        if ((rec.SuppressedKinds & ActivityFlags.Gaming) == 0)
+        {
+            return false;
+        }
+        rec.SuppressedKinds &= ~ActivityFlags.Gaming;
+        rec.LastSeenUtc = nowUtc;
+        _state.LastSavedUtc = nowUtc;
+        return true;
+    }
+
+    /// <summary>Returns all baseline-backed suppressions/undone items for the "Locked &amp; Ignored" list.</summary>
+    public IReadOnlyList<LockedOrIgnoredItem> GetLockedOrIgnoredItemsFromBaseline()
+    {
+        _state.EnsureRoutinesNormalized();
+        var items = new List<LockedOrIgnoredItem>();
+
+        foreach (var (rawKey, rec) in _state.LearnedAppKinds)
+        {
+            if (rec is null || rec.SuppressedKinds == ActivityFlags.Normal)
+            {
+                continue;
+            }
+            var nonGame = rec.SuppressedKinds & ~ActivityFlags.Gaming;
+            if (nonGame != ActivityFlags.Normal)
+            {
+                var subject = FriendlySubject(rawKey);
+                items.Add(new LockedOrIgnoredItem(
+                    BuildLockedAppActivityKey(rawKey, nonGame),
+                    LockedOverrideKind.SuppressedAppActivity,
+                    "Ignored app",
+                    subject,
+                    $"Stopped recognizing {subject} as {nonGame} automatically.",
+                    rec.LastSeenUtc == default ? DateTimeOffset.UtcNow : rec.LastSeenUtc));
+            }
+        }
+
+        foreach (var u in _state.UndoneAdjustments)
+        {
+            var subject = FriendlySubject(u.Subject);
+            items.Add(new LockedOrIgnoredItem(
+                u.Key,
+                LockedOverrideKind.UndoneWaitShift,
+                "Undone change",
+                subject,
+                u.PlainSummary,
+                u.UndoneAtUtc));
+        }
+
+        foreach (var (postKey, wp) in _state.WakelockPosteriors)
+        {
+            if (wp is null || !wp.AutoIgnoreSuppressedByUndo)
+            {
+                continue;
+            }
+            var subject = FriendlySubject(!string.IsNullOrWhiteSpace(wp.CallerName) ? wp.CallerName : wp.CallerKey);
+            items.Add(new LockedOrIgnoredItem(
+                BuildLockedWakelockKey(postKey),
+                LockedOverrideKind.UndoneWakelockIgnore,
+                "Always Allowed",
+                subject,
+                $"Auto-ignore undone for {subject}; WakeGuard won't auto-ignore its power lock.",
+                wp.LastUpdatedUtc == default ? DateTimeOffset.UtcNow : wp.LastUpdatedUtc));
+        }
+
+        return items;
+    }
+
+    /// <summary>Returns canonical/caller keys whose wakelock auto-ignore was explicitly undone by the user.</summary>
+    public IReadOnlySet<string> GetSuppressedWakelockKeys()
+    {
+        var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (postKey, wp) in _state.WakelockPosteriors)
+        {
+            if (wp is null || !wp.AutoIgnoreSuppressedByUndo)
+            {
+                continue;
+            }
+            keys.Add(postKey);
+            if (!string.IsNullOrWhiteSpace(wp.CallerKey))
+            {
+                keys.Add(wp.CallerKey);
+            }
+            if (!string.IsNullOrWhiteSpace(wp.CallerName))
+            {
+                keys.Add(wp.CallerName);
+            }
+        }
+        return keys;
+    }
+
+    /// <summary>Restores a baseline-backed locked item so learning resumes normally.</summary>
+    public (bool Restored, string? Subject, string? CanonicalWakelockKey) RestoreLockedItemInBaseline(string key, DateTimeOffset nowUtc)
+    {
+        if (string.IsNullOrWhiteSpace(key))
+        {
+            return (false, null, null);
+        }
+        _state.EnsureRoutinesNormalized();
+
+        if (key.StartsWith("game:", StringComparison.OrdinalIgnoreCase))
+        {
+            var exe = key["game:".Length..].Trim();
+            var restored = RestoreGameLearning(exe, nowUtc);
+            return (restored, exe, null);
+        }
+
+        if (key.StartsWith("app-activity:", StringComparison.OrdinalIgnoreCase))
+        {
+            var rest = key["app-activity:".Length..];
+            var colon = rest.LastIndexOf(':');
+            if (colon > 0)
+            {
+                var appKey = AppKey(rest[..colon]);
+                var flagText = rest[(colon + 1)..];
+                if (_state.LearnedAppKinds.TryGetValue(appKey, out var rec) && rec is not null)
+                {
+                    if (Enum.TryParse<ActivityFlags>(flagText, ignoreCase: true, out var parsed))
+                    {
+                        rec.SuppressedKinds &= ~parsed;
+                    }
+                    else
+                    {
+                        rec.SuppressedKinds &= ActivityFlags.Gaming;
+                    }
+                    rec.LastSeenUtc = nowUtc;
+                    _state.LastSavedUtc = nowUtc;
+                    return (true, FriendlySubject(appKey), null);
+                }
+            }
+            return (false, null, null);
+        }
+
+        if (key.StartsWith("wait:", StringComparison.OrdinalIgnoreCase))
+        {
+            var match = _state.UndoneAdjustments.FirstOrDefault(u => string.Equals(u.Key, key, StringComparison.OrdinalIgnoreCase));
+            if (match is not null)
+            {
+                _state.UndoneAdjustments.Remove(match);
+                _state.LastSavedUtc = nowUtc;
+                return (true, FriendlySubject(match.Subject), null);
+            }
+            return (false, null, null);
+        }
+
+        if (key.StartsWith("wakelock:", StringComparison.OrdinalIgnoreCase))
+        {
+            var postKey = key["wakelock:".Length..];
+            if (_state.WakelockPosteriors.TryGetValue(postKey, out var wp) && wp is not null && wp.AutoIgnoreSuppressedByUndo)
+            {
+                wp.AutoIgnoreSuppressedByUndo = false;
+                wp.LastUpdatedUtc = nowUtc;
+                _state.LastSavedUtc = nowUtc;
+                var subject = FriendlySubject(!string.IsNullOrWhiteSpace(wp.CallerName) ? wp.CallerName : wp.CallerKey);
+                return (true, subject, wp.CallerKey);
+            }
+            return (false, null, null);
+        }
+
+        return (false, null, null);
     }
 
     public AppCareVerdict GetAppCare(string? nameOrPath)

@@ -153,7 +153,7 @@ public static class SleepControlTechnicalDetailsFormatter
         }
         if (sevenDayOutcomes is not null)
         {
-            sb.AppendLine($"7-Day Outcomes:     {sevenDayOutcomes.PrematureSleeps} premature sleeps ({sevenDayOutcomes.Sleeps} total) | {sevenDayOutcomes.AwakeWhileAwayMinutes:F0}m awake while away");
+            sb.AppendLine($"7-Day Outcomes:     {sevenDayOutcomes.PrematureSleeps} premature {(sevenDayOutcomes.PrematureSleeps == 1 ? "sleep" : "sleeps")} ({sevenDayOutcomes.Sleeps} total) | {sevenDayOutcomes.AwakeWhileAwayMinutes:F0}m awake while away");
         }
         if (learningConfidence is not null)
         {

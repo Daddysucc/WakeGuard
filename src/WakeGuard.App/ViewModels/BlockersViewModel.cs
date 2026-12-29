@@ -26,25 +26,67 @@ public sealed class BlockerEntityRowViewModel : ObservableObject
         _ => CallerTypeText
     };
     public string CanonicalName => Entity.CanonicalName;
+    public string DisplayName => FormatCleanCallerName(Entity.CanonicalName);
     public string CanonicalKey => Entity.CanonicalKey;
     public EntityStatus Status => Entity.Status;
     public bool IsDrifted => Entity.IsDrifted;
     public bool IsExternal => Entity.Status == EntityStatus.External;
+    public bool HasActiveTempMitigation { get; set; }
+    public DateTimeOffset? TempMitigationExpiresUtc { get; set; }
+    public bool IsHeuristicAlwaysAllowed { get; set; }
+    public bool ShowClearAlwaysAllow => Entity.Status == EntityStatus.Allowed || IsHeuristicAlwaysAllowed;
     public bool ShowUnblock => (Entity.Status == EntityStatus.Blocked && !Entity.IsDrifted) || Entity.Status == EntityStatus.External;
     public string StatusBadgeText => Entity.IsDrifted
         ? "Drifted"
-        : Entity.Status switch
-        {
-            EntityStatus.Blocked => "Overridden",
-            EntityStatus.External => "Overridden (OS)",
-            EntityStatus.Unblocked => "Allowed",
-            EntityStatus.Allowed => "Always Allowed",
-            _ => Entity.Status.ToString()
-        };
-    public string StatusToolTip => PlainEnglishTooltips.ExplainEntityStatus(Entity.Status, Entity.IsDrifted);
-    public bool IsStatusOk => Entity.Status == EntityStatus.Blocked && !Entity.IsDrifted;
+        : HasActiveTempMitigation && Entity.Status != EntityStatus.Blocked
+            ? "Temp Overridden"
+            : IsHeuristicAlwaysAllowed && Entity.Status != EntityStatus.Blocked
+                ? "Always Allowed"
+                : Entity.Status switch
+                {
+                    EntityStatus.Blocked => "Overridden",
+                    EntityStatus.External => "Overridden (OS)",
+                    EntityStatus.Unblocked => "Allowed",
+                    EntityStatus.Allowed => "Always Allowed",
+                    _ => Entity.Status.ToString()
+                };
+    public string StatusToolTip => HasActiveTempMitigation && Entity.Status != EntityStatus.Blocked
+        ? TempMitigationExpiresUtc is { } exp
+            ? $"Temporarily overridden by Heuristic Auto-Sleep until {DisplayFormatHelper.FormatLocalTimestamp(exp)}."
+            : "Temporarily overridden by Heuristic Auto-Sleep."
+        : IsHeuristicAlwaysAllowed && Entity.Status != EntityStatus.Blocked
+            ? "Pinned Always Allowed — Heuristic will never auto-ignore this caller's power lock."
+            : PlainEnglishTooltips.ExplainEntityStatus(Entity.Status, Entity.IsDrifted);
+    // Muted neutral styling for overridden states (reserve bright green for active/clear)
+    public bool IsStatusOk => false;
     public bool IsStatusWarn => Entity.IsDrifted || Entity.Status == EntityStatus.External;
-    public bool IsStatusAccent => Entity.Status == EntityStatus.Allowed;
+    public bool IsStatusAccent => (Entity.Status == EntityStatus.Allowed || IsHeuristicAlwaysAllowed) && !HasActiveTempMitigation && Entity.Status != EntityStatus.Blocked;
+
+    public static string FormatCleanCallerName(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return string.Empty;
+        }
+        var trimmed = raw.Trim();
+        // Preserve trailing service suffix like " (defragsvc)"
+        var suffix = string.Empty;
+        if (trimmed.EndsWith(')'))
+        {
+            var openIdx = trimmed.LastIndexOf(" (", StringComparison.Ordinal);
+            if (openIdx > 0 && (trimmed[..openIdx].Contains('\\') || trimmed[..openIdx].Contains('/')))
+            {
+                suffix = trimmed[openIdx..];
+                trimmed = trimmed[..openIdx].Trim();
+            }
+        }
+        var lastSep = trimmed.LastIndexOfAny(['\\', '/']);
+        if (lastSep >= 0 && lastSep + 1 < trimmed.Length)
+        {
+            return trimmed[(lastSep + 1)..] + suffix;
+        }
+        return trimmed + suffix;
+    }
     public string ToggleLabel => ShowUnblock ? "Restore" : "Override";
     public string ActionToolTip => ShowUnblock
         ? "Remove the Windows override for this item (keeps historical logs)."
@@ -58,11 +100,11 @@ public sealed class BlockerEntityRowViewModel : ObservableObject
         Entity.LastSeenUtc != default
             ? Entity.LastSeenUtc
             : (Entity.LastViolationUtc ?? Entity.DateAddedUtc);
-    public string LastOccurrenceText => LastOccurrenceUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm");
+    public string LastOccurrenceText => DisplayFormatHelper.FormatLocalTimestamp(LastOccurrenceUtc);
     public string LastSeenToolTip =>
         Entity.LastViolationUtc is { } lv
-            ? $"Last seen: {LastOccurrenceUtc.ToLocalTime():yyyy-MM-dd HH:mm}\nLast timeout violation: {lv.ToLocalTime():yyyy-MM-dd HH:mm}"
-            : $"Last seen: {LastOccurrenceUtc.ToLocalTime():yyyy-MM-dd HH:mm}";
+            ? $"Last seen: {DisplayFormatHelper.FormatLocalTimestamp(LastOccurrenceUtc)}\nLast timeout violation: {DisplayFormatHelper.FormatLocalTimestamp(lv)}"
+            : $"Last seen: {DisplayFormatHelper.FormatLocalTimestamp(LastOccurrenceUtc)}";
     public int TotalViolations => Entity.TotalViolationCount;
     public PowerRequestTypeFlags EffectiveFlags =>
         Entity.DesiredOverrideTypes != PowerRequestTypeFlags.None
@@ -85,7 +127,11 @@ public sealed class BlockerEntityRowViewModel : ObservableObject
     public string RequestTypesToolTip => PlainEnglishTooltips.ExplainRequestFlags(EffectiveFlags);
     public string? ResolvedPath => Entity.ResolvedPath;
     public bool HasResolvedPath => !string.IsNullOrWhiteSpace(Entity.ResolvedPath);
-    public string NameToolTip => HasResolvedPath ? $"{CanonicalName}\n{ResolvedPath}" : CanonicalName;
+    public string NameToolTip => HasResolvedPath
+        ? $"{DisplayName}\n{ResolvedPath}"
+        : !string.Equals(DisplayName, CanonicalName, StringComparison.Ordinal)
+            ? $"{DisplayName}\n{CanonicalName}"
+            : CanonicalName;
     public bool IsProcess => Entity.CallerType == CallerType.Process;
     public Bitmap? ExeIcon => IsProcess ? ShellIconHelper.GetSmallExeIcon(Entity.ResolvedPath) : null;
 
@@ -97,6 +143,9 @@ public sealed class BlockerEntityRowViewModel : ObservableObject
         NewDriverHardwareRawName = fresh.NewDriverHardwareRawName;
         HasDisplayViolation = fresh.HasDisplayViolation;
         HasSleepViolation = fresh.HasSleepViolation;
+        HasActiveTempMitigation = fresh.HasActiveTempMitigation;
+        TempMitigationExpiresUtc = fresh.TempMitigationExpiresUtc;
+        IsHeuristicAlwaysAllowed = fresh.IsHeuristicAlwaysAllowed;
         OnPropertyChanged(string.Empty);
     }
 }
@@ -131,6 +180,10 @@ public sealed partial class BlockersViewModel : ObservableObject
     private readonly MonitoringService _monitoring;
     private readonly DialogService _dialogService;
     private readonly Action<string?, bool> _notifyFeedback;
+    private readonly Func<IReadOnlyList<TemporaryMitigationRecord>>? _getActiveMitigations;
+    private readonly Func<IReadOnlySet<string>>? _getAlwaysAllowedKeys;
+    private readonly Func<string, Task<bool>>? _restoreAlwaysAllowed;
+    private readonly Action? _onCrossViewMutated;
 
     private List<BlockerEntityRowViewModel> _allRows = [];
     private IReadOnlyDictionary<long, DriverHardwareIdDrift> _activeDrifts = new Dictionary<long, DriverHardwareIdDrift>();
@@ -142,13 +195,21 @@ public sealed partial class BlockersViewModel : ObservableObject
         OverrideManagementService overrideService,
         MonitoringService monitoring,
         DialogService dialogService,
-        Action<string?, bool> notifyFeedback)
+        Action<string?, bool> notifyFeedback,
+        Func<IReadOnlyList<TemporaryMitigationRecord>>? getActiveMitigations = null,
+        Func<IReadOnlySet<string>>? getAlwaysAllowedKeys = null,
+        Func<string, Task<bool>>? restoreAlwaysAllowed = null,
+        Action? onCrossViewMutated = null)
     {
         _store = store;
         _overrideService = overrideService;
         _monitoring = monitoring;
         _dialogService = dialogService;
         _notifyFeedback = notifyFeedback;
+        _getActiveMitigations = getActiveMitigations;
+        _getAlwaysAllowedKeys = getAlwaysAllowedKeys;
+        _restoreAlwaysAllowed = restoreAlwaysAllowed;
+        _onCrossViewMutated = onCrossViewMutated;
 
         ReloadFromStore();
     }
@@ -242,18 +303,32 @@ public sealed partial class BlockersViewModel : ObservableObject
             }
         }
 
+        var activeMitigations = _getActiveMitigations?.Invoke() ?? [];
+        var alwaysAllowedKeys = _getAlwaysAllowedKeys?.Invoke();
         _allRows = entities
             .Select(e =>
             {
                 badgeMap.TryGetValue(e.Id, out var badges);
                 _activeDrifts.TryGetValue(e.Id, out var hwDrift);
+                var mit = activeMitigations.FirstOrDefault(m =>
+                    string.Equals(m.CanonicalKey, e.CanonicalKey, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(m.TargetName, e.CanonicalName, StringComparison.OrdinalIgnoreCase));
+                var cleanName = BlockerEntityRowViewModel.FormatCleanCallerName(e.CanonicalName);
+                var isAlways = e.Status == EntityStatus.Allowed
+                    || (alwaysAllowedKeys is not null && (
+                        alwaysAllowedKeys.Contains(e.CanonicalKey)
+                        || alwaysAllowedKeys.Contains(e.CanonicalName)
+                        || alwaysAllowedKeys.Contains(cleanName)));
                 return new BlockerEntityRowViewModel
                 {
                     Entity = e,
                     HasDisplayViolation = badges.HasDisplay || (e.ObservedRequestTypes & PowerRequestTypeFlags.Display) != 0,
                     HasSleepViolation = badges.HasSleep || (e.ObservedRequestTypes & (PowerRequestTypeFlags.System | PowerRequestTypeFlags.AwayMode | PowerRequestTypeFlags.Execution)) != 0,
                     HasDriverHardwareIdDrift = hwDrift is not null,
-                    NewDriverHardwareRawName = hwDrift?.NewBlockingRawNames.FirstOrDefault()
+                    NewDriverHardwareRawName = hwDrift?.NewBlockingRawNames.FirstOrDefault(),
+                    HasActiveTempMitigation = mit is not null,
+                    TempMitigationExpiresUtc = mit?.ExpiresUtc,
+                    IsHeuristicAlwaysAllowed = isAlways
                 };
             })
             .OrderByDescending(r => r.LastOccurrenceUtc)
@@ -312,9 +387,9 @@ public sealed partial class BlockersViewModel : ObservableObject
                 var statusMatch = SelectedStatusFilter switch
                 {
                     "Drifted" => row.IsDrifted,
-                    "Overridden" or "Blocked" => row.Status == EntityStatus.Blocked,
+                    "Overridden" or "Blocked" => row.Status == EntityStatus.Blocked || row.HasActiveTempMitigation,
                     "Allowed" or "Unblocked" => row.Status == EntityStatus.Unblocked,
-                    "Always Allowed" => row.Status == EntityStatus.Allowed,
+                    "Always Allowed" => row.Status == EntityStatus.Allowed || row.IsHeuristicAlwaysAllowed,
                     "Overridden (OS)" or "External" => row.Status == EntityStatus.External,
                     _ => true
                 };
@@ -365,7 +440,7 @@ public sealed partial class BlockersViewModel : ObservableObject
         }
 
         SelectedNoteDraft = row.Entity.UserNote ?? string.Empty;
-        SelectedDateAddedText = row.Entity.DateAddedUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm");
+        SelectedDateAddedText = DisplayFormatHelper.FormatLocalTimestamp(row.Entity.DateAddedUtc);
         SelectedResolvedPath = row.Entity.ResolvedPath ?? string.Empty;
 
         var rawTarget = ResolvePrimaryRawName(row.Entity);
@@ -400,7 +475,7 @@ public sealed partial class BlockersViewModel : ObservableObject
 
             SelectedViolations.Add(new EntityViolationHistoryItem
             {
-                TimestampText = v.StartedUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm"),
+                TimestampText = DisplayFormatHelper.FormatLocalTimestamp(v.StartedUtc),
                 KindText = kind,
                 DurationText = $"+{v.DurationOverTimeoutSec}s over {v.ConfiguredTimeoutSec}s",
                 PlanName = v.ActivePlanName,
@@ -418,7 +493,7 @@ public sealed partial class BlockersViewModel : ObservableObject
             var next = string.IsNullOrWhiteSpace(log.NewValue) ? "none" : log.NewValue;
             SelectedChangeLog.Add(new EntityChangeHistoryItem
             {
-                TimestampText = log.TimestampUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss"),
+                TimestampText = DisplayFormatHelper.FormatLocalTimestamp(log.TimestampUtc),
                 ActionText = log.ActionType.ToString(),
                 TransitionText = $"{prev} → {next}",
                 InitiatorText = log.Initiator.ToString(),
@@ -692,6 +767,46 @@ public sealed partial class BlockersViewModel : ObservableObject
 
         _notifyFeedback($"{row.CanonicalName} marked as Allowed.", false);
         ReloadFromStore();
+        _onCrossViewMutated?.Invoke();
+        await _monitoring.TriggerRefreshAsync(forceOverrideRefresh: true);
+    }
+
+    [RelayCommand]
+    private async Task ClearAlwaysAllowAsync(BlockerEntityRowViewModel? row)
+    {
+        if (row is null || !row.ShowClearAlwaysAllow)
+        {
+            return;
+        }
+
+        if (_restoreAlwaysAllowed is not null)
+        {
+            await _restoreAlwaysAllowed(HeuristicBaselineTracker.BuildAlwaysAllowKey(row.CanonicalKey));
+        }
+
+        var fresh = _store.GetEntityByCanonicalKey(row.CanonicalKey, includeInstances: false);
+        if (fresh is not null && fresh.Status == EntityStatus.Allowed)
+        {
+            fresh.Status = EntityStatus.Unblocked;
+            fresh.IsManaged = false;
+            _store.UpsertEntity(fresh);
+            _store.AppendChangeLog(new ChangeLogEntry
+            {
+                TimestampUtc = DateTimeOffset.UtcNow,
+                ActionType = ChangeActionType.EntityStatusChanged,
+                EntityId = fresh.Id,
+                SettingKey = $"restored:{HeuristicBaselineTracker.BuildAlwaysAllowKey(row.CanonicalKey)}",
+                TargetDescription = $"Restored {row.DisplayName}",
+                PreviousValue = "Always Allowed",
+                NewValue = "Allowed",
+                Succeeded = true,
+                Initiator = ChangeInitiator.User
+            });
+        }
+
+        _notifyFeedback($"Cleared Always Allowed for {row.DisplayName} — Heuristic resumed normal scoring.", false);
+        ReloadFromStore();
+        _onCrossViewMutated?.Invoke();
         await _monitoring.TriggerRefreshAsync(forceOverrideRefresh: true);
     }
 

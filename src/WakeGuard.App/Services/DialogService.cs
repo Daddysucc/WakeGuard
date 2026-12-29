@@ -160,6 +160,30 @@ public sealed class DialogService
         return accepted;
     }
 
+    public async Task<(bool Confirmed, bool OptionChecked)> ConfirmDestructiveActionAsync(
+        string title,
+        string header,
+        string description,
+        string confirmButtonText,
+        bool isDestructive,
+        string? detailsNote = null,
+        string? checkboxLabel = null,
+        bool checkboxDefault = true)
+    {
+        var dlg = new DestructiveConfirmationDialog(
+            title,
+            header,
+            description,
+            confirmButtonText,
+            isDestructive,
+            detailsNote,
+            checkboxLabel,
+            checkboxDefault);
+
+        var accepted = await ShowDialogSafeAsync<bool>(dlg);
+        return (accepted, dlg.IsOptionChecked);
+    }
+
     public async Task<PowerRequestTypeFlags?> PromptEditRequestTypesAsync(
         string title,
         PowerRequestTypeFlags preCheckedFlags)

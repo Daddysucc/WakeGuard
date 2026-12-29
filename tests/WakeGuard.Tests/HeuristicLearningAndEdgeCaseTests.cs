@@ -185,7 +185,7 @@ public sealed class HeuristicLearningAndEdgeCaseTests
 
         var r = eval.Evaluate(cfg, Snap(inputIdle: TimeSpan.FromSeconds(1)), T0.AddSeconds(30));
 
-        Assert.Contains("legitimate", r.PostWakeObservationNote, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("normal wake", r.PostWakeObservationNote, StringComparison.OrdinalIgnoreCase);
         Assert.Empty(r.RecentGhostWakes!);
     }
 

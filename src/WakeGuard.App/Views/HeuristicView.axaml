@@ -25,16 +25,6 @@
                         Content="Delay +15m"
                         Command="{Binding Delay15MinCommand}"
                         ToolTip.Tip="Push sleep out by 15 minutes and increase current-session patience." />
-                    <Button
-                        Theme="{StaticResource GhostButton}"
-                        Content="Reset Learning"
-                        Command="{Binding ResetBaselineCommand}"
-                        ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.HeuristicResetBaselineTooltip}" />
-                    <Button
-                        Theme="{StaticResource GhostButton}"
-                        Content="{Binding DetailToggleLabel}"
-                        Command="{Binding ToggleDetailsCommand}"
-                        ToolTip.Tip="Show or hide technical diagnostics for debugging." />
                 </StackPanel>
             </Grid>
 
@@ -311,13 +301,32 @@
                 <!-- Card 3: What Changed & Why -->
                 <Border x:Name="WhatChangedCard" Grid.Column="2" Classes="card" Padding="16,14">
                     <StackPanel Spacing="10">
-                        <StackPanel Spacing="2">
-                            <TextBlock Classes="card-title" Text="What Changed &amp; Why" />
-                            <TextBlock
-                                Classes="card-subtitle"
-                                Text="Recent habit updates WakeGuard learned from your activity, with Undo or Ignore where available." />
-                        </StackPanel>
-                        <Border Classes="inset" Padding="10,8" IsVisible="{Binding HasNoLearningChanges}">
+                        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10">
+                            <StackPanel Grid.Column="0" Spacing="2">
+                                <TextBlock Classes="card-title" Text="What Changed &amp; Why" />
+                                <TextBlock
+                                    Classes="card-subtitle"
+                                    Text="Recent habit updates and active ignores you can review or restore." />
+                            </StackPanel>
+                            <Border Grid.Column="1" Classes="segmented" VerticalAlignment="Top">
+                                <StackPanel Orientation="Horizontal" Spacing="2">
+                                    <Button
+                                        x:Name="RecentChangesTabButton"
+                                        Theme="{StaticResource SegmentButton}"
+                                        Classes.on="{Binding IsRecentTabSelected}"
+                                        Content="Recent"
+                                        Command="{Binding SelectRecentChangesTabCommand}" />
+                                    <Button
+                                        x:Name="LockedIgnoredTabButton"
+                                        Theme="{StaticResource SegmentButton}"
+                                        Classes.on="{Binding IsLockedTabSelected}"
+                                        Content="{Binding LockedTabLabel}"
+                                        Command="{Binding SelectLockedIgnoredTabCommand}" />
+                                </StackPanel>
+                            </Border>
+                        </Grid>
+
+                        <Border Classes="inset" Padding="10,8" IsVisible="{Binding ShowRecentEmptyState}">
                             <TextBlock
                                 Text="No habit updates recorded yet. As you step away, delay sleep, or use your PC, WakeGuard will explain every adjustment here."
                                 FontSize="12"
@@ -327,7 +336,7 @@
                         <ScrollViewer
                             x:Name="LearnedFromYouScrollViewer"
                             MaxHeight="260"
-                            IsVisible="{Binding HasLearningChanges}"
+                            IsVisible="{Binding ShowRecentList}"
                             VerticalScrollBarVisibility="Auto"
                             HorizontalScrollBarVisibility="Disabled">
                             <ItemsControl ItemsSource="{Binding LearningChanges}">
@@ -362,13 +371,79 @@
                                                 </StackPanel>
                                                 <Button
                                                     Grid.Column="1"
-                                                    Content="{Binding ActionLabel}"
+                                                    Width="92"
+                                                    MaxWidth="92"
+                                                    HorizontalContentAlignment="Center"
+                                                    Content="{Binding DisplayActionLabel}"
                                                     IsVisible="{Binding CanUndo}"
                                                     Theme="{StaticResource SecondaryButton}"
+                                                    Classes.confirm-armed="{Binding IsConfirmArmed}"
                                                     VerticalAlignment="Center"
+                                                    LostFocus="OnConfirmButtonLostFocus"
                                                     ToolTip.Tip="{Binding ActionToolTip}"
                                                     Command="{Binding $parent[UserControl].((vm:HeuristicViewModel)DataContext).UndoLearnedAdjustmentCommand}"
                                                     CommandParameter="{Binding ReversibleAdjustmentId}" />
+                                            </Grid>
+                                        </Border>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </ScrollViewer>
+
+                        <Border Classes="inset" Padding="10,8" IsVisible="{Binding ShowLockedEmptyState}">
+                            <TextBlock
+                                Text="Nothing is locked or ignored right now. Games you ignore, adjustments you undo, and Always Allowed power locks will appear here."
+                                FontSize="12"
+                                Foreground="{DynamicResource TextMutedBrush}"
+                                TextWrapping="Wrap" />
+                        </Border>
+                        <ScrollViewer
+                            x:Name="LockedIgnoredScrollViewer"
+                            MaxHeight="260"
+                            IsVisible="{Binding ShowLockedList}"
+                            VerticalScrollBarVisibility="Auto"
+                            HorizontalScrollBarVisibility="Disabled">
+                            <ItemsControl ItemsSource="{Binding LockedOrIgnoredItems}">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate x:DataType="vm:LockedOrIgnoredRowViewModel">
+                                        <Border Classes="inset" Padding="10,8" Margin="0,0,0,6">
+                                            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10">
+                                                <StackPanel Grid.Column="0" Spacing="3">
+                                                    <WrapPanel Orientation="Horizontal">
+                                                        <Border Classes="req-tag" Margin="0,0,6,2">
+                                                            <TextBlock Text="{Binding CategoryLabel}" FontSize="10.5" Foreground="{DynamicResource AccentTextBrush}" />
+                                                        </Border>
+                                                        <TextBlock
+                                                            Classes="tnum"
+                                                            Text="{Binding WhenText}"
+                                                            FontSize="11"
+                                                            Foreground="{DynamicResource TextMutedBrush}"
+                                                            VerticalAlignment="Center"
+                                                            Margin="0,0,0,2" />
+                                                    </WrapPanel>
+                                                    <TextBlock
+                                                        Text="{Binding Subject}"
+                                                        FontSize="12.5"
+                                                        FontWeight="SemiBold"
+                                                        Foreground="{DynamicResource TextPrimaryBrush}"
+                                                        TextWrapping="Wrap" />
+                                                    <TextBlock
+                                                        Text="{Binding PlainSummary}"
+                                                        FontSize="11.5"
+                                                        Foreground="{DynamicResource TextSecondaryBrush}"
+                                                        TextWrapping="Wrap" />
+                                                </StackPanel>
+                                                <Button
+                                                    Grid.Column="1"
+                                                    Width="92"
+                                                    MaxWidth="92"
+                                                    HorizontalContentAlignment="Center"
+                                                    Content="Restore"
+                                                    Theme="{StaticResource SecondaryButton}"
+                                                    VerticalAlignment="Center"
+                                                    ToolTip.Tip="Resume automatic learning for this item"
+                                                    Command="{Binding $parent[UserControl].((vm:HeuristicViewModel)DataContext).RestoreLockedItemCommand}"
+                                                    CommandParameter="{Binding Key}" />
                                             </Grid>
                                         </Border>
                                     </DataTemplate>
@@ -404,7 +479,7 @@
 
                         <controls:SettingRowControl
                             Title="Keep a decision log"
-                            Description="Local only, last 14 days: lets its judgement be replayed and checked"
+                            Description="Local only, last 14 days: lets its judgment be replayed and checked"
                             IsChecked="{Binding KeepDecisionLog}"
                             ToggleToolTip="{x:Static svc:PlainEnglishTooltips.KeepDecisionLogTooltip}" />
 
@@ -536,7 +611,7 @@
                 </Border>
 
                 <!-- Right Card: Live Awareness & Media Policy -->
-                <Border Grid.Column="2" Classes="card" Padding="16,14">
+                <Border Grid.Column="2" Classes="card" Padding="16,14" VerticalAlignment="Top">
                     <StackPanel Spacing="12">
                         <TextBlock Classes="card-title" Text="Media, Game &amp; Remote Awareness" />
 
@@ -606,9 +681,9 @@
                                     Foreground="{DynamicResource TextMutedBrush}"
                                     TextWrapping="Wrap" />
                                 <Button
-                                    Theme="{StaticResource GhostButton}"
+                                    Theme="{StaticResource LinkButton}"
                                     HorizontalAlignment="Left"
-                                    Content="Configure in General"
+                                    Content="Configure in General &#x2192;"
                                     Command="{Binding OpenGeneralSettingsCommand}"
                                     ToolTip.Tip="Open General settings to edit shared presence, games, remote streaming, and startup behavior." />
                             </StackPanel>
@@ -664,14 +739,30 @@
                                 Classes="data-table"
                                 MaxHeight="340"
                                 ScrollViewer.VerticalScrollBarVisibility="Auto"
+                                ScrollViewer.HorizontalScrollBarVisibility="Disabled"
                                 ItemsSource="{Binding SignalRows}">
+                                <ListBox.ItemsPanel>
+                                    <ItemsPanelTemplate>
+                                        <StackPanel />
+                                    </ItemsPanelTemplate>
+                                </ListBox.ItemsPanel>
+                                <ListBox.Styles>
+                                    <Style Selector="ListBox.data-table > ListBoxItem">
+                                        <Setter Property="MinHeight" Value="38" />
+                                        <Setter Property="Height" Value="38" />
+                                        <Setter Property="MaxHeight" Value="38" />
+                                    </Style>
+                                </ListBox.Styles>
                                 <ListBox.ItemTemplate>
                                     <DataTemplate x:DataType="vm:HeuristicSignalRowViewModel">
                                         <Border
                                             Classes="table-row"
-                                            Padding="16,8"
+                                            Height="38"
+                                            MinHeight="38"
+                                            MaxHeight="38"
+                                            Padding="16,0"
                                             ToolTip.Tip="{Binding RowToolTipText}">
-                                            <Grid ColumnSpacing="12" MinHeight="28">
+                                            <Grid ColumnSpacing="12" Height="38">
                                                 <Grid.ColumnDefinitions>
                                                     <ColumnDefinition Width="0.35*" MinWidth="136" />
                                                     <ColumnDefinition Width="96" />
@@ -776,8 +867,8 @@
                                                     Foreground="{DynamicResource TextMutedBrush}"
                                                     HorizontalAlignment="Stretch"
                                                     TextAlignment="Right"
-                                                    MaxLines="2"
-                                                    TextWrapping="Wrap"
+                                                    MaxLines="1"
+                                                    TextWrapping="NoWrap"
                                                     TextTrimming="CharacterEllipsis"
                                                     VerticalAlignment="Center"
                                                     ToolTip.Tip="{Binding RowToolTipText}" />
@@ -792,7 +883,7 @@
             </Border>
 
             <!-- Stuck Keep-Awakes, Ghost Wakes & Reversible Self-Probing -->
-            <Border Classes="card" Padding="16,14">
+            <Border x:Name="StuckPowerLocksCard" Classes="card" Padding="16,14">
                 <StackPanel Spacing="12">
                     <TextBlock Classes="card-title" Text="Stuck Power Locks &amp; Unintended Wakes" />
 
@@ -889,7 +980,7 @@
 
                     <controls:SettingRowControl
                         Title="Allow temporary reversible OS mitigations"
-                        Description="Permits temporary overrides and device wake-arm mitigations with automatic TTL and re-observation probes."
+                        Description="Permits temporary overrides and device wake-arm mitigations with automatic expiry and periodic re-checks."
                         IsChecked="{Binding EnableTemporarySystemMitigations}"
                         ToggleToolTip="{x:Static svc:PlainEnglishTooltips.HeuristicTempSystemMitigationsTooltip}" />
 
@@ -975,21 +1066,33 @@
                                             </StackPanel>
                                             <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
                                                 <Button
-                                                    Content="Probe Now"
-                                                    Theme="{StaticResource GhostButton}"
+                                                    Width="112"
+                                                    HorizontalContentAlignment="Center"
+                                                    Content="Re-check Now"
+                                                    Theme="{StaticResource SecondaryButton}"
                                                     ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.MitigationProbeNowTooltip}"
                                                     Command="{Binding $parent[UserControl].((vm:HeuristicViewModel)DataContext).ProbeMitigationNowCommand}"
                                                     CommandParameter="{Binding MitigationId}" />
                                                 <Button
-                                                    Content="Always Allow"
+                                                    Width="106"
+                                                    MaxWidth="106"
+                                                    HorizontalContentAlignment="Center"
+                                                    Content="{Binding AlwaysAllowLabel}"
                                                     Theme="{StaticResource SecondaryButton}"
+                                                    Classes.confirm-armed="{Binding IsAlwaysAllowArmed}"
+                                                    LostFocus="OnConfirmButtonLostFocus"
                                                     ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.MitigationAlwaysAllowTooltip}"
                                                     Command="{Binding $parent[UserControl].((vm:HeuristicViewModel)DataContext).AlwaysAllowMitigationCommand}"
                                                     CommandParameter="{Binding MitigationId}" />
                                                 <Button
-                                                    Content="Undo"
+                                                    Width="92"
+                                                    MaxWidth="92"
+                                                    HorizontalContentAlignment="Center"
+                                                    Content="{Binding UndoLabel}"
                                                     Theme="{StaticResource SecondaryButton}"
                                                     Classes="danger"
+                                                    Classes.confirm-armed="{Binding IsUndoArmed}"
+                                                    LostFocus="OnConfirmButtonLostFocus"
                                                     ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.MitigationUndoTooltip}"
                                                     Command="{Binding $parent[UserControl].((vm:HeuristicViewModel)DataContext).UndoMitigationCommand}"
                                                     CommandParameter="{Binding MitigationId}" />
@@ -1017,12 +1120,12 @@
                             HorizontalScrollBarVisibility="Disabled">
                             <ItemsControl ItemsSource="{Binding RecentGhostWakes}">
                             <ItemsControl.ItemTemplate>
-                                <DataTemplate x:DataType="models:GhostWakeIncident">
+                                <DataTemplate x:DataType="vm:GhostWakeRowViewModel">
                                     <Border Classes="inset" Padding="10,8" Margin="0,0,0,4">
                                         <StackPanel Spacing="2">
                                             <StackPanel Orientation="Horizontal" Spacing="8">
                                                 <TextBlock Text="{Binding CanonicalWakeSource}" FontWeight="SemiBold" FontSize="12" Foreground="{DynamicResource StatusWarnBrush}" />
-                                                <TextBlock Classes="tnum" Text="{Binding WakeTimeUtc}" FontSize="11.5" Foreground="{DynamicResource TextMutedBrush}" />
+                                                <TextBlock Classes="tnum" Text="{Binding WhenLocalText}" FontSize="11.5" Foreground="{DynamicResource TextMutedBrush}" />
                                             </StackPanel>
                                             <TextBlock Text="{Binding EvidenceSummary}" FontSize="11.5" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap" />
                                         </StackPanel>

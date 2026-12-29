@@ -39,6 +39,7 @@ internal static partial class MicaBackdrop
         private string? _drawnKey;
         private bool _drawnIsLight;
         private bool _isBackdropShown;
+        private bool _closed;
 
         public BackdropHost(Window window)
         {
@@ -52,7 +53,11 @@ internal static partial class MicaBackdrop
             _refreshTimer.Tick += (_, _) => Refresh();
 
             window.Opened += (_, _) => Refresh();
-            window.Closed += (_, _) => _refreshTimer.Stop();
+            window.Closed += (_, _) =>
+            {
+                _closed = true;
+                _refreshTimer.Stop();
+            };
             window.ActualThemeVariantChanged += (_, _) => Refresh();
             window.PositionChanged += (_, _) => Place();
             window.Activated += (_, _) => Dispatcher.UIThread.Post(Refresh);
@@ -65,6 +70,10 @@ internal static partial class MicaBackdrop
 
         private void Refresh()
         {
+            if (_closed)
+            {
+                return;
+            }
             var canShow = _window.IsActive
                 && AreTransparencyEffectsEnabled()
                 && !IsEnergySaverOn();
@@ -136,7 +145,7 @@ internal static partial class MicaBackdrop
 
         private void Place()
         {
-            if (!_isBackdropShown || _drawnBitmap is null)
+            if (_closed || !_isBackdropShown || _drawnBitmap is null)
             {
                 return;
             }

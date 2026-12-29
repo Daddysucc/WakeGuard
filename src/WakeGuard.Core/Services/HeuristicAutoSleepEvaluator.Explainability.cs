@@ -451,12 +451,12 @@ public sealed partial class HeuristicAutoSleepEvaluator
             var scopePhrase = HeuristicBaselineTracker.DescribeWakelockRequestScopePlain(r.RequestFlags);
             if (phase == HeuristicPhase.ActiveUse)
             {
-                result.Add($"{name} ({classLabel}, {scopePhrase})");
+                result.Add($"{name} — {scopePhrase}");
             }
             else
             {
                 var track = _tracker.DescribeWakelockTrackRecordPlain(r.CallerType, key, scope, nowUtc);
-                result.Add($"{name} ({classLabel} {scopePhrase}; {track})");
+                result.Add($"{name} — {classLabel} {scopePhrase}; {track}");
             }
             if (result.Count >= 2)
                 break;

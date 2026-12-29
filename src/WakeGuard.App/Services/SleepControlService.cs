@@ -314,11 +314,36 @@ public sealed class SleepControlService : IDisposable
 
     public IReadOnlyList<LearningChangeEvent> GetRecentLearningChanges() => _coordinator.GetRecentLearningChanges();
 
+    public IReadOnlyList<LockedOrIgnoredItem> GetLockedOrIgnoredItems() => _coordinator.GetLockedOrIgnoredItems();
+
+    public IReadOnlySet<string> GetAlwaysAllowedCallerKeys() => _coordinator.GetAlwaysAllowedCallerKeys();
+
+    public SleepControlCoordinator Coordinator => _coordinator;
+
     public async Task<bool> UndoLearnedAdjustmentAsync(string adjustmentId)
     {
         var ok = await _coordinator.UndoLearnedAdjustmentAsync(adjustmentId).ConfigureAwait(false);
         ScheduleImmediateTick();
         return ok;
+    }
+
+    public async Task<bool> RestoreLockedItemAsync(string lockedKey)
+    {
+        var ok = await _coordinator.RestoreLockedItemAsync(lockedKey).ConfigureAwait(false);
+        ScheduleImmediateTick();
+        return ok;
+    }
+
+    public void SyncGameIgnoreList(IReadOnlyList<string> allowlist, IReadOnlyList<string> ignoreList)
+    {
+        _coordinator.SyncGameIgnoreList(allowlist, ignoreList);
+        ScheduleImmediateTick();
+    }
+
+    public async Task ResetLearningAsync()
+    {
+        await _coordinator.ResetLearningAsync().ConfigureAwait(false);
+        ScheduleImmediateTick();
     }
 
     public void ResetHeuristicBaseline()

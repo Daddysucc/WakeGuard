@@ -103,6 +103,7 @@
                                     <MenuItem Header="Re-apply drifted override" Command="{Binding ReapplyDriftedCommand}" CommandParameter="{Binding SelectedRow}" />
                                     <MenuItem Header="Update driver block (new hardware ID)" Command="{Binding UpdateDriverBlockCommand}" CommandParameter="{Binding SelectedRow}" />
                                     <MenuItem Header="Mark as Allowed" Command="{Binding MarkAllowedCommand}" CommandParameter="{Binding SelectedRow}" />
+                                    <MenuItem Header="Clear Always Allowed" Command="{Binding ClearAlwaysAllowCommand}" CommandParameter="{Binding SelectedRow}" IsVisible="{Binding SelectedRow.ShowClearAlwaysAllow, FallbackValue=False}" />
                                     <MenuItem Header="Open file location" Command="{Binding OpenRowFileLocationCommand}" CommandParameter="{Binding SelectedRow}" />
                                     <Separator />
                                     <MenuItem Header="Delete from WakeGuard" Command="{Binding DeleteEntityCommand}" CommandParameter="{Binding SelectedRow}" />
@@ -140,7 +141,7 @@
                                                     IsVisible="{Binding ExeIcon, Converter={x:Static ObjectConverters.IsNotNull}}" />
                                                 <TextBlock
                                                     Grid.Column="1"
-                                                    Text="{Binding CanonicalName}"
+                                                    Text="{Binding DisplayName}"
                                                     FontSize="12.5"
                                                     FontWeight="Medium"
                                                     Foreground="{DynamicResource TextPrimaryBrush}"
@@ -191,7 +192,7 @@
                                                         Background="{DynamicResource StatusAccentBgBrush}"
                                                         BorderBrush="{DynamicResource AccentBorderBrush}"
                                                         IsVisible="{Binding HasDisplayViolation}"
-                                                        ToolTip.Tip="Observed blocking display turn-off">
+                                                        ToolTip.Tip="Display blocker — observed keeping your monitors from turning off.">
                                                         <TextBlock Text="D" FontSize="10" FontWeight="SemiBold" Foreground="{DynamicResource AccentTextBrush}" />
                                                     </Border>
                                                     <Border
@@ -200,7 +201,7 @@
                                                         Background="{DynamicResource StatusWarnBgBrush}"
                                                         BorderBrush="{DynamicResource StatusWarnBrush}"
                                                         IsVisible="{Binding HasSleepViolation}"
-                                                        ToolTip.Tip="Observed blocking system sleep">
+                                                        ToolTip.Tip="Sleep blocker — observed keeping your PC from going to sleep.">
                                                         <TextBlock Text="S" FontSize="10" FontWeight="SemiBold" Foreground="{DynamicResource StatusWarnBrush}" />
                                                     </Border>
                                                 </StackPanel>
@@ -320,7 +321,7 @@
                             <StackPanel Spacing="10" IsVisible="{Binding SelectedRow, Converter={x:Static ObjectConverters.IsNotNull}}">
                                 <StackPanel Spacing="2">
                                     <TextBlock
-                                        Text="{Binding SelectedRow.CanonicalName, FallbackValue=''}"
+                                        Text="{Binding SelectedRow.DisplayName, FallbackValue=''}"
                                         FontSize="15.5"
                                         FontWeight="SemiBold"
                                         Foreground="{DynamicResource TextPrimaryBrush}"
@@ -338,6 +339,7 @@
                                     <Button Content="Re-apply" Theme="{StaticResource SecondaryButton}" Command="{Binding ReapplyDriftedCommand}" CommandParameter="{Binding SelectedRow}" IsVisible="{Binding SelectedRow.IsDrifted, FallbackValue=False}" ToolTip.Tip="Re-apply the managed Windows override after drift was detected." Margin="0,0,6,6" />
                                     <Button Content="Update Block" Theme="{StaticResource SecondaryButton}" Classes="danger" Command="{Binding UpdateDriverBlockCommand}" CommandParameter="{Binding SelectedRow}" IsVisible="{Binding SelectedRow.HasDriverHardwareIdDrift, FallbackValue=False}" ToolTip.Tip="Update this driver override to the newly detected hardware instance ID and remove stale IDs." Margin="0,0,6,6" />
                                     <Button Content="Allow" Theme="{StaticResource SecondaryButton}" Command="{Binding MarkAllowedCommand}" CommandParameter="{Binding SelectedRow}" ToolTip.Tip="Remove any active override and mark this caller as Allowed so alerts are suppressed." Margin="0,0,6,6" />
+                                    <Button Content="Clear Always Allow" Theme="{StaticResource SecondaryButton}" Command="{Binding ClearAlwaysAllowCommand}" CommandParameter="{Binding SelectedRow}" IsVisible="{Binding SelectedRow.ShowClearAlwaysAllow, FallbackValue=False}" ToolTip.Tip="Resume normal Heuristic scoring and auto-ignore learning for this caller." Margin="0,0,6,6" />
                                     <Button Content="Delete" Theme="{StaticResource SecondaryButton}" Classes="danger" Command="{Binding DeleteEntityCommand}" CommandParameter="{Binding SelectedRow}" ToolTip.Tip="Delete this caller record and its history from WakeGuard's local database." Margin="0,0,0,6" />
                                 </WrapPanel>
 

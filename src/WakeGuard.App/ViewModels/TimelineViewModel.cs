@@ -310,7 +310,7 @@ public sealed partial class TimelineViewModel : ObservableObject, IDisposable
         var activeSource = IsTechnicalView ? _rawEntries : _plainEntries;
         var dateOnly = DateOnly.FromDateTime(SelectedDate);
         var violCount = activeSource.Count(e => e.Category is TimelineCategory.DisplayBlocked or TimelineCategory.SleepBlocked);
-        DaySummaryText = $"{dateOnly:yyyy-MM-dd} · {activeSource.Count} event(s) · {violCount} violation span(s)";
+        DaySummaryText = $"{DisplayFormatHelper.FormatLocalDate(dateOnly)} · {DisplayFormatHelper.Pluralize(activeSource.Count, "event")} · {DisplayFormatHelper.Pluralize(violCount, "violation span")}";
     }
 
     private void ApplyFilter()

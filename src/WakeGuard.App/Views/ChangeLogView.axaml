@@ -46,21 +46,23 @@
                     MinTableWidth="740">
                     <Grid x:Name="ChangeLogTableGrid" RowDefinitions="Auto,*">
                         <Border Grid.Row="0" Classes="table-header">
-                            <Grid ColumnSpacing="10">
+                            <Grid ColumnSpacing="8">
                                 <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="128" />
-                                    <ColumnDefinition Width="136" />
-                                    <ColumnDefinition Width="1.4*" MinWidth="126" />
-                                    <ColumnDefinition Width="1.1*" MinWidth="104" />
-                                    <ColumnDefinition Width="84" />
+                                    <ColumnDefinition Width="122" />
+                                    <ColumnDefinition Width="124" />
+                                    <ColumnDefinition Width="1.25*" MinWidth="112" />
+                                    <ColumnDefinition Width="1.0*" MinWidth="92" />
                                     <ColumnDefinition Width="82" />
+                                    <ColumnDefinition Width="68" />
+                                    <ColumnDefinition Width="96" />
                                 </Grid.ColumnDefinitions>
                                 <TextBlock Grid.Column="0" Classes="table-col-header" Text="Timestamp" ToolTip.Tip="Local date and time when the change was recorded." />
                                 <TextBlock Grid.Column="1" Classes="table-col-header" Text="Action" ToolTip.Tip="Type of configuration change or power mode transition." />
                                 <TextBlock Grid.Column="2" Classes="table-col-header" Text="Target" ToolTip.Tip="Target entity, power setting, adapter, or mode affected." />
                                 <TextBlock Grid.Column="3" Classes="table-col-header" Text="Before &#x2192; After" ToolTip.Tip="Previous value and resulting new value." />
-                                <TextBlock Grid.Column="4" Classes="table-col-header" Text="Result" ToolTip.Tip="Whether the command passed verification, was recorded, blocked by WoL lock, or failed." />
+                                <TextBlock Grid.Column="4" Classes="table-col-header" Text="Result" ToolTip.Tip="Whether the command passed verification, was recorded, restored, blocked by WoL lock, or failed." />
                                 <TextBlock Grid.Column="5" Classes="table-col-header" Text="Source" ToolTip.Tip="Who or what initiated the change (User, Setup Wizard, Revert All, Drift Monitor, System)." />
+                                <TextBlock Grid.Column="6" Classes="table-col-header" HorizontalAlignment="Right" TextAlignment="Right" Text="Revert" ToolTip.Tip="Reverse an active Undo, Ignore, or Always Allow entry." />
                             </Grid>
                         </Border>
 
@@ -74,14 +76,15 @@
                             <ListBox.ItemTemplate>
                                 <DataTemplate x:DataType="vm:ChangeLogRowViewModel">
                                     <Border Classes="table-row">
-                                        <Grid ColumnSpacing="10">
+                                        <Grid ColumnSpacing="8">
                                             <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="128" />
-                                                <ColumnDefinition Width="136" />
-                                                <ColumnDefinition Width="1.4*" MinWidth="126" />
-                                                <ColumnDefinition Width="1.1*" MinWidth="104" />
-                                                <ColumnDefinition Width="84" />
+                                                <ColumnDefinition Width="122" />
+                                                <ColumnDefinition Width="124" />
+                                                <ColumnDefinition Width="1.25*" MinWidth="112" />
+                                                <ColumnDefinition Width="1.0*" MinWidth="92" />
                                                 <ColumnDefinition Width="82" />
+                                                <ColumnDefinition Width="68" />
+                                                <ColumnDefinition Width="96" />
                                             </Grid.ColumnDefinitions>
 
                                             <TextBlock
@@ -154,6 +157,23 @@
                                                 MaxLines="1"
                                                 ToolTip.Tip="{Binding InitiatorText}"
                                                 VerticalAlignment="Center" />
+
+                                            <Button
+                                                Grid.Column="6"
+                                                Width="92"
+                                                MaxWidth="92"
+                                                HorizontalAlignment="Right"
+                                                HorizontalContentAlignment="Center"
+                                                VerticalAlignment="Center"
+                                                Padding="6,3"
+                                                Theme="{StaticResource SecondaryButton}"
+                                                Classes.confirm-armed="{Binding IsUndoArmed}"
+                                                Content="{Binding UndoButtonText}"
+                                                IsVisible="{Binding CanUndo}"
+                                                LostFocus="OnConfirmButtonLostFocus"
+                                                ToolTip.Tip="{Binding UndoToolTip}"
+                                                Command="{Binding $parent[UserControl].((vm:SettingsViewModel)DataContext).UndoChangeLogRowCommand}"
+                                                CommandParameter="{Binding}" />
                                         </Grid>
                                     </Border>
                                 </DataTemplate>
