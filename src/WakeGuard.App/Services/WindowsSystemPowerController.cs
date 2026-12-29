@@ -27,10 +27,31 @@ public sealed partial class WindowsSystemPowerController : ISystemPowerControlle
 
     private readonly IProcessRunner _runner;
     private readonly Func<(bool Ok, bool SystemS4, bool HiberFilePresent)>? _hibernateProbe;
+    private readonly Func<uint, (uint PrevState, int Win32Error)> _setExecutionState;
+    private readonly Func<bool> _isUiThread;
+    private readonly Action<Action>? _postToUiThreadOverride;
+    private readonly Func<IntPtr, string, bool>? _createShutdownBlockOverride;
+    private readonly Func<IntPtr, bool>? _destroyShutdownBlockOverride;
     private readonly SystemPowerCapabilities _startupCapabilities;
+
+    private readonly object _execGate = new();
+    private Thread? _execWorker;
+    private uint _desiredExecFlags = EsContinuous;
+    private long _desiredExecGeneration;
+    private long _appliedExecGeneration;
+    private bool _hasPendingExecUpdate;
+    private bool _execWorkerStopped;
+    private (uint PrevState, int Win32Error) _lastExecResult = (1u, 0);
+
+    private long _shutdownBlockGeneration;
+    private volatile bool _desiredShutdownBlockEnabled;
+    private string? _desiredShutdownBlockReason;
+    private volatile bool _isShutdownBlockActive;
+    private volatile string? _shutdownBlockReason;
+
     private Win32HiddenWindow? _topLevelSink;
-    private bool _hasActiveKeepAwakeHold;
-    private bool _disposed;
+    private volatile bool _hasActiveKeepAwakeHold;
+    private volatile bool _disposed;
 
     public WindowsSystemPowerController(IProcessRunner runner)
         : this(runner, hibernateProbe: null)
@@ -39,16 +60,26 @@ public sealed partial class WindowsSystemPowerController : ISystemPowerControlle
 
     internal WindowsSystemPowerController(
         IProcessRunner runner,
-        Func<(bool Ok, bool SystemS4, bool HiberFilePresent)>? hibernateProbe)
+        Func<(bool Ok, bool SystemS4, bool HiberFilePresent)>? hibernateProbe,
+        Func<uint, (uint PrevState, int Win32Error)>? setExecutionState = null,
+        Func<bool>? isUiThread = null,
+        Action<Action>? postToUiThread = null,
+        Func<IntPtr, string, bool>? createShutdownBlock = null,
+        Func<IntPtr, bool>? destroyShutdownBlock = null)
     {
         _runner = runner;
         _hibernateProbe = hibernateProbe;
+        _setExecutionState = setExecutionState ?? InvokeWin32SetThreadExecutionState;
+        _isUiThread = isUiThread ?? (() => Dispatcher.UIThread.CheckAccess());
+        _postToUiThreadOverride = postToUiThread;
+        _createShutdownBlockOverride = createShutdownBlock;
+        _destroyShutdownBlockOverride = destroyShutdownBlock;
         _startupCapabilities = ProbePowerCapabilities(_hibernateProbe);
     }
 
     public string CurrentExecutionStateSummary { get; private set; } = "ES_CONTINUOUS (None)";
-    public bool IsShutdownBlockActive { get; private set; }
-    public string? ShutdownBlockReason { get; private set; }
+    public bool IsShutdownBlockActive => _isShutdownBlockActive;
+    public string? ShutdownBlockReason => _shutdownBlockReason;
 
     /// <summary>
     /// Creates the top-level Win32 sink on the Avalonia UI thread at startup so later hold
@@ -56,13 +87,13 @@ public sealed partial class WindowsSystemPowerController : ISystemPowerControlle
     /// </summary>
     public void InitializeOnUiThread()
     {
-        if (Dispatcher.UIThread.CheckAccess())
+        if (_isUiThread())
         {
             EnsureTopLevelSink();
         }
         else
         {
-            Dispatcher.UIThread.Post(EnsureTopLevelSink);
+            TryPostToUiThread(EnsureTopLevelSink);
         }
     }
 
@@ -72,6 +103,14 @@ public sealed partial class WindowsSystemPowerController : ISystemPowerControlle
         bool blockInteractiveShutdown,
         string reason)
     {
+        if (_disposed)
+        {
+            return new PowerCommandResult(
+                Succeeded: false,
+                CommandText: "SetThreadExecutionState(disposed)",
+                ErrorMessage: "Power controller has been disposed.");
+        }
+
         uint flags = EsContinuous;
         var names = new List<string> { "ES_CONTINUOUS" };
 
@@ -86,7 +125,7 @@ public sealed partial class WindowsSystemPowerController : ISystemPowerControlle
             names.Add("ES_DISPLAY_REQUIRED");
         }
 
-        var (prev, lastErr) = InvokeExecutionStateOnConsistentThread(flags);
+        var (prev, lastErr) = SubmitExecutionState(flags, waitForCompletion: true);
         var execSucceeded = prev != 0;
         var flagText = string.Join(" | ", names);
         CurrentExecutionStateSummary = flagText;
@@ -98,18 +137,14 @@ public sealed partial class WindowsSystemPowerController : ISystemPowerControlle
             var effectiveReason = string.IsNullOrWhiteSpace(reason)
                 ? "WakeGuard Keep Awake is active"
                 : reason.Trim();
-            var ok = SetShutdownBlock(true, effectiveReason);
-            shutdownCmd = ok
-                ? $" + ShutdownBlockReasonCreate(\"{effectiveReason}\")"
+            var (completedSync, ok) = SetShutdownBlock(true, effectiveReason);
+            shutdownCmd = completedSync
+                ? (ok ? $" + ShutdownBlockReasonCreate(\"{effectiveReason}\")" : " + ShutdownBlockReasonCreate(failed)")
                 : " + ShutdownBlockReasonCreate(pending)";
-            IsShutdownBlockActive = ok;
-            ShutdownBlockReason = ok ? effectiveReason : null;
         }
-        else if (IsShutdownBlockActive)
+        else if (_isShutdownBlockActive || _desiredShutdownBlockEnabled)
         {
             _ = SetShutdownBlock(false, null);
-            IsShutdownBlockActive = false;
-            ShutdownBlockReason = null;
             shutdownCmd = " + ShutdownBlockReasonDestroy()";
         }
 
@@ -121,17 +156,15 @@ public sealed partial class WindowsSystemPowerController : ISystemPowerControlle
 
     public PowerCommandResult ClearKeepAwakeHold()
     {
-        var (prev, _) = InvokeExecutionStateOnConsistentThread(EsContinuous);
+        var (prev, _) = SubmitExecutionState(EsContinuous, waitForCompletion: true);
         var execSucceeded = prev != 0;
         CurrentExecutionStateSummary = "ES_CONTINUOUS (None)";
         _hasActiveKeepAwakeHold = false;
 
-        var hadShutdownBlock = IsShutdownBlockActive;
+        var hadShutdownBlock = _isShutdownBlockActive || _desiredShutdownBlockEnabled;
         if (hadShutdownBlock)
         {
             _ = SetShutdownBlock(false, null);
-            IsShutdownBlockActive = false;
-            ShutdownBlockReason = null;
         }
 
         return new PowerCommandResult(
@@ -204,36 +237,114 @@ public sealed partial class WindowsSystemPowerController : ISystemPowerControlle
             AoAcConnectivitySupported: caps.AoAcConnectivitySupported != 0);
     }
 
-    private static (uint PrevState, int Win32Error) InvokeExecutionStateOnConsistentThread(uint flags)
+    private static (uint PrevState, int Win32Error) InvokeWin32SetThreadExecutionState(uint flags)
     {
-        if (Dispatcher.UIThread.CheckAccess())
+        var prev = SetThreadExecutionState(flags);
+        return (prev, prev == 0 ? Marshal.GetLastWin32Error() : 0);
+    }
+
+    private (uint PrevState, int Win32Error) SubmitExecutionState(uint flags, bool waitForCompletion)
+    {
+        long gen;
+        lock (_execGate)
         {
-            var prev = SetThreadExecutionState(flags);
-            return (prev, prev == 0 ? Marshal.GetLastWin32Error() : 0);
+            if (_execWorkerStopped)
+            {
+                return (0u, 0);
+            }
+
+            if (_execWorker is null)
+            {
+                _execWorker = new Thread(ExecutionStateWorkerLoop)
+                {
+                    IsBackground = true,
+                    Name = "WakeGuard.PowerHold"
+                };
+                _execWorker.Start();
+            }
+
+            gen = ++_desiredExecGeneration;
+            _desiredExecFlags = flags;
+            _hasPendingExecUpdate = true;
+            Monitor.PulseAll(_execGate);
+
+            if (!waitForCompletion)
+            {
+                return _lastExecResult;
+            }
+
+            var deadline = Environment.TickCount64 + 2000;
+            while (!_execWorkerStopped && _appliedExecGeneration < gen)
+            {
+                var remaining = deadline - Environment.TickCount64;
+                if (remaining <= 0)
+                {
+                    break;
+                }
+                Monitor.Wait(_execGate, (int)remaining);
+            }
+
+            return _lastExecResult;
+        }
+    }
+
+    private void ExecutionStateWorkerLoop()
+    {
+        while (true)
+        {
+            uint flags;
+            long gen;
+            lock (_execGate)
+            {
+                while (!_hasPendingExecUpdate && !_execWorkerStopped)
+                {
+                    Monitor.Wait(_execGate);
+                }
+
+                if (!_hasPendingExecUpdate && _execWorkerStopped)
+                {
+                    return;
+                }
+
+                flags = _desiredExecFlags;
+                gen = _desiredExecGeneration;
+                _hasPendingExecUpdate = false;
+            }
+
+            (uint PrevState, int Win32Error) res;
+            try
+            {
+                res = _setExecutionState(flags);
+            }
+            catch
+            {
+                res = (0u, 0);
+            }
+
+            lock (_execGate)
+            {
+                _lastExecResult = res;
+                if (gen > _appliedExecGeneration)
+                {
+                    _appliedExecGeneration = gen;
+                }
+                Monitor.PulseAll(_execGate);
+            }
+        }
+    }
+
+    private void TryPostToUiThread(Action action)
+    {
+        if (_postToUiThreadOverride is not null)
+        {
+            _postToUiThreadOverride(action);
+            return;
         }
 
         if (Application.Current?.ApplicationLifetime is IClassicDesktopStyleApplicationLifetime)
         {
-            try
-            {
-                var op = Dispatcher.UIThread.InvokeAsync(() =>
-                {
-                    var prev = SetThreadExecutionState(flags);
-                    return (prev, prev == 0 ? Marshal.GetLastWin32Error() : 0);
-                });
-                if (op.GetTask().Wait(TimeSpan.FromSeconds(2)))
-                {
-                    return op.GetTask().Result;
-                }
-            }
-            catch
-            {
-                // Fall through to calling SetThreadExecutionState directly if UI loop is stopping/unavailable
-            }
+            Dispatcher.UIThread.Post(action);
         }
-
-        var directPrev = SetThreadExecutionState(flags);
-        return (directPrev, directPrev == 0 ? Marshal.GetLastWin32Error() : 0);
     }
 
     private static bool TryReadPowerCapabilities(out SYSTEM_POWER_CAPABILITIES caps)
@@ -349,33 +460,84 @@ public sealed partial class WindowsSystemPowerController : ISystemPowerControlle
             res.IsSuccess ? null : res.StandardError.Trim());
     }
 
-    private bool SetShutdownBlock(bool enable, string? reason)
+    private (bool CompletedSync, bool Succeeded) SetShutdownBlock(bool enable, string? reason)
     {
-        var sink = _topLevelSink;
-        if (sink is not null && sink.Handle != IntPtr.Zero)
+        var effectiveReason = enable ? (reason ?? "WakeGuard Keep Awake is active") : null;
+        var gen = Interlocked.Increment(ref _shutdownBlockGeneration);
+        _desiredShutdownBlockEnabled = enable;
+        _desiredShutdownBlockReason = effectiveReason;
+
+        if (_isUiThread())
         {
-            return enable
-                ? ShutdownBlockReasonCreate(sink.Handle, reason ?? "WakeGuard Keep Awake is active")
-                : ShutdownBlockReasonDestroy(sink.Handle);
+            return (true, ApplyShutdownBlockOnUiThread(gen, enable, effectiveReason));
         }
 
-        // Async post onto UI thread rather than blocking Dispatch.Invoke inside coordinator lock
-        Dispatcher.UIThread.Post(() =>
-        {
-            if (_disposed)
-            {
-                return;
-            }
+        // Never call ShutdownBlockReasonCreate/Destroy off the owning UI thread and never block waiting on Dispatcher.UIThread.
+        TryPostToUiThread(() => ApplyShutdownBlockOnUiThread(gen, enable, effectiveReason));
+        return (false, enable);
+    }
 
-            EnsureTopLevelSink();
-            if (_topLevelSink is { Handle: var h } && h != IntPtr.Zero)
+    private bool ApplyShutdownBlockOnUiThread(long generation, bool enable, string? reason)
+    {
+        if (Volatile.Read(ref _shutdownBlockGeneration) != generation)
+        {
+            return false;
+        }
+
+        if (enable && _disposed)
+        {
+            return false;
+        }
+
+        var hasOverrides = _createShutdownBlockOverride is not null || _destroyShutdownBlockOverride is not null;
+        IntPtr handle;
+        if (hasOverrides)
+        {
+            handle = new IntPtr(1);
+        }
+        else
+        {
+            if (enable)
             {
-                _ = enable
-                    ? ShutdownBlockReasonCreate(h, reason ?? "WakeGuard Keep Awake is active")
-                    : ShutdownBlockReasonDestroy(h);
+                EnsureTopLevelSink();
             }
-        });
-        return enable;
+            handle = _topLevelSink?.Handle ?? IntPtr.Zero;
+        }
+
+        if (handle == IntPtr.Zero)
+        {
+            if (!enable)
+            {
+                _isShutdownBlockActive = false;
+                _shutdownBlockReason = null;
+            }
+            return false;
+        }
+
+        bool ok;
+        if (enable)
+        {
+            var effectiveReason = reason ?? "WakeGuard Keep Awake is active";
+            ok = _createShutdownBlockOverride is not null
+                ? _createShutdownBlockOverride(handle, effectiveReason)
+                : ShutdownBlockReasonCreate(handle, effectiveReason);
+            if (Volatile.Read(ref _shutdownBlockGeneration) == generation && !_disposed)
+            {
+                _isShutdownBlockActive = ok;
+                _shutdownBlockReason = ok ? effectiveReason : null;
+            }
+            return ok;
+        }
+
+        ok = _destroyShutdownBlockOverride is not null
+            ? _destroyShutdownBlockOverride(handle)
+            : ShutdownBlockReasonDestroy(handle);
+        if (Volatile.Read(ref _shutdownBlockGeneration) == generation)
+        {
+            _isShutdownBlockActive = false;
+            _shutdownBlockReason = null;
+        }
+        return ok;
     }
 
     private void EnsureTopLevelSink()
@@ -390,7 +552,7 @@ public sealed partial class WindowsSystemPowerController : ISystemPowerControlle
 
     private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
-        if (msg == WmQueryEndSession && IsShutdownBlockActive)
+        if (msg == WmQueryEndSession && !_disposed && _desiredShutdownBlockEnabled && _isShutdownBlockActive)
         {
             handled = true;
             return IntPtr.Zero;
@@ -407,25 +569,65 @@ public sealed partial class WindowsSystemPowerController : ISystemPowerControlle
         }
 
         _disposed = true;
-        if (_hasActiveKeepAwakeHold || IsShutdownBlockActive)
+
+        var clearGen = Interlocked.Increment(ref _shutdownBlockGeneration);
+        _desiredShutdownBlockEnabled = false;
+        _desiredShutdownBlockReason = null;
+
+        bool hasWorker;
+        lock (_execGate)
         {
-            try { ClearKeepAwakeHold(); } catch { }
+            hasWorker = _execWorker is not null;
+        }
+        if (hasWorker || _hasActiveKeepAwakeHold)
+        {
+            try { _ = SubmitExecutionState(EsContinuous, waitForCompletion: true); } catch { }
+        }
+        _hasActiveKeepAwakeHold = false;
+        CurrentExecutionStateSummary = "ES_CONTINUOUS (None)";
+
+        Thread? workerToJoin;
+        lock (_execGate)
+        {
+            _execWorkerStopped = true;
+            Monitor.PulseAll(_execGate);
+            workerToJoin = _execWorker;
+            _execWorker = null;
+        }
+        if (workerToJoin is not null && workerToJoin != Thread.CurrentThread)
+        {
+            try { workerToJoin.Join(TimeSpan.FromSeconds(2)); } catch { }
         }
 
+        var hadBlock = _isShutdownBlockActive;
         var sink = _topLevelSink;
         _topLevelSink = null;
-        if (sink is not null)
+        if (hadBlock || sink is not null)
         {
-            if (Dispatcher.UIThread.CheckAccess())
+            void TeardownOnUi()
             {
-                try { sink.Dispose(); } catch { }
+                if (hadBlock)
+                {
+                    try { _ = ApplyShutdownBlockOnUiThread(clearGen, enable: false, reason: null); } catch { }
+                }
+                else
+                {
+                    _isShutdownBlockActive = false;
+                    _shutdownBlockReason = null;
+                }
+                if (sink is not null)
+                {
+                    try { sink.Dispose(); } catch { }
+                }
+            }
+
+            if (_isUiThread())
+            {
+                TeardownOnUi();
             }
             else
             {
-                Dispatcher.UIThread.Post(() =>
-                {
-                    try { sink.Dispose(); } catch { }
-                });
+                TryPostToUiThread(TeardownOnUi);
             }
         }
     }
