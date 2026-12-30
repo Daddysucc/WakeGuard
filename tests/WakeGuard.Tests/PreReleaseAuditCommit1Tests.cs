@@ -388,11 +388,11 @@ public sealed class PreReleaseAuditCommit1Tests
                 configStore, store, new StubTelemetry { Idle = TimeSpan.FromMinutes(15) }, new StubPower(),
                 () => [], () => null, initialNowUtc: now, mitigationController: mitCtrl);
 
-            var usbWake1 = new LastWakeInfo(now, "USB Optical Mouse (001)", "HID-compliant mouse", "EventLog");
-            var usbWake2 = new LastWakeInfo(now.AddHours(1), "USB Optical Mouse (001)", "HID-compliant mouse", "EventLog");
-            coord.NotifySystemResumed(now, usbWake1);
+            var btWake1 = new LastWakeInfo(now, "Intel(R) Wireless Bluetooth(R)", "Bluetooth Radio", "EventLog");
+            var btWake2 = new LastWakeInfo(now.AddHours(1), "Intel(R) Wireless Bluetooth(R)", "Bluetooth Radio", "EventLog");
+            coord.NotifySystemResumed(now, btWake1);
             await coord.TickAsync(now.AddMinutes(5));
-            coord.NotifySystemResumed(now.AddHours(1), usbWake2);
+            coord.NotifySystemResumed(now.AddHours(1), btWake2);
 
             var tickTask = Task.Run(() => coord.TickAsync(now.AddHours(1).AddMinutes(5)));
             await applyEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
@@ -405,8 +405,8 @@ public sealed class PreReleaseAuditCommit1Tests
             releaseApply.TrySetResult();
             await tickTask.WaitAsync(TimeSpan.FromSeconds(5));
 
-            Assert.Contains("wake:USB Optical Mouse (001)", mitCtrl.Applied);
-            Assert.Contains("wake:USB Optical Mouse (001)", mitCtrl.Reverted);
+            Assert.Contains("wake:Intel(R) Wireless Bluetooth(R)", mitCtrl.Applied);
+            Assert.Contains("wake:Intel(R) Wireless Bluetooth(R)", mitCtrl.Reverted);
             Assert.Empty(coord.GetActiveTemporaryMitigations());
         }
         finally

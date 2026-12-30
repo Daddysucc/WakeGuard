@@ -26,6 +26,7 @@ public sealed partial class HeuristicAutoSleepEvaluator
         public required DateTimeOffset EndsUtc { get; init; }
         public required string CanonicalWakeSource { get; init; }
         public required string RawWakeSource { get; init; }
+        public string? RawWakeDetails { get; init; }
     }
 
     private static readonly Dictionary<HeuristicSensitivity, SensitivityProfile> Profiles = new()
@@ -621,7 +622,8 @@ public sealed partial class HeuristicAutoSleepEvaluator
             StartedUtc = resumedUtc,
             EndsUtc = resumedUtc + TimeSpan.FromMinutes(obsMinutes),
             CanonicalWakeSource = canonicalSource,
-            RawWakeSource = rawSource
+            RawWakeSource = rawSource,
+            RawWakeDetails = wakeInfo?.Details
         };
         _lastPostWakeOutcomeNote = $"Observing post-wake activity for {obsMinutes}m ({rawSource})";
 
@@ -826,7 +828,8 @@ public sealed partial class HeuristicAutoSleepEvaluator
             StartedUtc = _postWakeObs.StartedUtc,
             EndsUtc = _postWakeObs.EndsUtc,
             RawWakeSource = rawSource,
-            CanonicalWakeSource = NormalizeWakeSourceKey(rawSource)
+            CanonicalWakeSource = NormalizeWakeSourceKey(rawSource),
+            RawWakeDetails = wakeInfo.Details
         };
         _lastPostWakeOutcomeNote = $"Observing post-wake activity for {obsMinutes}m ({rawSource})";
     }
@@ -3990,23 +3993,46 @@ public sealed partial class HeuristicAutoSleepEvaluator
             _ghostWakeFastSleepActive = true;
         }
 
+        var isWakeTimer = WakeTimerSource.IsWakeTimer(obs.RawWakeSource);
+        var isProtectedWakeDevice = !isWakeTimer
+            && WakeDeviceProtectionGuard.IsProtectedWakeDevice(obs.RawWakeSource, obs.RawWakeDetails);
+
+        var evidenceSummary = $"No user input, audio, fullscreen media, or work above quiet baseline during {config.GhostWakeObservationMinutes}m post-wake window.";
+        if (isProtectedWakeDevice)
+        {
+            evidenceSummary = $"{evidenceSummary} {WakeDeviceProtectionGuard.ProtectedInputSkipNote}";
+        }
+
         var incident = new GhostWakeIncident
         {
             WakeTimeUtc = obs.StartedUtc,
             CanonicalWakeSource = obs.CanonicalWakeSource,
             RawWakeSource = obs.RawWakeSource,
-            EvidenceSummary = $"No user input, audio, fullscreen media, or work above quiet baseline during {config.GhostWakeObservationMinutes}m post-wake window."
+            EvidenceSummary = evidenceSummary
         };
         _mitigationState.GhostWakeIncidents.Add(incident);
 
-        var cutoff = nowUtc.AddDays(-Math.Clamp(config.RepeatGhostWakeWindowDays, 1, 30));
-        _mitigationState.GhostWakeIncidents.RemoveAll(g => g.WakeTimeUtc < cutoff);
+        var historyCutoff = nowUtc.AddDays(-Math.Clamp(config.RepeatGhostWakeWindowDays, 1, 30));
+        _mitigationState.GhostWakeIncidents.RemoveAll(g => g.WakeTimeUtc < historyCutoff);
 
+        var burstHours = Math.Clamp(config.RepeatGhostWakeWindowHours <= 0 ? 24 : config.RepeatGhostWakeWindowHours, 1, 168);
+        var burstCutoff = nowUtc.AddHours(-burstHours);
+        var threshold = Math.Clamp(config.RepeatGhostWakeThreshold, 2, 10);
         var count = _mitigationState.GhostWakeIncidents.Count(g =>
-            string.Equals(g.CanonicalWakeSource, obs.CanonicalWakeSource, StringComparison.OrdinalIgnoreCase));
+            g.WakeTimeUtc >= burstCutoff
+            && string.Equals(g.CanonicalWakeSource, obs.CanonicalWakeSource, StringComparison.OrdinalIgnoreCase));
 
-        _lastPostWakeOutcomeNote = $"Ghost wake recorded from '{obs.RawWakeSource}' ({count}/{config.RepeatGhostWakeThreshold} in {config.RepeatGhostWakeWindowDays}d).";
-        adaptationEvents.Add($"Ghost wake detected from {obs.RawWakeSource} ({count} in rolling {config.RepeatGhostWakeWindowDays}d window).");
+        if (isProtectedWakeDevice)
+        {
+            _lastPostWakeOutcomeNote = $"Ghost wake recorded from '{obs.RawWakeSource}' ({count}/{threshold} in {burstHours}h). {WakeDeviceProtectionGuard.ProtectedInputSkipNote}";
+            adaptationEvents.Add($"Ghost wake detected from {obs.RawWakeSource} ({count} in rolling {burstHours}h window); auto-disarm skipped to keep keyboard/mouse wake working.");
+            mitigationEvents.Add(new HeuristicMitigationEvent(
+                HeuristicMitigationEventKind.GhostWakeDetected, null, incident, _lastPostWakeOutcomeNote, incident.EvidenceSummary));
+            return;
+        }
+
+        _lastPostWakeOutcomeNote = $"Ghost wake recorded from '{obs.RawWakeSource}' ({count}/{threshold} in {burstHours}h).";
+        adaptationEvents.Add($"Ghost wake detected from {obs.RawWakeSource} ({count} in rolling {burstHours}h window).");
         mitigationEvents.Add(new HeuristicMitigationEvent(
             HeuristicMitigationEventKind.GhostWakeDetected, null, incident, _lastPostWakeOutcomeNote, incident.EvidenceSummary));
 
@@ -4019,7 +4045,6 @@ public sealed partial class HeuristicAutoSleepEvaluator
         var existing = _mitigationState.ActiveMitigations.FirstOrDefault(m =>
             string.Equals(m.CanonicalKey, obs.CanonicalWakeSource, StringComparison.OrdinalIgnoreCase)
             && m.Kind.IsGhostWakeKind());
-        var isWakeTimer = WakeTimerSource.IsWakeTimer(obs.RawWakeSource);
         var timerTask = WakeTimerSource.TryGetTaskPath(obs.RawWakeSource);
         if (existing is { State: MitigationState.Probing })
         {
@@ -4029,14 +4054,14 @@ public sealed partial class HeuristicAutoSleepEvaluator
             existing.ProbeEndsUtc = null;
             ttl = EscalatedTtl(config, existing.RepeatCount);
             existing.ExpiresUtc = nowUtc + ttl;
-            existing.EvidenceSummary = $"Ghost wake recurred during probe ({count}x in {config.RepeatGhostWakeWindowDays}d).";
+            existing.EvidenceSummary = $"Ghost wake recurred during probe ({count}x in {burstHours}h).";
             var msg = $"Probe confirmed repeat ghost-waker '{obs.RawWakeSource}'; renewed {ttl.TotalHours:F0}h mitigation.";
             adaptationEvents.Add(msg);
             mitigationEvents.Add(new HeuristicMitigationEvent(HeuristicMitigationEventKind.ProbeReMitigated, existing, incident, msg, existing.EvidenceSummary));
             return;
         }
 
-        if (count >= Math.Clamp(config.RepeatGhostWakeThreshold, 2, 10))
+        if (count >= threshold)
         {
             var isEthernetLocked = !isWakeTimer
                 && (WolLockGuard.IsEthernetAdapter(obs.RawWakeSource) || WolLockGuard.IsEthernetAdapter(obs.CanonicalWakeSource));
@@ -4057,11 +4082,11 @@ public sealed partial class HeuristicAutoSleepEvaluator
             record.Kind = wantSystemWakeDisable ? systemKind : MitigationKind.SoftGhostWakeAlert;
             record.State = MitigationState.Active;
             // Ghost wakes beyond the threshold escalate how long the waker stays disarmed
-            ttl = EscalatedTtl(config, count - Math.Clamp(config.RepeatGhostWakeThreshold, 2, 10) + 1);
+            ttl = EscalatedTtl(config, count - threshold + 1);
             record.ExpiresUtc = nowUtc + ttl;
             record.RepeatCount = count;
             record.PreviousSystemState = isWakeTimer ? "WakeToRun" : "WakeArmed";
-            record.EvidenceSummary = $"{count} ghost wakes within {config.RepeatGhostWakeWindowDays}d (no post-wake input/media/work).";
+            record.EvidenceSummary = $"{count} ghost wakes within {burstHours}h (no post-wake input/media/work).";
             if (isWakeTimer)
             {
                 record.EvidenceSummary += timerTask is null
@@ -4090,7 +4115,7 @@ public sealed partial class HeuristicAutoSleepEvaluator
                     ? isWakeTimer
                         ? $"Requested temporary wake-timer disable (TTL {ttl.TotalHours:F0}h) for scheduled task '{timerTask}', a repeat ghost-waker."
                         : $"Requested temporary wake-arm disable (TTL {ttl.TotalHours:F0}h) for repeat ghost-waker '{obs.RawWakeSource}'."
-                    : $"Escalated '{obs.RawWakeSource}' to Repeat Ghost-Waker alert ({count} ghost wakes in {config.RepeatGhostWakeWindowDays}d).";
+                    : $"Escalated '{obs.RawWakeSource}' to Repeat Ghost-Waker alert ({count} ghost wakes in {burstHours}h).";
                 adaptationEvents.Add(msg);
                 mitigationEvents.Add(new HeuristicMitigationEvent(evKind, record, incident, msg, record.EvidenceSummary));
             }

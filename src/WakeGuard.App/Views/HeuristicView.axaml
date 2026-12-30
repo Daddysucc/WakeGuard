@@ -1168,7 +1168,7 @@
                                     ColumnDefinitions="*,Auto"
                                     ColumnSpacing="8"
                                     Background="Transparent"
-                                    ToolTip.Tip="Number of spurious wakeups from the same hardware wake source before Heuristic flags or temporarily mitigates it.">
+                                    ToolTip.Tip="Spurious wakeups from the same wake source within 24 hours before WakeGuard flags or temporarily mitigates it. Keyboards, mice, and shared USB controllers are never auto-disarmed (fast re-sleep still applies).">
                                     <TextBlock
                                         Grid.Column="0"
                                         Text="Repeat wake limit"
@@ -1187,7 +1187,7 @@
 
                             <controls:SettingRowControl
                                 Title="Allow temporary reversible OS mitigations"
-                                Description="Permits temporary overrides and device wake-arm mitigations with automatic expiry and periodic re-checks."
+                                Description="Permits temporary overrides and non-input wake-arm mitigations with automatic expiry and periodic re-checks. Keyboards, mice, shared USB controllers, and Ethernet WoL stay protected."
                                 IsChecked="{Binding EnableTemporarySystemMitigations}"
                                 ToggleToolTip="{x:Static svc:PlainEnglishTooltips.HeuristicTempSystemMitigationsTooltip}" />
 

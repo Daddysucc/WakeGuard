@@ -1,3 +1,4 @@
+using WakeGuard.Core.Commands;
 using WakeGuard.Core.Models;
 using WakeGuard.Core.Storage;
 
@@ -3513,6 +3514,34 @@ public sealed class SleepControlCoordinator : IDisposable
                         }
                         break;
                     }
+                if (res is { Succeeded: false, BlockedByProtectionGuard: true } && m.Kind == MitigationKind.TemporaryWakeArmDisable)
+                {
+                    var skipNote = string.IsNullOrWhiteSpace(res.ErrorMessage)
+                        ? WakeDeviceProtectionGuard.ProtectedInputSkipNote
+                        : res.ErrorMessage!;
+                    lock (_stateLock)
+                    {
+                        _heuristicEvaluator.Mitigations.ActiveMitigations.Remove(m);
+                        var latest = _heuristicEvaluator.Mitigations.GhostWakeIncidents
+                            .LastOrDefault(g => string.Equals(g.CanonicalWakeSource, m.CanonicalKey, StringComparison.OrdinalIgnoreCase));
+                        if (latest is not null && !latest.EvidenceSummary.Contains(skipNote, StringComparison.Ordinal))
+                        {
+                            latest.EvidenceSummary = $"{latest.EvidenceSummary} {skipNote}".Trim();
+                        }
+                    }
+                    AppendLog(
+                        ChangeActionType.HeuristicGhostWakeDetected,
+                        target: m.TargetName,
+                        prev: m.PreviousSystemState ?? "WakeArmed",
+                        next: "Fast re-sleep only (auto-disarm skipped)",
+                        cmd: null,
+                        exitCode: null,
+                        succeeded: true,
+                        err: skipNote,
+                        initiator: ChangeInitiator.System,
+                        nowUtc: nowUtc);
+                    break;
+                }
                 if (res is { Succeeded: false })
                 {
                     m.Kind = m.Kind.IsGhostWakeKind()
@@ -3574,6 +3603,34 @@ public sealed class SleepControlCoordinator : IDisposable
                             try { await RevertSystemMitigationAsync(mr).ConfigureAwait(false); } catch { }
                             lock (_stateLock) { _heuristicEvaluator.Mitigations.ActiveMitigations.Remove(mr); }
                         }
+                        break;
+                    }
+                    if (res is { Succeeded: false, BlockedByProtectionGuard: true } && mr.Kind == MitigationKind.TemporaryWakeArmDisable)
+                    {
+                        var skipNote = string.IsNullOrWhiteSpace(res.ErrorMessage)
+                            ? WakeDeviceProtectionGuard.ProtectedInputSkipNote
+                            : res.ErrorMessage!;
+                        lock (_stateLock)
+                        {
+                            _heuristicEvaluator.Mitigations.ActiveMitigations.Remove(mr);
+                            var latest = _heuristicEvaluator.Mitigations.GhostWakeIncidents
+                                .LastOrDefault(g => string.Equals(g.CanonicalWakeSource, mr.CanonicalKey, StringComparison.OrdinalIgnoreCase));
+                            if (latest is not null && !latest.EvidenceSummary.Contains(skipNote, StringComparison.Ordinal))
+                            {
+                                latest.EvidenceSummary = $"{latest.EvidenceSummary} {skipNote}".Trim();
+                            }
+                        }
+                        AppendLog(
+                            ChangeActionType.HeuristicGhostWakeDetected,
+                            target: mr.TargetName,
+                            prev: "Probing",
+                            next: "Fast re-sleep only (auto-disarm skipped)",
+                            cmd: null,
+                            exitCode: null,
+                            succeeded: true,
+                            err: skipNote,
+                            initiator: ChangeInitiator.System,
+                            nowUtc: nowUtc);
                         break;
                     }
                     if (res is { Succeeded: false })

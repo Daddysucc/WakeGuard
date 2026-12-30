@@ -2424,4 +2424,69 @@ public sealed class Phase1AUiStabilityTests(AvaloniaHeadlessFixture fx)
             try { if (File.Exists(profilePath)) File.Delete(profilePath); } catch { }
         }
     }
+
+    [Fact]
+    public void GhostWakeTuningTab_DefaultLimit3_AndZeroClippingAt780x640()
+    {
+        var dbPath = Path.Combine(Path.GetTempPath(), $"wg-gw-ui-{Guid.NewGuid():N}.db");
+        var profilePath = Path.Combine(Path.GetTempPath(), $"wg-gw-prof-{Guid.NewGuid():N}.json");
+        try
+        {
+            var db = new WakeGuardDatabase(dbPath, disablePooling: true);
+            db.Initialize();
+            var store = new WakeGuardStore(db);
+            var configStore = new SleepControlConfigStore(store, new UserLearnedProfileStore(profilePath));
+            var dialogs = new DialogService(store);
+            using var sleepControl = new SleepControlService(configStore, store, new StubTelemetry(), new StubPower(true), () => false, () => [], () => null);
+
+            var originalTheme = fx.App.RequestedThemeVariant;
+            try
+            {
+                fx.RunOnUi(() =>
+                {
+                    var heurVm = new HeuristicViewModel(sleepControl, dialogs, (_, _) => { });
+                    Assert.Equal(3, heurVm.RepeatGhostWakeThreshold);
+                    heurVm.SelectTuningTabCommand.Execute(null);
+
+                    var heurView = new HeuristicView { DataContext = heurVm };
+                    var expander = Assert.IsType<Expander>(heurView.FindControl<Expander>("TechnicalDetailsExpander"));
+                    var forbidden = new[] { "E[R]", "WorkP50", "LocalEpisodes", "prior n0=", "p_trust", "ES_CONTINUOUS", "lambda", "SystemSleep", "TTL" };
+
+                    foreach (var variant in new[] { ThemeVariant.Dark, ThemeVariant.Light })
+                    {
+                        fx.App.RequestedThemeVariant = variant;
+                        var host = new Window { Width = 780, Height = 640, Content = heurView };
+                        host.Show();
+                        host.UpdateLayout();
+
+                        var scroll = heurView.GetVisualDescendants().OfType<ScrollViewer>().First();
+                        Assert.True(scroll.Extent.Width <= scroll.Viewport.Width + 1.5,
+                            $"HeuristicView Tuning tab overflows at 780x640 ({variant}): extent={scroll.Extent.Width:F1}, viewport={scroll.Viewport.Width:F1}");
+
+                        foreach (var tb in heurView.GetVisualDescendants().OfType<TextBlock>())
+                        {
+                            if (!tb.IsEffectivelyVisible || string.IsNullOrWhiteSpace(tb.Text)) continue;
+                            if (tb.GetVisualAncestors().Contains(expander)) continue;
+                            foreach (var bad in forbidden)
+                            {
+                                Assert.DoesNotContain(bad, tb.Text, StringComparison.OrdinalIgnoreCase);
+                            }
+                        }
+
+                        host.Content = null;
+                        host.Close();
+                    }
+                });
+            }
+            finally
+            {
+                fx.RunOnUi(() => fx.App.RequestedThemeVariant = originalTheme);
+            }
+        }
+        finally
+        {
+            try { if (File.Exists(dbPath)) File.Delete(dbPath); } catch { }
+            try { if (File.Exists(profilePath)) File.Delete(profilePath); } catch { }
+        }
+    }
 }

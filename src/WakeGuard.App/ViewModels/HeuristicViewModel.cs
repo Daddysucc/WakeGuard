@@ -689,7 +689,7 @@ public sealed partial class HeuristicViewModel : ObservableObject
     [ObservableProperty] private int _stuckRequestThresholdMinutes = 30;
     [ObservableProperty] private int _stuckDisplayRequestThresholdMinutes = 45;
     [ObservableProperty] private int _ghostWakeObservationMinutes = 4;
-    [ObservableProperty] private int _repeatGhostWakeThreshold = 2;
+    [ObservableProperty] private int _repeatGhostWakeThreshold = 3;
     [ObservableProperty] private int _postGhostWakeFastSleepMinutes = 2;
     [ObservableProperty] private bool _enableTemporarySystemMitigations = true;
     [ObservableProperty] private int _mitigationTtlHours = 24;

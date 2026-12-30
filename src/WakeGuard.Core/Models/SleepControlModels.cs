@@ -390,10 +390,12 @@ public sealed class HeuristicConfig
     public int StuckDisplayRequestThresholdMinutes { get; set; } = 45;
     public bool DownWeightStuckNonAllowedRequests { get; set; } = true;
     public int GhostWakeObservationMinutes { get; set; } = 4;
-    public int RepeatGhostWakeThreshold { get; set; } = 2;
+    public int RepeatGhostWakeThreshold { get; set; } = 3;
     public int RepeatGhostWakeWindowDays { get; set; } = 7;
-    // Reversible (TTL + re-observation probes), reverted on exit and uninstall; Ethernet WoL and keyboards are never
-    // disarmed. Without it a stuck caller is only ignored by WakeGuard, and a ghost-waking device keeps waking the PC.
+    public int RepeatGhostWakeWindowHours { get; set; } = 24;
+    // Reversible (TTL + re-observation probes), reverted on exit and uninstall; keyboards, mice, shared USB
+    // controllers, and Ethernet WoL are never auto-disarmed. Without it a stuck caller is only ignored by
+    // WakeGuard, and a non-input ghost-waking device keeps waking the PC.
     public bool EnableTemporarySystemMitigations { get; set; } = true;
     public int MitigationTtlHours { get; set; } = 24;
     public int MitigationProbeWindowMinutes { get; set; } = 15;

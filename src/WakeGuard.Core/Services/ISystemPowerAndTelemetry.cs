@@ -8,7 +8,8 @@ public sealed record PowerCommandResult(
     int? ExitCode = null,
     string? ErrorMessage = null,
     PowerRequestTypeFlags? PreviousOverrideFlags = null,
-    string? AppliedTarget = null);
+    string? AppliedTarget = null,
+    bool BlockedByProtectionGuard = false);
 
 public interface IGameDetectionProvider
 {

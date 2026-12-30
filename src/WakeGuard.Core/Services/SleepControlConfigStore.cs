@@ -121,6 +121,9 @@ public sealed class SleepControlConfigStore
             parsed.Heuristic.GhostWakeObservationMinutes = Math.Clamp(parsed.Heuristic.GhostWakeObservationMinutes, 1, 15);
             parsed.Heuristic.RepeatGhostWakeThreshold = Math.Clamp(parsed.Heuristic.RepeatGhostWakeThreshold, 2, 10);
             parsed.Heuristic.RepeatGhostWakeWindowDays = Math.Clamp(parsed.Heuristic.RepeatGhostWakeWindowDays, 1, 30);
+            parsed.Heuristic.RepeatGhostWakeWindowHours = parsed.Heuristic.RepeatGhostWakeWindowHours <= 0
+                ? 24
+                : Math.Clamp(parsed.Heuristic.RepeatGhostWakeWindowHours, 1, 168);
             parsed.Heuristic.MitigationTtlHours = Math.Clamp(parsed.Heuristic.MitigationTtlHours, 1, 168);
             parsed.Heuristic.MitigationProbeWindowMinutes = Math.Clamp(parsed.Heuristic.MitigationProbeWindowMinutes, 2, 120);
             parsed.Heuristic.UnattendedGameFallbackMinutes = Math.Clamp(parsed.Heuristic.UnattendedGameFallbackMinutes, 0, 480);

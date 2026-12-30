@@ -8,7 +8,8 @@ public sealed record WakeDeviceHardwareMetadata(
     string? FriendlyHardwareName,
     string? Transport,
     string? PnpInstanceId,
-    string? Manufacturer);
+    string? Manufacturer,
+    string? DeviceClass = null);
 
 /// <summary>
 /// Resolves generic Windows <c>powercfg /devicequery wake_armed</c> names

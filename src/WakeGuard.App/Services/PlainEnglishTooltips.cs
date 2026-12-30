@@ -248,7 +248,7 @@ public static class PlainEnglishTooltips
         "Laptop safety override: when running on battery at or below this percentage with no recent user input, Heuristic bypasses soft background-work holds and prioritizes sleep. Set to 0 to disable.";
 
     public const string HeuristicGhostWakeFastSleepTooltip =
-        "Minutes to wait before returning to sleep after a confirmed spurious wake (ghost wake) with zero user activity. Set to 0 to use the normal quiet window.";
+        "Minutes to wait before returning to sleep after any confirmed spurious wake (ghost wake) with zero user activity, including protected keyboards and mice. Set to 0 to use the normal quiet window.";
 
     public const string HeuristicAllowDisplayOffDuringWorkTooltip =
         "Allows your monitors to turn off on schedule while Heuristic is keeping the PC awake for unattended background work, saving power and protecting screens.";
@@ -284,7 +284,7 @@ public static class PlainEnglishTooltips
         "After waking from sleep, Heuristic observes user input, media playback, and background work for this many minutes to tell legitimate wakes apart from ghost wakes.";
 
     public const string HeuristicTempSystemMitigationsTooltip =
-        "Optional (OFF by default): allows Heuristic to apply finite-TTL Windows request overrides or wake-arm mitigations for repeat offenders. Locked Ethernet Wake-on-LAN adapters and explicitly Allowed callers are never modified, and everything auto-reverts when TTL expires or mode changes.";
+        "Allows Heuristic to apply temporary, reversible Windows overrides or non-input wake-arm mitigations when the same wake source triggers repeat ghost wakes within a 24-hour burst window (default: 3× in 24h). Keyboards, mice, composite wireless receivers, shared USB controllers, Ethernet Wake-on-LAN adapters, and explicitly Allowed callers are never auto-disarmed — WakeGuard uses fast re-sleep instead, and you can still toggle any device manually in Power & Wake Devices.";
 
     public const string HeuristicMitigationTtlTooltip =
         "How long an automatic mitigation stays active before stepping back for a Re-Observation Probe to verify whether the app or wake device has recovered.";

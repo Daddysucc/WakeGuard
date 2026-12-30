@@ -53,6 +53,7 @@ public sealed class WindowsNativeHardwareInspector : INativeHardwareInspector
     private const int NcfHidden = 0x00000008;
 
     private static readonly DevPropKey DevPkeyDeviceDesc = new(new Guid("a45c254e-df1c-4efd-8020-67d146a850e0"), 2);
+    private static readonly DevPropKey DevPkeyDeviceClass = new(new Guid("a45c254e-df1c-4efd-8020-67d146a850e0"), 9);
     private static readonly DevPropKey DevPkeyDeviceManufacturer = new(new Guid("a45c254e-df1c-4efd-8020-67d146a850e0"), 13);
     private static readonly DevPropKey DevPkeyDeviceFriendlyName = new(new Guid("a45c254e-df1c-4efd-8020-67d146a850e0"), 14);
     private static readonly DevPropKey DevPkeyDeviceBusReportedDeviceDesc = new(new Guid("540b947e-8b40-45bc-a8a2-6a0b894cbda2"), 4);
@@ -291,6 +292,7 @@ public sealed class WindowsNativeHardwareInspector : INativeHardwareInspector
                     }
 
                     var manufacturer = TryGetDevNodeStringProperty(startInst, in DevPkeyDeviceManufacturer);
+                    var deviceClass = TryGetDevNodeStringProperty(startInst, in DevPkeyDeviceClass);
                     var friendlyHw = WakeDeviceFriendlyNameResolver.ResolveBestHardwareName(pcfgName, ancestorNames, manufacturer);
                     var transport = WakeDeviceFriendlyNameResolver.InferTransport(startId, ancestorIds);
 
@@ -299,7 +301,8 @@ public sealed class WindowsNativeHardwareInspector : INativeHardwareInspector
                         FriendlyHardwareName: friendlyHw,
                         Transport: transport,
                         PnpInstanceId: startId,
-                        Manufacturer: IsGenericManufacturer(manufacturer) ? null : manufacturer!.Trim());
+                        Manufacturer: IsGenericManufacturer(manufacturer) ? null : manufacturer!.Trim(),
+                        DeviceClass: string.IsNullOrWhiteSpace(deviceClass) ? null : deviceClass.Trim());
                 }
             }
 

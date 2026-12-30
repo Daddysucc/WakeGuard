@@ -1,4 +1,5 @@
 using WakeGuard.Core.Commands;
+using WakeGuard.Core.Interop;
 using WakeGuard.Core.Models;
 using WakeGuard.Core.Parsing;
 using WakeGuard.Core.Services;
@@ -7,16 +8,20 @@ namespace WakeGuard.App.Services;
 
 /// <summary>
 /// Executes strictly reversible, opt-in system mitigations (temporary request overrides
-/// and non-Ethernet wake-arm disables) behind <see cref="ISystemMitigationController"/>.
-/// Always enforces <see cref="WolLockGuard"/> so Ethernet Wake-on-LAN devices are never touched.
+/// and non-Ethernet, non-HID wake-arm disables) behind <see cref="ISystemMitigationController"/>.
+/// Always enforces <see cref="WolLockGuard"/> and <see cref="WakeDeviceProtectionGuard"/> so Ethernet
+/// Wake-on-LAN, HID input devices, shared USB host controllers/hubs, and the last remaining user wake
+/// device are never auto-disarmed.
 /// </summary>
 public sealed class WindowsSystemMitigationController : ISystemMitigationController
 {
     private readonly IProcessRunner _runner;
+    private readonly INativeHardwareInspector? _hardwareInspector;
 
-    public WindowsSystemMitigationController(IProcessRunner runner)
+    public WindowsSystemMitigationController(IProcessRunner runner, INativeHardwareInspector? hardwareInspector = null)
     {
         _runner = runner;
+        _hardwareInspector = hardwareInspector;
     }
 
     public async Task<PowerCommandResult> ApplyTemporaryRequestOverrideAsync(
@@ -132,8 +137,20 @@ public sealed class WindowsSystemMitigationController : ISystemMitigationControl
             return new PowerCommandResult(false, string.Empty, null, $"'{trimmed}' is not a wake-armed hardware device; using soft alert only.");
         }
 
+        // Layer-2 protection before querying: HID input devices and shared USB controllers/hubs are never auto-disarmed.
+        if (WakeDeviceProtectionGuard.IsProtectedWakeDevice(trimmed))
+        {
+            return new PowerCommandResult(
+                false,
+                string.Empty,
+                null,
+                WakeDeviceProtectionGuard.ProtectedInputSkipNote,
+                BlockedByProtectionGuard: true);
+        }
+
         // Cross-reference against live `powercfg /devicequery wake_armed` so non-device strings never run an invalid powercfg command
-        var resolvedTarget = await ResolveWakeArmedDeviceNameAsync(trimmed, ct).ConfigureAwait(false);
+        var armedDevices = await QueryWakeArmedDevicesAsync(ct).ConfigureAwait(false);
+        var resolvedTarget = ResolveWakeArmedDeviceName(trimmed, armedDevices);
         if (resolvedTarget is null)
         {
             return new PowerCommandResult(false, "powercfg /devicequery wake_armed", null, $"Device '{trimmed}' is not in currently wake-armed hardware list.");
@@ -144,12 +161,40 @@ public sealed class WindowsSystemMitigationController : ISystemMitigationControl
             return new PowerCommandResult(false, string.Empty, null, WolLockGuard.DefaultLockReason);
         }
 
-        if (IsKeyboard(trimmed) || IsKeyboard(resolvedTarget))
+        Dictionary<string, WakeDeviceHardwareMetadata>? metadataMap = null;
+        if (_hardwareInspector is not null && armedDevices.Count > 0)
         {
-            // Keyboards stay wake-armed so you can always wake the PC deliberately; a stray-waking mouse is the
-            // usual culprit and stays eligible.
-            return new PowerCommandResult(false, string.Empty, null,
-                $"'{resolvedTarget}' is a keyboard; keyboards always stay able to wake the PC (soft alert only).");
+            try
+            {
+                metadataMap = _hardwareInspector.TryQueryWakeDeviceHardwareNames(armedDevices);
+            }
+            catch
+            {
+                metadataMap = null;
+            }
+        }
+
+        WakeDeviceHardwareMetadata? meta = null;
+        metadataMap?.TryGetValue(resolvedTarget, out meta);
+
+        if (WakeDeviceProtectionGuard.IsProtectedWakeDevice(resolvedTarget, meta?.FriendlyHardwareName, meta?.PnpInstanceId, meta?.DeviceClass))
+        {
+            return new PowerCommandResult(
+                false,
+                string.Empty,
+                null,
+                WakeDeviceProtectionGuard.ProtectedInputSkipNote,
+                BlockedByProtectionGuard: true);
+        }
+
+        if (WakeDeviceProtectionGuard.WouldViolateLastWakeDeviceFloor(resolvedTarget, armedDevices, metadataMap))
+        {
+            return new PowerCommandResult(
+                false,
+                string.Empty,
+                null,
+                WakeDeviceProtectionGuard.LastWakeDeviceFloorSkipNote,
+                BlockedByProtectionGuard: true);
         }
 
         var cmd = CommandBuilder.BuildSetDeviceWake(resolvedTarget, enable: false);
@@ -236,37 +281,45 @@ public sealed class WindowsSystemMitigationController : ISystemMitigationControl
     public static bool IsKeyboard(string deviceName) =>
         deviceName.Contains("keyboard", StringComparison.OrdinalIgnoreCase);
 
-    private async Task<string?> ResolveWakeArmedDeviceNameAsync(string candidateName, CancellationToken ct)
+    private async Task<List<string>> QueryWakeArmedDevicesAsync(CancellationToken ct)
     {
         try
         {
             var res = await _runner.RunAsync(CommandBuilder.BuildQueryWakeArmedDevices(), ct).ConfigureAwait(false);
             if (!res.IsSuccess || string.IsNullOrWhiteSpace(res.StandardOutput))
             {
-                return null;
+                return [];
             }
 
-            var armedDevices = res.StandardOutput
+            return res.StandardOutput
                 .Split(["\r\n", "\n"], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
                 .Where(l => !l.Equals("NONE", StringComparison.OrdinalIgnoreCase))
                 .ToList();
-
-            var exact = armedDevices.FirstOrDefault(d => string.Equals(d, candidateName, StringComparison.OrdinalIgnoreCase));
-            if (exact is not null)
-            {
-                return exact;
-            }
-
-            var partial = armedDevices
-                .Where(d => d.Contains(candidateName, StringComparison.OrdinalIgnoreCase)
-                            || candidateName.Contains(d, StringComparison.OrdinalIgnoreCase))
-                .ToList();
-            return partial.Count == 1 ? partial[0] : null;
         }
         catch
         {
+            return [];
+        }
+    }
+
+    private static string? ResolveWakeArmedDeviceName(string candidateName, IReadOnlyList<string> armedDevices)
+    {
+        if (armedDevices.Count == 0)
+        {
             return null;
         }
+
+        var exact = armedDevices.FirstOrDefault(d => string.Equals(d, candidateName, StringComparison.OrdinalIgnoreCase));
+        if (exact is not null)
+        {
+            return exact;
+        }
+
+        var partial = armedDevices
+            .Where(d => d.Contains(candidateName, StringComparison.OrdinalIgnoreCase)
+                        || candidateName.Contains(d, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        return partial.Count == 1 ? partial[0] : null;
     }
 
     public async Task<PowerCommandResult> RestoreDeviceWakeAsync(

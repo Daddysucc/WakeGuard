@@ -352,10 +352,10 @@ public sealed class HeuristicMitigationAndGhostWakeTests
         };
         eval.Reset(T0);
 
-        var usbWake = new LastWakeInfo(T0, "USB Optical Mouse (001)", "HID-compliant mouse", "EventLog");
-        eval.BeginPostWakeObservation(usbWake, T0, cfg);
+        var btWake = new LastWakeInfo(T0, "Intel(R) Wireless Bluetooth(R)", "Bluetooth Radio", "EventLog");
+        eval.BeginPostWakeObservation(btWake, T0, cfg);
         eval.Evaluate(cfg, QuietSnapshot(), T0.AddMinutes(5));
-        eval.BeginPostWakeObservation(usbWake, T0.AddHours(1), cfg);
+        eval.BeginPostWakeObservation(btWake, T0.AddHours(1), cfg);
         var res = eval.Evaluate(cfg, QuietSnapshot(), T0.AddHours(1).AddMinutes(5));
 
         Assert.Single(res.ActiveMitigations!);
@@ -750,5 +750,138 @@ public sealed class HeuristicMitigationAndGhostWakeTests
         var kept = Assert.Single(configStore.LoadHeuristicMitigations().ActiveMitigations);
         Assert.Equal(1, kept.RevertFailureCount);
         Assert.Contains(db.Store.GetChangeLog(50), e => e.ActionType == ChangeActionType.HeuristicMitigationExpired && !e.Succeeded);
+    }
+
+    [Theory]
+    [InlineData("HID Keyboard Device", "")]
+    [InlineData("HID-compliant mouse (001)", "USB Optical Mouse")]
+    [InlineData("LIGHTSPEED Receiver", "HID Keyboard Device")]
+    [InlineData("Logi Bolt Receiver", "")]
+    [InlineData("AMD USB 3.10 eXtensible Host Controller - 1.10 (Microsoft)", "")]
+    [InlineData("USB Root Hub (USB 3.0)", "")]
+    public void ProtectedHidAndUsbWakeSources_RecordGhostWakeAndFastSleep_WithoutAutoDisarm(string wakeSource, string wakeDetails)
+    {
+        var eval = new HeuristicAutoSleepEvaluator(new HeuristicBaselineTracker(null, T0));
+        var cfg = new HeuristicConfig
+        {
+            GhostWakeObservationMinutes = 4,
+            PostGhostWakeFastSleepMinutes = 2,
+            EnableTemporarySystemMitigations = true
+        };
+        eval.Reset(T0);
+
+        HeuristicEvaluationResult? last = null;
+        for (var i = 0; i < 3; i++)
+        {
+            var wakeAt = T0.AddHours(i * 2);
+            eval.BeginPostWakeObservation(new LastWakeInfo(wakeAt, wakeSource, wakeDetails, "EventLog"), wakeAt, cfg);
+            last = eval.Evaluate(cfg, QuietSnapshot(), wakeAt.AddMinutes(5));
+        }
+
+        Assert.NotNull(last);
+        Assert.Equal(3, last!.RecentGhostWakes!.Count);
+        Assert.True(last.IsGhostWakeFastSleepActive);
+        Assert.Empty(last.ActiveMitigations!);
+        Assert.DoesNotContain(last.MitigationEvents!, e => e.EventKind == HeuristicMitigationEventKind.TemporarySystemMitigationRequested);
+        Assert.Contains("Power & Wake Devices", last.RecentGhostWakes[0].EvidenceSummary, StringComparison.Ordinal);
+        Assert.Contains("fast re-sleep", last.RecentGhostWakes[0].EvidenceSummary, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void WakeDeviceProtectionGuard_DoesNotFalseMatchThunderboltOrNonControllerUsb()
+    {
+        Assert.True(WakeDeviceProtectionGuard.IsProtectedWakeDevice("Logi Bolt Receiver"));
+        Assert.True(WakeDeviceProtectionGuard.IsProtectedWakeDevice("Unifying Receiver"));
+        Assert.True(WakeDeviceProtectionGuard.IsProtectedWakeDevice("Generic Device", pnpInstanceId: @"HID\VID_046D&PID_C547\7&1234"));
+        Assert.True(WakeDeviceProtectionGuard.IsProtectedWakeDevice("Generic Device", deviceClass: "Keyboard"));
+        Assert.True(WakeDeviceProtectionGuard.IsProtectedWakeDevice("Generic USB Hub"));
+        Assert.False(WakeDeviceProtectionGuard.IsProtectedWakeDevice("Thunderbolt(TM) Controller - 9A1B"));
+        Assert.False(WakeDeviceProtectionGuard.IsProtectedWakeDevice("Intel(R) Wireless Bluetooth(R)"));
+        Assert.False(WakeDeviceProtectionGuard.IsProtectedWakeDevice("MediaTek Wi-Fi 6E USB Adapter"));
+    }
+
+    [Fact]
+    public void WakeDeviceProtectionGuard_EnforcesLastRemainingWakeDeviceFloor()
+    {
+        // Only one HID device remains (plus a network adapter) -> blocked
+        Assert.True(WakeDeviceProtectionGuard.WouldViolateLastWakeDeviceFloor(
+            "Custom Input",
+            ["Custom Input", "Intel(R) Wi-Fi 6E AX210"],
+            new Dictionary<string, WakeDeviceHardwareMetadata>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["Custom Input"] = new("Custom Input", "Custom Gamepad", "USB", @"HID\VID_1234&PID_5678", null, "HIDClass")
+            }));
+
+        // Disarming a non-HID Bluetooth device while a keyboard remains -> allowed
+        Assert.False(WakeDeviceProtectionGuard.WouldViolateLastWakeDeviceFloor(
+            "Intel(R) Wireless Bluetooth(R)",
+            ["Intel(R) Wireless Bluetooth(R)", "HID Keyboard Device"]));
+
+        // Disarming the last remaining non-network user wake device -> blocked
+        Assert.True(WakeDeviceProtectionGuard.WouldViolateLastWakeDeviceFloor(
+            "Intel(R) Wireless Bluetooth(R)",
+            ["Intel(R) Wireless Bluetooth(R)", "Intel(R) Wi-Fi 6E AX210"]));
+    }
+
+    [Fact]
+    public void RepeatGhostWake_BurstWindow24h_IgnoresOlderStrikesWhileKeepingRecentHistory()
+    {
+        var eval = new HeuristicAutoSleepEvaluator(new HeuristicBaselineTracker(null, T0));
+        var cfg = new HeuristicConfig
+        {
+            GhostWakeObservationMinutes = 4,
+            EnableTemporarySystemMitigations = true
+        };
+        Assert.Equal(3, cfg.RepeatGhostWakeThreshold);
+        Assert.Equal(24, cfg.RepeatGhostWakeWindowHours);
+        eval.Reset(T0);
+
+        var btWake = new LastWakeInfo(T0, "Intel(R) Wireless Bluetooth(R)", "Bluetooth Radio", "EventLog");
+
+        // 2 strikes at T0 and T0 + 1h, then 1 strike at T0 + 25h (outside 24h burst window)
+        eval.BeginPostWakeObservation(btWake, T0, cfg);
+        eval.Evaluate(cfg, QuietSnapshot(), T0.AddMinutes(5));
+        eval.BeginPostWakeObservation(btWake, T0.AddHours(1), cfg);
+        eval.Evaluate(cfg, QuietSnapshot(), T0.AddHours(1).AddMinutes(5));
+        eval.BeginPostWakeObservation(btWake, T0.AddHours(25), cfg);
+        var outsideBurst = eval.Evaluate(cfg, QuietSnapshot(), T0.AddHours(25).AddMinutes(5));
+
+        Assert.Equal(3, outsideBurst.RecentGhostWakes!.Count); // 7d display history intact
+        Assert.Empty(outsideBurst.ActiveMitigations!); // only 2 strikes inside rolling 24h window
+
+        // 3rd strike inside the 24h window (T0 + 25h, T0 + 30h; T0 + 1h is 29h earlier -> still 2; add T0 + 32h -> 3!)
+        eval.BeginPostWakeObservation(btWake, T0.AddHours(30), cfg);
+        eval.Evaluate(cfg, QuietSnapshot(), T0.AddHours(30).AddMinutes(5));
+        eval.BeginPostWakeObservation(btWake, T0.AddHours(32), cfg);
+        var insideBurst = eval.Evaluate(cfg, QuietSnapshot(), T0.AddHours(32).AddMinutes(5));
+
+        var mitigation = Assert.Single(insideBurst.ActiveMitigations!);
+        Assert.Equal(MitigationKind.TemporaryWakeArmDisable, mitigation.Kind);
+        Assert.Contains("24h", mitigation.EvidenceSummary, StringComparison.Ordinal);
+        Assert.Contains("in 24h", insideBurst.PostWakeObservationNote, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void RepeatGhostWakeThreshold_DefaultsToThree_AndPreservesSavedUserValue()
+    {
+        var fresh = new HeuristicConfig();
+        Assert.Equal(3, fresh.RepeatGhostWakeThreshold);
+        Assert.Equal(24, fresh.RepeatGhostWakeWindowHours);
+
+        var seeded = new SleepControlSettings();
+        MachineArchetypeSeeder.ApplyDefaults(seeded, new HeuristicBaselineState(), MachineArchetype.DesktopGamingWorkstation);
+        Assert.Equal(3, seeded.Heuristic.RepeatGhostWakeThreshold);
+        Assert.Equal(24, seeded.Heuristic.RepeatGhostWakeWindowHours);
+
+        using var db = new TempDatabaseFixture();
+        var configStore = new SleepControlConfigStore(db.Store);
+        var saved = configStore.Load();
+        saved.Heuristic.RepeatGhostWakeThreshold = 2;
+        saved.Heuristic.RepeatGhostWakeWindowHours = 0; // simulate legacy saved JSON lacking the property
+        configStore.Save(saved, T0);
+
+        var reloaded = configStore.Load();
+        Assert.Equal(2, reloaded.Heuristic.RepeatGhostWakeThreshold);
+        Assert.Equal(24, reloaded.Heuristic.RepeatGhostWakeWindowHours);
     }
 }
