@@ -17,6 +17,19 @@ public static partial class WakeDeviceProtectionGuard
     public const string LastWakeDeviceFloorSkipNote =
         "Fast re-sleep was used while automatic wake-disarm was skipped so at least one non-network wake device stays armed. You can still disable wake manually in Power & Wake Devices.";
 
+    public const string KeyboardClassGuid = "{4d36e96b-e325-11ce-bfc1-08002be10318}";
+    public const string MouseClassGuid = "{4d36e96f-e325-11ce-bfc1-08002be10318}";
+    public const string HidClassGuid = "{745a17a0-74d3-11d0-b6fe-00a0c90f57da}";
+    public const string UsbClassGuid = "{36fc9e60-c465-11cf-8056-444553540000}";
+    public const string NetClassGuid = "{4d36e972-e325-11ce-bfc1-08002be10318}";
+
+    private static readonly string[] HidClassGuids =
+    [
+        KeyboardClassGuid,
+        MouseClassGuid,
+        HidClassGuid
+    ];
+
     private static readonly string[] HidDeviceClasses =
     [
         "Keyboard",
@@ -82,13 +95,28 @@ public static partial class WakeDeviceProtectionGuard
         string? deviceName,
         string? description = null,
         string? pnpInstanceId = null,
-        string? deviceClass = null)
+        string? deviceClass = null,
+        string? classGuid = null)
     {
+        if (!string.IsNullOrWhiteSpace(classGuid))
+        {
+            var g = classGuid.Trim();
+            foreach (var hidGuid in HidClassGuids)
+            {
+                if (string.Equals(g, hidGuid, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+        }
+
         if (!string.IsNullOrWhiteSpace(pnpInstanceId))
         {
             var id = pnpInstanceId.Trim();
             if (id.StartsWith(@"HID\", StringComparison.OrdinalIgnoreCase)
                 || id.Contains(@"\HID\", StringComparison.OrdinalIgnoreCase)
+                || id.StartsWith(@"BTHLEDEVICE\", StringComparison.OrdinalIgnoreCase)
+                || id.StartsWith(@"BTHENUM\", StringComparison.OrdinalIgnoreCase)
                 || id.StartsWith(@"ACPI\PNP0303", StringComparison.OrdinalIgnoreCase)
                 || id.StartsWith(@"ACPI\PNP0F", StringComparison.OrdinalIgnoreCase))
             {
@@ -124,7 +152,7 @@ public static partial class WakeDeviceProtectionGuard
             return true;
         }
 
-        // Match Logitech Bolt receivers without false-matching Thunderbolt controllers/docks.
+        // Match Logitech Bolt receivers when PnP metadata is unavailable, without false-matching Thunderbolt.
         if (BoltWordRegex().IsMatch(combined)
             && !combined.Contains("Thunderbolt", StringComparison.OrdinalIgnoreCase))
         {
@@ -138,10 +166,31 @@ public static partial class WakeDeviceProtectionGuard
         string? deviceName,
         string? description = null,
         string? pnpInstanceId = null,
-        string? deviceClass = null)
+        string? deviceClass = null,
+        string? classGuid = null)
     {
-        _ = pnpInstanceId;
-        _ = deviceClass;
+        if (!string.IsNullOrWhiteSpace(classGuid)
+            && string.Equals(classGuid.Trim(), UsbClassGuid, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(pnpInstanceId))
+        {
+            var id = pnpInstanceId.Trim();
+            if (id.StartsWith(@"USB\ROOT_HUB", StringComparison.OrdinalIgnoreCase)
+                || id.StartsWith(@"USB4\", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(deviceClass)
+            && string.Equals(deviceClass.Trim(), "USB", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
         var combined = $"{deviceName} {description}".Trim();
         if (string.IsNullOrWhiteSpace(combined))
         {
@@ -156,24 +205,33 @@ public static partial class WakeDeviceProtectionGuard
         string? deviceName,
         string? description = null,
         string? pnpInstanceId = null,
-        string? deviceClass = null) =>
-        IsHidInputDevice(deviceName, description, pnpInstanceId, deviceClass)
-        || IsSharedUsbControllerOrHub(deviceName, description, pnpInstanceId, deviceClass);
+        string? deviceClass = null,
+        string? classGuid = null) =>
+        IsHidInputDevice(deviceName, description, pnpInstanceId, deviceClass, classGuid)
+        || IsSharedUsbControllerOrHub(deviceName, description, pnpInstanceId, deviceClass, classGuid);
 
     public static bool IsAutoWakeDisarmProtected(
         string? deviceName,
         string? description = null,
         string? pnpInstanceId = null,
-        string? deviceClass = null) =>
-        IsProtectedWakeDevice(deviceName, description, pnpInstanceId, deviceClass);
+        string? deviceClass = null,
+        string? classGuid = null) =>
+        IsProtectedWakeDevice(deviceName, description, pnpInstanceId, deviceClass, classGuid);
 
     public static bool IsNetworkWakeDevice(
         string? deviceName,
         string? description = null,
         string? pnpInstanceId = null,
-        string? deviceClass = null)
+        string? deviceClass = null,
+        string? classGuid = null)
     {
         _ = pnpInstanceId;
+        if (!string.IsNullOrWhiteSpace(classGuid)
+            && string.Equals(classGuid.Trim(), NetClassGuid, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
         if (WolLockGuard.IsEthernetAdapter(deviceName ?? string.Empty, description))
         {
             return true;
@@ -217,8 +275,10 @@ public static partial class WakeDeviceProtectionGuard
             metadataByName?.TryGetValue(dev, out meta);
 
             var isTarget = string.Equals(dev, trimmedTarget, StringComparison.OrdinalIgnoreCase);
-            var isHid = IsHidInputDevice(dev, meta?.FriendlyHardwareName, meta?.PnpInstanceId, meta?.DeviceClass);
-            var isNonNetwork = !IsNetworkWakeDevice(dev, meta?.FriendlyHardwareName, meta?.PnpInstanceId, meta?.DeviceClass);
+            var isHid = IsHidInputDevice(dev, meta?.FriendlyHardwareName, meta?.PnpInstanceId, meta?.DeviceClass, meta?.ClassGuid);
+            var isUsbHubOrCtrl = IsSharedUsbControllerOrHub(dev, meta?.FriendlyHardwareName, meta?.PnpInstanceId, meta?.DeviceClass, meta?.ClassGuid);
+            var isNonNetwork = !IsNetworkWakeDevice(dev, meta?.FriendlyHardwareName, meta?.PnpInstanceId, meta?.DeviceClass, meta?.ClassGuid)
+                               && (isHid || !isUsbHubOrCtrl);
 
             if (isHid)
             {

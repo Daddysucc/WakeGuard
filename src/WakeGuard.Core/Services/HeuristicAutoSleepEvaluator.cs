@@ -2295,11 +2295,17 @@ public sealed partial class HeuristicAutoSleepEvaluator
         if (gpuComputeEncodeActive)
         {
             var engineKind = telemetry.GpuComputePercent >= telemetry.GpuVideoEncodePercent ? "GPU Compute" : "GPU Video Encode";
+            var clampedEncodeTrust = Math.Clamp(double.IsFinite(gpuComputeEncodeTrust) ? gpuComputeEncodeTrust : 1.0, 0.1, 1.5);
             gpuScore = gpuScore with
             {
                 ActivityScore = Math.Max(gpuScore.ActivityScore, 1.0),
-                EffectiveContribution = Math.Clamp(Math.Max(gpuScore.EffectiveContribution, careFloor * Math.Min(1.2, gpuComputeEncodeTrust)), 0.0, 1.0),
-                ReasonText = $"{engineKind} active ({gpuComputeEncodeSmoothed:F1}% smoothed)"
+                EffectiveContribution = Math.Clamp(Math.Max(gpuScore.EffectiveContribution, careFloor * Math.Min(1.2, clampedEncodeTrust)), 0.0, 1.0),
+                Status = gpuScore.Status == SignalReliabilityStatus.Pruned ? SignalReliabilityStatus.Active : gpuScore.Status,
+                ActivityTrustMultiplier = clampedEncodeTrust,
+                ScalingActivities = Math.Abs(clampedEncodeTrust - 1.0) < 0.005
+                    ? ActivityFlags.Normal
+                    : multitaskPolicy.GetScalingActivity(KeyGpuComputeEncode),
+                ReasonText = $"{engineKind} active ({gpuComputeEncodeSmoothed:F0}%)"
             };
         }
 
@@ -4012,14 +4018,16 @@ public sealed partial class HeuristicAutoSleepEvaluator
         };
         _mitigationState.GhostWakeIncidents.Add(incident);
 
-        var historyCutoff = nowUtc.AddDays(-Math.Clamp(config.RepeatGhostWakeWindowDays, 1, 30));
+        var windowDays = Math.Clamp(config.RepeatGhostWakeWindowDays, 1, 30);
+        var burstHours = Math.Clamp(config.RepeatGhostWakeWindowHours <= 0 ? 24 : config.RepeatGhostWakeWindowHours, 1, 168);
+        var historyCutoff = nowUtc.AddHours(-Math.Max(windowDays * 24, burstHours));
         _mitigationState.GhostWakeIncidents.RemoveAll(g => g.WakeTimeUtc < historyCutoff);
 
-        var burstHours = Math.Clamp(config.RepeatGhostWakeWindowHours <= 0 ? 24 : config.RepeatGhostWakeWindowHours, 1, 168);
         var burstCutoff = nowUtc.AddHours(-burstHours);
         var threshold = Math.Clamp(config.RepeatGhostWakeThreshold, 2, 10);
         var count = _mitigationState.GhostWakeIncidents.Count(g =>
             g.WakeTimeUtc >= burstCutoff
+            && g.WakeTimeUtc <= nowUtc
             && string.Equals(g.CanonicalWakeSource, obs.CanonicalWakeSource, StringComparison.OrdinalIgnoreCase));
 
         if (isProtectedWakeDevice)
@@ -4935,11 +4943,14 @@ public sealed partial class HeuristicAutoSleepEvaluator
         var evalNowUtc = _lastTickUtc ?? DateTimeOffset.UtcNow;
         var rec = _tracker.GetRecord(key, powerCtx, displayCtx);
         var nominalWeight = _tracker.GetNominalWeight(key);
-        var feedbackMultiplier = _tracker.GetFeedbackMultiplier(key, evalNowUtc);
-        var clampedActivityMult = Math.Clamp(activityTrustMultiplier, 0.1, 1.5);
-        var learnedTrust = nominalWeight > 0.0
-            ? Math.Clamp((rec.ReliabilityWeight / nominalWeight) * feedbackMultiplier, 0.0, 1.0)
-            : 0.0;
+        var safeNominal = double.IsFinite(nominalWeight) && nominalWeight > 0.0 ? nominalWeight : 0.0;
+        var safeRelWeight = double.IsFinite(rec.ReliabilityWeight) ? Math.Max(0.0, rec.ReliabilityWeight) : 0.0;
+        var rawFbMult = _tracker.GetFeedbackMultiplier(key, evalNowUtc);
+        var feedbackMultiplier = double.IsFinite(rawFbMult) ? rawFbMult : 1.0;
+        var clampedActivityMult = Math.Clamp(double.IsFinite(activityTrustMultiplier) ? activityTrustMultiplier : 1.0, 0.1, 1.5);
+        var learnedTrust = rec.IsPruned || safeNominal <= 0.0
+            ? 0.0
+            : Math.Clamp((safeRelWeight / safeNominal) * feedbackMultiplier, 0.0, 1.0);
         var effectiveEdge = _tracker.GetEffectiveEdge(key, powerCtx, displayCtx);
         var threshold = _tracker.ComputeEffectiveThreshold(key, marginMult, powerCtx, displayCtx);
         var baselineText = available ? $"floor {rec.MedianP50:F1}{unitSuffix} (edge {effectiveEdge:F1}{unitSuffix})" : "N/A";

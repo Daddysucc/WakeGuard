@@ -543,17 +543,34 @@ public sealed partial class WindowsPowerSettingsInspector : IPowerSettingsInspec
         return lookup;
     }
 
-    public static string BuildDeviceSettingKey(string deviceName)
-    {
-        var sanitized = SanitizeKeyRegex().Replace(deviceName.Trim().ToLowerInvariant(), "_").Trim('_');
-        return $"device.wake.{sanitized}";
-    }
+    public static string BuildDeviceSettingKey(string deviceName) =>
+        $"device.wake.{SanitizeSettingKeyToken(deviceName)}";
 
-    public static string BuildNicSettingKey(string adapterName, string keyword)
+    public static string BuildNicSettingKey(string adapterName, string keyword) =>
+        $"nic.{SanitizeSettingKeyToken(adapterName)}.{SanitizeSettingKeyToken(keyword)}";
+
+    private static string SanitizeSettingKeyToken(string raw)
     {
-        var adapterPart = SanitizeKeyRegex().Replace(adapterName.Trim().ToLowerInvariant(), "_").Trim('_');
-        var kwPart = SanitizeKeyRegex().Replace(keyword.Trim().ToLowerInvariant(), "_").Trim('_');
-        return $"nic.{adapterPart}.{kwPart}";
+        var normalized = raw.Trim().ToLowerInvariant();
+        var sanitized = SanitizeKeyRegex().Replace(normalized, "_").Trim('_');
+        var hasNonAscii = false;
+        foreach (var ch in normalized)
+        {
+            if (ch > 127)
+            {
+                hasNonAscii = true;
+                break;
+            }
+        }
+
+        if (!hasNonAscii && sanitized.Length > 0)
+        {
+            return sanitized;
+        }
+
+        var hashBytes = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(normalized));
+        var hash8 = Convert.ToHexString(hashBytes.AsSpan(0, 4)).ToLowerInvariant();
+        return sanitized.Length > 0 ? $"{sanitized}_{hash8}" : hash8;
     }
 
     private static ManagedSetting? FindMatchingManagedNic(

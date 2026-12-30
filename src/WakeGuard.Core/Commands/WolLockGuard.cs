@@ -21,7 +21,7 @@ public sealed class WolLockedException : InvalidOperationException
 /// so WakeGuard can never disable or alter them, while leaving Wi-Fi WoL and Ethernet
 /// <c>*WakeOnPattern</c> modifiable.
 /// </summary>
-public static class WolLockGuard
+public static partial class WolLockGuard
 {
     public const string DefaultLockReason =
         "Ethernet Wake-on-LAN (*WakeOnMagicPacket / S5WakeOnLan) is hard-locked and cannot be modified.";
@@ -58,7 +58,6 @@ public static class WolLockGuard
         "2.5G",
         "5GBASE",
         "10GBASE",
-        "LAN",
         "Local Area Connection",
         "802.3",
         "Fast Ethernet",
@@ -93,7 +92,8 @@ public static class WolLockGuard
             return true;
         }
 
-        return ContainsAnyMarker(combined, EthernetMarkers);
+        return ContainsAnyMarker(combined, EthernetMarkers)
+               || LanWordRegex().IsMatch(combined);
     }
 
     public static bool IsLockedNicProperty(
@@ -170,4 +170,7 @@ public static class WolLockGuard
 
         return false;
     }
+
+    [System.Text.RegularExpressions.GeneratedRegex(@"\bLAN\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant)]
+    private static partial System.Text.RegularExpressions.Regex LanWordRegex();
 }

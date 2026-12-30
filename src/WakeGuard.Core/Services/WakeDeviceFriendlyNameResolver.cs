@@ -9,7 +9,8 @@ public sealed record WakeDeviceHardwareMetadata(
     string? Transport,
     string? PnpInstanceId,
     string? Manufacturer,
-    string? DeviceClass = null);
+    string? DeviceClass = null,
+    string? ClassGuid = null);
 
 /// <summary>
 /// Resolves generic Windows <c>powercfg /devicequery wake_armed</c> names
@@ -177,6 +178,8 @@ public static partial class WakeDeviceFriendlyNameResolver
 
         var instanceId = GetString(elem, "InstanceId");
         var manufacturer = GetString(elem, "Manufacturer");
+        var deviceClass = GetString(elem, "DeviceClass");
+        var classGuid = GetString(elem, "ClassGuid");
         var ancestorNames = ReadStringArray(elem, "AncestorNames");
         var ancestorIds = ReadStringArray(elem, "AncestorIds");
 
@@ -190,7 +193,9 @@ public static partial class WakeDeviceFriendlyNameResolver
             PnpInstanceId: instanceId,
             Manufacturer: string.IsNullOrWhiteSpace(manufacturer) || IsGenericManufacturer(manufacturer)
                 ? null
-                : manufacturer.Trim());
+                : manufacturer.Trim(),
+            DeviceClass: string.IsNullOrWhiteSpace(deviceClass) ? null : deviceClass.Trim(),
+            ClassGuid: string.IsNullOrWhiteSpace(classGuid) ? null : classGuid.Trim());
     }
 
     private static bool IsGenericHardwareLabel(string label)

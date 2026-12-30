@@ -64,7 +64,9 @@ public static class CommandBuilder
             "$v=(Get-PnpDeviceProperty -InstanceId $cur -KeyName $kn).Data; if($v){ $names+=[string]$v } }; " +
             "$cur=(Get-PnpDeviceProperty -InstanceId $cur -KeyName 'DEVPKEY_Device_Parent').Data }; " +
             "$mfg=(Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName 'DEVPKEY_Device_Manufacturer').Data; " +
-            "[pscustomobject]@{ PowerCfgName=$pcfgName; InstanceId=$d.InstanceId; Manufacturer=[string]$mfg; AncestorIds=$ids; AncestorNames=$names } } }; " +
+            "$cls=(Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName 'DEVPKEY_Device_Class').Data; " +
+            "$cguid=(Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName 'DEVPKEY_Device_ClassGuid').Data; " +
+            "[pscustomobject]@{ PowerCfgName=$pcfgName; InstanceId=$d.InstanceId; Manufacturer=[string]$mfg; DeviceClass=[string]$cls; ClassGuid=[string]$cguid; AncestorIds=$ids; AncestorNames=$names } } }; " +
             "@($rows) | ConvertTo-Json -Depth 4 -Compress";
 
         return new ProcessCommand("powershell.exe", [

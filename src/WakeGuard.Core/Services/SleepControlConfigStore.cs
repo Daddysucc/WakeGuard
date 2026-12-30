@@ -180,7 +180,9 @@ public sealed class SleepControlConfigStore
             }
             catch (IOException ex)
             {
+                // Do not fall through to a stale legacy SQLite blob when the per-SID profile is transiently locked.
                 System.Diagnostics.Debug.WriteLine($"LoadHeuristicBaseline skipped due to I/O lock: {ex.Message}");
+                return null;
             }
         }
 
@@ -226,6 +228,8 @@ public sealed class SleepControlConfigStore
         if (_userProfileStore is not null)
         {
             _userProfileStore.Save(baseline, nowUtc);
+            // Clear legacy SQLite blob once per-SID storage succeeds so stale v1 data can never resurrect.
+            _store.SetAppSetting(HeuristicBaselineKey, string.Empty, nowUtc);
             return;
         }
 

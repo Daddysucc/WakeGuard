@@ -884,4 +884,177 @@ public sealed class HeuristicMitigationAndGhostWakeTests
         Assert.Equal(2, reloaded.Heuristic.RepeatGhostWakeThreshold);
         Assert.Equal(24, reloaded.Heuristic.RepeatGhostWakeWindowHours);
     }
+
+    [Fact]
+    public void LegacyV121AndV130RawJson_PreservesThreshold_Defaults24hWindow_AndKeepsAdaptiveHibernateOnAcOff()
+    {
+        using var db = new TempDatabaseFixture();
+        const string legacyJson = """
+        {
+          "Mode": 2,
+          "Heuristic": {
+            "GhostWakeObservationMinutes": 4,
+            "RepeatGhostWakeThreshold": 2,
+            "RepeatGhostWakeWindowDays": 7,
+            "EnableTemporarySystemMitigations": true
+          }
+        }
+        """;
+        db.Store.SetAppSetting("sleep_control_config", legacyJson, T0);
+        var configStore = new SleepControlConfigStore(db.Store);
+
+        var loaded = configStore.Load();
+        Assert.Equal(2, loaded.Heuristic.RepeatGhostWakeThreshold);
+        Assert.Equal(24, loaded.Heuristic.RepeatGhostWakeWindowHours);
+        Assert.False(loaded.Heuristic.AdaptiveHibernateOnAc);
+    }
+
+    [Fact]
+    public void PortabilityGuards_ClassGuid_NonEnglish_Elan_UsbFloor_AndNonAsciiKeys()
+    {
+        // 1. Canonical DEVPKEY_Device_ClassGuid protects non-English localized devices
+        Assert.True(WakeDeviceProtectionGuard.IsHidInputDevice("HID-Tastatur", classGuid: WakeDeviceProtectionGuard.KeyboardClassGuid));
+        Assert.True(WakeDeviceProtectionGuard.IsHidInputDevice("マウス", classGuid: WakeDeviceProtectionGuard.MouseClassGuid));
+        Assert.True(WakeDeviceProtectionGuard.IsHidInputDevice("Устройство HID", classGuid: WakeDeviceProtectionGuard.HidClassGuid));
+        Assert.True(WakeDeviceProtectionGuard.IsHidInputDevice("Generic Peripheral", pnpInstanceId: @"BTHLEDEVICE\{00001812-0000-1000-8000-00805f9b34fb}"));
+        Assert.True(WakeDeviceProtectionGuard.IsHidInputDevice("Generic Peripheral", pnpInstanceId: @"BTHENUM\{00001124-0000-1000-8000-00805f9b34fb}"));
+        Assert.True(WakeDeviceProtectionGuard.IsSharedUsbControllerOrHub("USB-Stammhub", classGuid: WakeDeviceProtectionGuard.UsbClassGuid));
+        Assert.True(WakeDeviceProtectionGuard.IsSharedUsbControllerOrHub("コントローラー", pnpInstanceId: @"USB\ROOT_HUB30\4&1234"));
+        Assert.True(WakeDeviceProtectionGuard.IsNetworkWakeDevice("イーサネット", classGuid: WakeDeviceProtectionGuard.NetClassGuid));
+
+        // 2. WolLockGuard no longer false-matches "ELAN" / "Plantronics" on "LAN" substring
+        Assert.False(WolLockGuard.IsEthernetAdapter("ELAN Touchpad"));
+        Assert.False(WolLockGuard.IsEthernetAdapter("Plantronics Headset"));
+        Assert.True(WolLockGuard.IsEthernetAdapter("USB LAN Adapter"));
+        Assert.True(WolLockGuard.IsEthernetAdapter("Intel(R) Ethernet Controller I225-V"));
+
+        // 3. Shared USB Root Hub cannot satisfy the last non-network user wake device floor
+        Assert.True(WakeDeviceProtectionGuard.WouldViolateLastWakeDeviceFloor(
+            "UnrecognizedInputDevice",
+            ["UnrecognizedInputDevice", "USB Root Hub (USB 3.0)", "Intel(R) Ethernet I225-V"]));
+
+        // 4. Non-ASCII setting keys remain distinct while ASCII keys stay unchanged
+        Assert.Equal("device.wake.hid_compliant_mouse_001", WindowsPowerSettingsInspector.BuildDeviceSettingKey("HID-compliant mouse (001)"));
+        var key1 = WindowsPowerSettingsInspector.BuildNicSettingKey("以太网", "*WakeOnPattern");
+        var key2 = WindowsPowerSettingsInspector.BuildNicSettingKey("本地连接", "*WakeOnPattern");
+        Assert.NotEqual(key1, key2);
+
+        // 5. PowerOverridesParser detects unmapped localized section headers
+        var parser = new WakeGuard.Core.Parsing.PowerOverridesParser();
+        Assert.True(parser.HasUnrecognizedHeader("[ÖZEL]\r\nfoo.exe SYSTEM\r\n"));
+        Assert.False(parser.HasUnrecognizedHeader("[PROCESS]\r\nfoo.exe SYSTEM\r\n"));
+    }
+
+    [Fact]
+    public void StartupReconciliation_RevertsSavedHidWakeArmDisable_EvenWhenNotOverdue()
+    {
+        using var db = new TempDatabaseFixture();
+        var configStore = new SleepControlConfigStore(db.Store);
+        var settings = configStore.Load();
+        settings.Mode = SleepControlMode.Heuristic;
+        configStore.Save(settings, T0);
+
+        var mitController = new FakeMitigationController();
+        using var coord = StartCoordinator(db, configStore, mitController, new HeuristicMitigationStoreState
+        {
+            ActiveMitigations =
+            [
+                new TemporaryMitigationRecord
+                {
+                    MitigationId = "gw_old_hid",
+                    Kind = MitigationKind.TemporaryWakeArmDisable,
+                    State = MitigationState.Active,
+                    TargetName = "USB Optical Mouse (001)",
+                    CanonicalKey = "USB Optical Mouse",
+                    RawTargetName = "USB Optical Mouse (001)",
+                    AppliedTargetName = "HID-compliant mouse (001)",
+                    CreatedUtc = T0.AddHours(-1),
+                    ExpiresUtc = T0.AddHours(23) // not overdue yet!
+                }
+            ]
+        });
+
+        Assert.Equal(["HID-compliant mouse (001)"], mitController.RestoredWakeDevices);
+        Assert.Empty(coord.GetActiveTemporaryMitigations());
+    }
+
+    [Fact]
+    public void PrunedSignal_ReportsZeroLearnedTrust_AndGpuComputeOverrideClearsPrunedStatus()
+    {
+        var tracker = new HeuristicBaselineTracker(null, T0);
+        var gpuRec = tracker.GetRecord(HeuristicBaselineTracker.KeyGpu);
+        gpuRec.IsPruned = true;
+        gpuRec.ReliabilityWeight = 0.15;
+
+        var eval = new HeuristicAutoSleepEvaluator(tracker);
+        eval.Reset(T0);
+        var cfg = new HeuristicConfig { EnableGpuSignal = true };
+
+        // Quiet pruned GPU -> LearnedTrust == 0.0 and Status == Pruned
+        var quietRes = eval.Evaluate(cfg, QuietSnapshot(gpu: 1.0), T0.AddSeconds(10));
+        var quietGpu = Assert.Single(quietRes.Signals, s => s.SignalKey == HeuristicBaselineTracker.KeyGpu);
+        Assert.Equal(SignalReliabilityStatus.Pruned, quietGpu.Status);
+        Assert.Equal(0.0, quietGpu.LearnedTrust!.Value, 4);
+
+        // Active GPU Compute (past EMA/median filter warmup) overrides pruned status cleanly without "smoothed" jargon
+        var computeSnap = QuietSnapshot(gpu: 40.0) with { GpuComputePercent = 45.0 };
+        HeuristicEvaluationResult? computeRes = null;
+        for (var i = 1; i <= 8; i++)
+        {
+            var t = T0.AddSeconds(10 + i * 10);
+            computeRes = eval.Evaluate(cfg, computeSnap with { SampledUtc = t }, t);
+        }
+        var computeGpu = Assert.Single(computeRes!.Signals, s => s.SignalKey == HeuristicBaselineTracker.KeyGpu);
+        Assert.NotEqual(SignalReliabilityStatus.Pruned, computeGpu.Status);
+        Assert.DoesNotContain("smoothed", computeGpu.ReasonText, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void GhostWake_BackwardClockJump_IgnoresFutureTimestampedIncidentsInBurstCount()
+    {
+        var mitState = new HeuristicMitigationStoreState
+        {
+            GhostWakeIncidents =
+            [
+                new GhostWakeIncident { WakeTimeUtc = T0.AddHours(10), CanonicalWakeSource = "Intel(R) Wireless Bluetooth(R)", RawWakeSource = "Intel(R) Wireless Bluetooth(R)" },
+                new GhostWakeIncident { WakeTimeUtc = T0.AddHours(11), CanonicalWakeSource = "Intel(R) Wireless Bluetooth(R)", RawWakeSource = "Intel(R) Wireless Bluetooth(R)" }
+            ]
+        };
+        var eval = new HeuristicAutoSleepEvaluator(new HeuristicBaselineTracker(null, T0), mitState);
+        var cfg = new HeuristicConfig { GhostWakeObservationMinutes = 4, RepeatGhostWakeThreshold = 3, EnableTemporarySystemMitigations = true };
+        eval.Reset(T0);
+
+        eval.BeginPostWakeObservation(new LastWakeInfo(T0, "Intel(R) Wireless Bluetooth(R)", "", "EventLog"), T0, cfg);
+        var res = eval.Evaluate(cfg, QuietSnapshot(), T0.AddMinutes(5));
+
+        Assert.Empty(res.ActiveMitigations!); // future incidents excluded -> count is 1, not 3
+    }
+
+    [Fact]
+    public void LoadHeuristicBaseline_DoesNotFallThroughToStaleSqlite_WhenProfileFileIsLocked()
+    {
+        using var db = new TempDatabaseFixture();
+        var profilePath = Path.Combine(Path.GetTempPath(), $"wg-lock-{Guid.NewGuid():N}.json");
+        try
+        {
+            var profileStore = new WakeGuard.Core.Storage.UserLearnedProfileStore(profilePath);
+            var configStore = new SleepControlConfigStore(db.Store, profileStore);
+
+            // Seed a stale legacy SQLite blob
+            var stale = new HeuristicBaselineTracker(null, T0.AddDays(-10)).State;
+            stale.Signals[HeuristicBaselineTracker.KeyCpu].QuietSampleMinutes = 999;
+            db.Store.SetAppSetting("heuristic_baseline_v1", System.Text.Json.JsonSerializer.Serialize(stale), T0.AddDays(-10));
+
+            // Write and exclusively lock learned-profile.json
+            File.WriteAllText(profilePath, "{}");
+            using var exclusiveLock = new FileStream(profilePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+
+            var loaded = configStore.LoadHeuristicBaseline();
+            Assert.Null(loaded);
+        }
+        finally
+        {
+            try { if (File.Exists(profilePath)) File.Delete(profilePath); } catch { }
+        }
+    }
 }

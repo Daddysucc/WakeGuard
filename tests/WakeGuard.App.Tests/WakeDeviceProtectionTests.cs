@@ -1,14 +1,16 @@
 using WakeGuard.App.Services;
+using WakeGuard.App.ViewModels;
 using WakeGuard.Core.Commands;
 using WakeGuard.Core.Interop;
 using WakeGuard.Core.Models;
+using WakeGuard.Core.Parsing;
 using WakeGuard.Core.Services;
 
 namespace WakeGuard.App.Tests;
 
 public sealed class WakeDeviceProtectionTests
 {
-    private sealed class FakeRunner(string armedDevicesOutput) : IProcessRunner
+    private sealed class FakeRunner(string armedDevicesOutput, string overridesOutput = "") : IProcessRunner
     {
         public List<ProcessCommand> Commands { get; } = [];
 
@@ -19,8 +21,17 @@ public sealed class WakeDeviceProtectionTests
             {
                 return Task.FromResult(new ProcessResult(0, armedDevicesOutput, string.Empty));
             }
+            if (command.Arguments.Contains("/requestsoverride") && command.Arguments.Count == 1)
+            {
+                return Task.FromResult(new ProcessResult(0, overridesOutput, string.Empty));
+            }
             return Task.FromResult(new ProcessResult(0, string.Empty, string.Empty));
         }
+    }
+
+    private sealed class FakeOverrideRegistryReader(IReadOnlyList<ParsedPowerOverride> overrides) : IOverrideRegistryReader
+    {
+        public IReadOnlyList<ParsedPowerOverride> ReadOverrides() => overrides;
     }
 
     private sealed class FakeHardwareInspector(Dictionary<string, WakeDeviceHardwareMetadata>? metadata) : INativeHardwareInspector
@@ -110,5 +121,84 @@ public sealed class WakeDeviceProtectionTests
         var cmd = CommandBuilder.BuildSetDeviceWake("HID-compliant mouse (001)", enable: false);
         Assert.Equal("powercfg", cmd.FileName);
         Assert.Equal(["/devicedisablewake", "HID-compliant mouse (001)"], cmd.Arguments);
+    }
+
+    [Fact]
+    public async Task ApplyTemporaryDisableDeviceWake_BlocksLocalizedHidAndUsb_ViaClassGuid()
+    {
+        const string localizedDevice = "USB-Stammhub";
+        var runner = new FakeRunner($"{localizedDevice}\r\nHID-Tastatur\r\n");
+        var meta = new Dictionary<string, WakeDeviceHardwareMetadata>(StringComparer.OrdinalIgnoreCase)
+        {
+            [localizedDevice] = new(localizedDevice, null, "USB", @"USB\ROOT_HUB30\4&1234", null, null, WakeDeviceProtectionGuard.UsbClassGuid),
+            ["HID-Tastatur"] = new("HID-Tastatur", null, "USB", @"HID\VID_1234&PID_5678", null, null, WakeDeviceProtectionGuard.KeyboardClassGuid)
+        };
+        var controller = new WindowsSystemMitigationController(runner, new FakeHardwareInspector(meta));
+
+        var res = await controller.ApplyTemporaryDisableDeviceWakeAsync(localizedDevice);
+
+        Assert.False(res.Succeeded);
+        Assert.True(res.BlockedByProtectionGuard);
+        Assert.DoesNotContain(runner.Commands, c => c.Arguments.Contains("/devicedisablewake"));
+    }
+
+    [Fact]
+    public async Task ApplyTemporaryRequestOverride_FailsClosedOnUnmappedLocaleHeader()
+    {
+        var runner = new FakeRunner(
+            armedDevicesOutput: "",
+            overridesOutput: "[BİLİNMEYEN]\r\nfoo.exe DISPLAY\r\n");
+        var controller = new WindowsSystemMitigationController(runner);
+
+        var res = await controller.ApplyTemporaryRequestOverrideAsync(
+            CallerType.Process, "foo.exe", PowerRequestTypeFlags.System);
+
+        Assert.False(res.Succeeded);
+        Assert.DoesNotContain(runner.Commands, c => c.Arguments.Contains("SYSTEM") && c.Arguments.Count > 1);
+    }
+
+    [Fact]
+    public async Task ApplyTemporaryRequestOverride_UsesLocaleIndependentRegistryReader_AndMergesExistingFlags()
+    {
+        var runner = new FakeRunner(armedDevicesOutput: "");
+        var reg = new FakeOverrideRegistryReader([
+            new ParsedPowerOverride(CallerType.Process, "foo.exe", PowerRequestTypeFlags.Display)
+        ]);
+        var controller = new WindowsSystemMitigationController(runner, overrideRegistryReader: reg);
+
+        var res = await controller.ApplyTemporaryRequestOverrideAsync(
+            CallerType.Process, "foo.exe", PowerRequestTypeFlags.System);
+
+        Assert.True(res.Succeeded);
+        Assert.Equal(PowerRequestTypeFlags.Display, res.PreviousOverrideFlags);
+        Assert.Contains(runner.Commands, c =>
+            c.Arguments.Contains("SYSTEM") && c.Arguments.Contains("DISPLAY"));
+    }
+
+    [Fact]
+    public async Task ApplyTemporaryDisableDeviceWake_HandlesDottedNoneOutputCleanly()
+    {
+        var runner = new FakeRunner("NONE.\r\n");
+        var controller = new WindowsSystemMitigationController(runner);
+
+        var res = await controller.ApplyTemporaryDisableDeviceWakeAsync("NONE.");
+
+        Assert.False(res.Succeeded);
+        Assert.DoesNotContain(runner.Commands, c => c.Arguments.Contains("/devicedisablewake"));
+    }
+
+    [Fact]
+    public void HeuristicSignalRowViewModel_NonFiniteTrust_RendersZeroPercentNotNaN()
+    {
+        var row = new HeuristicSignalRowViewModel
+        {
+            Score = new HeuristicSignalScore(
+                HeuristicBaselineTracker.KeyCpu, "CPU", "1.0%", "floor 1.0% (edge 2.0%)",
+                0.0, double.NaN, 0.0, SignalReliabilityStatus.Active, false, "idle",
+                LearnedTrust: double.NaN)
+        };
+
+        Assert.Equal("0%", row.WeightText);
+        Assert.DoesNotContain("NaN", row.WeightText, StringComparison.OrdinalIgnoreCase);
     }
 }

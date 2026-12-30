@@ -17,11 +17,16 @@ public sealed class WindowsSystemMitigationController : ISystemMitigationControl
 {
     private readonly IProcessRunner _runner;
     private readonly INativeHardwareInspector? _hardwareInspector;
+    private readonly IOverrideRegistryReader? _overrideRegistryReader;
 
-    public WindowsSystemMitigationController(IProcessRunner runner, INativeHardwareInspector? hardwareInspector = null)
+    public WindowsSystemMitigationController(
+        IProcessRunner runner,
+        INativeHardwareInspector? hardwareInspector = null,
+        IOverrideRegistryReader? overrideRegistryReader = null)
     {
         _runner = runner;
         _hardwareInspector = hardwareInspector;
+        _overrideRegistryReader = overrideRegistryReader;
     }
 
     public async Task<PowerCommandResult> ApplyTemporaryRequestOverrideAsync(
@@ -93,6 +98,21 @@ public sealed class WindowsSystemMitigationController : ISystemMitigationControl
         string rawCallerName,
         CancellationToken ct)
     {
+        if (_overrideRegistryReader is not null)
+        {
+            try
+            {
+                return _overrideRegistryReader.ReadOverrides()
+                    .Where(o => o.CallerType == callerType
+                                && string.Equals(o.RawCallerName.Trim(), rawCallerName, StringComparison.OrdinalIgnoreCase))
+                    .Aggregate(PowerRequestTypeFlags.None, (acc, o) => acc | o.RequestTypes);
+            }
+            catch
+            {
+                // Fall back to powercfg parsing below
+            }
+        }
+
         try
         {
             var res = await _runner.RunAsync(CommandBuilder.BuildQueryOverrides(), ct).ConfigureAwait(false);
@@ -101,11 +121,18 @@ public sealed class WindowsSystemMitigationController : ISystemMitigationControl
                 return null;
             }
 
-            var existing = new PowerOverridesParser().Parse(res.StandardOutput)
+            var parser = new PowerOverridesParser();
+            var parsed = parser.Parse(res.StandardOutput);
+            // Fail closed on unmapped localized section headers so we never overwrite a user's existing override mask.
+            if (parser.HasUnrecognizedHeader(res.StandardOutput))
+            {
+                return null;
+            }
+
+            return parsed
                 .Where(o => o.CallerType == callerType
                             && string.Equals(o.RawCallerName.Trim(), rawCallerName, StringComparison.OrdinalIgnoreCase))
                 .Aggregate(PowerRequestTypeFlags.None, (acc, o) => acc | o.RequestTypes);
-            return existing;
         }
         catch
         {
@@ -177,7 +204,7 @@ public sealed class WindowsSystemMitigationController : ISystemMitigationControl
         WakeDeviceHardwareMetadata? meta = null;
         metadataMap?.TryGetValue(resolvedTarget, out meta);
 
-        if (WakeDeviceProtectionGuard.IsProtectedWakeDevice(resolvedTarget, meta?.FriendlyHardwareName, meta?.PnpInstanceId, meta?.DeviceClass))
+        if (WakeDeviceProtectionGuard.IsProtectedWakeDevice(resolvedTarget, meta?.FriendlyHardwareName, meta?.PnpInstanceId, meta?.DeviceClass, meta?.ClassGuid))
         {
             return new PowerCommandResult(
                 false,
@@ -291,10 +318,7 @@ public sealed class WindowsSystemMitigationController : ISystemMitigationControl
                 return [];
             }
 
-            return res.StandardOutput
-                .Split(["\r\n", "\n"], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                .Where(l => !l.Equals("NONE", StringComparison.OrdinalIgnoreCase))
-                .ToList();
+            return WindowsPowerSettingsInspector.ParseWakeArmedDevices(res.StandardOutput).ToList();
         }
         catch
         {

@@ -125,7 +125,7 @@ public partial class App : Application
                 lidClosedProvider: () => _powerListener.IsLidClosed);
             var powerController = new WindowsSystemPowerController(runner);
             powerController.InitializeOnUiThread();
-            var mitigationController = new WindowsSystemMitigationController(runner, new WindowsNativeHardwareInspector());
+            var mitigationController = new WindowsSystemMitigationController(runner, new WindowsNativeHardwareInspector(), new WindowsOverrideRegistryReader());
             var hardwareProfileProvider = new WindowsHardwareProfileProvider(powerController);
 
             MainWindowViewModel? vmRef = null;

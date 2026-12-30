@@ -54,6 +54,29 @@ public sealed class PowerOverridesParser
     }
 
     /// <summary>
+    /// Returns true if the output contains a bracketed section header (e.g. an unmapped localized tag)
+    /// that is not recognized by the active locale table.
+    /// </summary>
+    public bool HasUnrecognizedHeader(string? output)
+    {
+        if (string.IsNullOrWhiteSpace(output))
+        {
+            return false;
+        }
+
+        foreach (var rawLine in output.Split(["\r\n", "\n"], StringSplitOptions.None))
+        {
+            var trimmed = rawLine.Trim();
+            if (trimmed.Length >= 3 && trimmed[0] == '[' && trimmed[^1] == ']'
+                && !_locale.CallerTypePrefixes.ContainsKey(trimmed))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
     /// Peels known request-type tokens from the right end of the line so caller names
     /// containing spaces, ampersands, and nested parentheses remain intact.
     /// </summary>

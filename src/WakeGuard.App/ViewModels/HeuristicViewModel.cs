@@ -36,9 +36,19 @@ public sealed class HeuristicSignalRowViewModel : ObservableObject
     /// <summary>Media, calls, screen, game, remote, Allowed, scheduled job: rows that explain, with no weight or score.</summary>
     public bool IsContextRow => Score.SignalKey.StartsWith(HeuristicAutoSleepEvaluator.ContextRowPrefix, StringComparison.Ordinal);
     public bool IsUnjudged => Score.IsUnjudged;
-    public string WeightText => IsContextRow || Score.IsUnjudged
-        ? "—"
-        : $"{Math.Clamp(Score.LearnedTrust ?? Score.ReliabilityWeight, 0.0, 1.0) * 100:F0}%";
+    public string WeightText
+    {
+        get
+        {
+            if (IsContextRow || Score.IsUnjudged)
+            {
+                return "—";
+            }
+            var raw = Score.LearnedTrust ?? Score.ReliabilityWeight;
+            var safe = double.IsFinite(raw) ? Math.Clamp(raw, 0.0, 1.0) : 0.0;
+            return $"{safe * 100:F0}%";
+        }
+    }
     public bool HasLiveActivityScaling =>
         IsLearnedLoadSignal(Score.SignalKey)
         && !Score.IsUnjudged
