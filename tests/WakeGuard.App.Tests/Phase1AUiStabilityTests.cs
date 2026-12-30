@@ -2295,4 +2295,133 @@ public sealed class Phase1AUiStabilityTests(AvaloniaHeadlessFixture fx)
             try { if (File.Exists(profilePath)) File.Delete(profilePath); } catch { }
         }
     }
+
+    [Fact]
+    public void NormalizedLearnedTrust_PlainEnglishActivityScaling_AndSignalTable780x640()
+    {
+        var dbPath = Path.Combine(Path.GetTempPath(), $"wg-trust-ui-{Guid.NewGuid():N}.db");
+        var profilePath = Path.Combine(Path.GetTempPath(), $"wg-trust-prof-{Guid.NewGuid():N}.json");
+        try
+        {
+            var db = new WakeGuardDatabase(dbPath, disablePooling: true);
+            db.Initialize();
+            var store = new WakeGuardStore(db);
+            var configStore = new SleepControlConfigStore(store, new UserLearnedProfileStore(profilePath));
+            var dialogs = new DialogService(store);
+            using var sleepControl = new SleepControlService(configStore, store, new StubTelemetry(), new StubPower(true), () => false, () => [], () => null);
+
+            var originalTheme = fx.App.RequestedThemeVariant;
+            try
+            {
+                fx.RunOnUi(() =>
+                {
+                    var forbidden = new[] { "E[R]", "WorkP50", "LocalEpisodes", "prior n0=", "p_trust", "ES_CONTINUOUS", "lambda", "SystemSleep", "TTL" };
+
+                    // 1. Healthy Disk I/O displays 100% normalized trust and plain-English max-impact note (no raw decimals)
+                    var healthyDisk = new HeuristicSignalRowViewModel
+                    {
+                        Score = new HeuristicSignalScore(
+                            HeuristicBaselineTracker.KeyDiskIo, "Disk I/O", "0.03 MB/s", "floor 0.2 MB/s (edge 2.8 MB/s)",
+                            0.0, 0.75, 0.0, SignalReliabilityStatus.Active, false,
+                            "0.24 MB/s on average over the last 35s · usually 14.6 MB/s when busy",
+                            QuietSampleMinutes: 160, WorkSampleMinutes: 30, WorkAverageText: "14.6 MB/s", EffectiveThresholdText: "4.0 MB/s",
+                            LearnedTrust: 1.0, NominalWeight: 0.75, RawReliabilityWeight: 0.75, FeedbackMultiplier: 1.0,
+                            ActivityTrustMultiplier: 1.0, ScalingActivities: ActivityFlags.Normal)
+                    };
+                    Assert.Equal("100%", healthyDisk.WeightText);
+                    Assert.Contains("Capped lower than CPU, GPU, or network", healthyDisk.RowToolTipText, StringComparison.Ordinal);
+                    Assert.DoesNotContain("0.75", healthyDisk.RowToolTipText, StringComparison.Ordinal);
+                    Assert.DoesNotContain("×", healthyDisk.RowToolTipText, StringComparison.Ordinal);
+                    Assert.DoesNotContain("scaled for", healthyDisk.ReasonText, StringComparison.OrdinalIgnoreCase);
+
+                    // 2. Disk I/O with lowered feedback displays 93% normalized trust and feedback direction in plain English
+                    var loweredDisk = new HeuristicSignalRowViewModel
+                    {
+                        Score = healthyDisk.Score with { LearnedTrust = 0.93, ReliabilityWeight = 0.70, FeedbackMultiplier = 0.93 }
+                    };
+                    Assert.Equal("93%", loweredDisk.WeightText);
+                    Assert.Contains("sleeps you didn't mind", loweredDisk.RowToolTipText, StringComparison.Ordinal);
+                    Assert.Contains("~2 months", loweredDisk.RowToolTipText, StringComparison.Ordinal);
+                    Assert.DoesNotContain("0.93", loweredDisk.RowToolTipText, StringComparison.Ordinal);
+
+                    // 3. Live activity scaling keeps Trust stable, adds Notes cue, and explains 30s recovery in tooltip
+                    var cases = new (string Key, string Name, double Learned, double ActMult, ActivityFlags Flag, string ExpectedCue, string ExpectedMultStr)[]
+                    {
+                        (HeuristicBaselineTracker.KeyCpu, "CPU", 1.0, 0.90, ActivityFlags.ListeningAudio, "scaled for audio", "0.90"),
+                        (HeuristicBaselineTracker.KeyNetworkDown, "Network Down", 0.97, 0.60, ActivityFlags.WatchingVideo, "scaled for video", "0.60"),
+                        (HeuristicBaselineTracker.KeyGpu, "GPU", 1.0, 0.15, ActivityFlags.Gaming, "scaled for gaming", "0.15"),
+                        (HeuristicBaselineTracker.KeyNetworkUp, "Network Up", 1.0, 1.05, ActivityFlags.Creating, "boosted for creative work", "1.05")
+                    };
+
+                    var heurVm = new HeuristicViewModel(sleepControl, dialogs, (_, _) => { });
+                    foreach (var c in cases)
+                    {
+                        var row = new HeuristicSignalRowViewModel
+                        {
+                            Score = new HeuristicSignalScore(
+                                c.Key, c.Name, "12.0%", "floor 2.0% (edge 6.0%)",
+                                0.12, c.Learned * c.ActMult, 0.12, SignalReliabilityStatus.Active, false,
+                                "10.0% on average over the last 30s · usually 40.0% when busy",
+                                QuietSampleMinutes: 120, WorkSampleMinutes: 25, WorkAverageText: "40.0%", EffectiveThresholdText: "11.0%",
+                                LearnedTrust: c.Learned, NominalWeight: 1.0, RawReliabilityWeight: 1.0, FeedbackMultiplier: c.Learned,
+                                ActivityTrustMultiplier: c.ActMult, ScalingActivities: c.Flag)
+                        };
+                        Assert.Equal($"{c.Learned * 100:F0}%", row.WeightText);
+                        Assert.EndsWith(c.ExpectedCue, row.ReasonText, StringComparison.Ordinal);
+                        Assert.Contains("30s", row.RowToolTipText, StringComparison.Ordinal);
+                        Assert.DoesNotContain(c.ExpectedMultStr, row.RowToolTipText, StringComparison.Ordinal);
+                        Assert.DoesNotContain("×", row.RowToolTipText, StringComparison.Ordinal);
+                        foreach (var bad in forbidden)
+                        {
+                            Assert.DoesNotContain(bad, row.RowToolTipText, StringComparison.OrdinalIgnoreCase);
+                        }
+                        heurVm.SignalRows.Add(row);
+                    }
+                    heurVm.SignalRows.Add(loweredDisk);
+                    heurVm.SelectedSubTab = HeuristicSubTab.Activity;
+
+                    var heurView = new HeuristicView { DataContext = heurVm };
+                    foreach (var variant in new[] { ThemeVariant.Dark, ThemeVariant.Light })
+                    {
+                        fx.App.RequestedThemeVariant = variant;
+                        var host = new Window { Width = 780, Height = 640, Content = heurView };
+                        host.Show();
+                        host.UpdateLayout();
+
+                        var signalViewport = Assert.IsType<TableViewport>(heurView.FindControl<TableViewport>("SignalTableViewport"));
+                        var signalGrid = Assert.IsType<Grid>(heurView.FindControl<Grid>("SignalTableGrid"));
+                        var signalList = Assert.IsType<ListBox>(heurView.FindControl<ListBox>("SignalRowsListBox"));
+
+                        Assert.Equal(ScrollBarVisibility.Disabled, signalViewport.HorizontalScrollBarVisibility);
+                        Assert.True(signalViewport.Extent.Width <= signalViewport.Viewport.Width + 0.5,
+                            $"SignalTableViewport clips at 780x640 ({variant}): extent={signalViewport.Extent.Width:F1}, viewport={signalViewport.Viewport.Width:F1}");
+                        AssertTableColumnsAligned($"HeuristicView@780x640-{variant}", signalGrid, signalList);
+
+                        foreach (var rowGrid in GetRowGrids(signalList))
+                        {
+                            Assert.True(rowGrid.Bounds.Height <= 38.5, $"Row height exceeded 38px at 780x640: {rowGrid.Bounds.Height:F1}");
+                            var notesCell = rowGrid.Children[6];
+                            var notesRight = notesCell.TranslatePoint(new Point(notesCell.Bounds.Width, 0), signalViewport)?.X ?? double.MaxValue;
+                            Assert.True(notesRight <= signalViewport.Bounds.Width + 0.5,
+                                $"Notes column clips horizontally at 780x640 ({variant}): right={notesRight:F1}, viewport={signalViewport.Bounds.Width:F1}");
+                            Assert.True(notesCell.Bounds.Width >= 80 - 0.5,
+                                $"Notes column squashed below 80px at 780x640 ({variant}): width={notesCell.Bounds.Width:F1}");
+                        }
+
+                        host.Content = null;
+                        host.Close();
+                    }
+                });
+            }
+            finally
+            {
+                fx.RunOnUi(() => fx.App.RequestedThemeVariant = originalTheme);
+            }
+        }
+        finally
+        {
+            try { if (File.Exists(dbPath)) File.Delete(dbPath); } catch { }
+            try { if (File.Exists(profilePath)) File.Delete(profilePath); } catch { }
+        }
+    }
 }

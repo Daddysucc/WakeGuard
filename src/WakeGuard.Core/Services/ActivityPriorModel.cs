@@ -42,6 +42,31 @@ public sealed record MultitaskActivityPolicy(
 {
     public double GetSignalTrust(string signalKey) =>
         SignalTrustMultipliers.TryGetValue(signalKey, out var mult) ? mult : 1.0;
+
+    /// <summary>
+    /// Returns the active activity flag(s) responsible for scaling <paramref name="signalKey"/> away from neutral,
+    /// or <see cref="ActivityFlags.Normal"/> when unscaled.
+    /// </summary>
+    public ActivityFlags GetScalingActivity(string signalKey)
+    {
+        var mult = GetSignalTrust(signalKey);
+        if (Math.Abs(mult - 1.0) < 0.005)
+        {
+            return ActivityFlags.Normal;
+        }
+
+        var matched = ActivityFlags.Normal;
+        foreach (var comp in ComponentEstimates)
+        {
+            var compMult = comp.SignalTrustMultipliers.TryGetValue(signalKey, out var v) ? v : 1.0;
+            if (Math.Abs(compMult - mult) < 1e-6)
+            {
+                matched |= comp.Flag;
+            }
+        }
+
+        return matched != ActivityFlags.Normal ? matched : ActiveFlags;
+    }
 }
 
 /// <summary>

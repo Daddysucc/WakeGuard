@@ -865,7 +865,13 @@ public sealed record HeuristicSignalScore(
     // signals) one line per thing behind it: what it is and what's happening to it right now.
     string? Description = null,
     IReadOnlyList<string>? DetailLines = null,
-    bool IsUnjudged = false);
+    bool IsUnjudged = false,
+    double? LearnedTrust = null,
+    double NominalWeight = 1.0,
+    double RawReliabilityWeight = 1.0,
+    double FeedbackMultiplier = 1.0,
+    double ActivityTrustMultiplier = 1.0,
+    ActivityFlags ScalingActivities = ActivityFlags.Normal);
 
 /// <summary>Live 3-line plain-English explanation of what is driving WakeGuard right now.</summary>
 public sealed record HeuristicNarrativeSummary(

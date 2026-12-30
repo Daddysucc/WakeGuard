@@ -200,7 +200,10 @@ public static class SleepControlTechnicalDetailsFormatter
                         detailSuffix += $" | WorkP50={rec.WorkP50:F1}, WorkP85={rec.WorkP85:F1}";
                     }
                 }
-                sb.AppendLine($"  • {s.DisplayName,-13} | {s.Status,-12} | Wt={s.ReliabilityWeight:F2} | Score={s.ActivityScore:F2} | Now={s.CurrentReadingText} | {s.BaselineText} ({s.ReasonText}){detailSuffix}");
+                var breakdownSuffix = s.LearnedTrust.HasValue
+                    ? $" | Base={s.RawReliabilityWeight:F2}/{s.NominalWeight:F2} · Fb=×{s.FeedbackMultiplier:F2} · Act=×{s.ActivityTrustMultiplier:F2}"
+                    : string.Empty;
+                sb.AppendLine($"  • {s.DisplayName,-13} | {s.Status,-12} | Wt={s.ReliabilityWeight:F2} | Score={s.ActivityScore:F2} | Now={s.CurrentReadingText} | {s.BaselineText} ({s.ReasonText}){breakdownSuffix}{detailSuffix}");
             }
 
             if (eval.ActiveMitigations is { Count: > 0 } mits)

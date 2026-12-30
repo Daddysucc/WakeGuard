@@ -1854,7 +1854,8 @@ public sealed partial class HeuristicAutoSleepEvaluator
             telemetry.CpuUsagePercent, cpuSmoothed, $"{telemetry.CpuUsagePercent:F1}%", $"{cpuSmoothed:F1}%", "%",
             enabled: true, available: true, isWarmingUp, powerCtx, displayCtx,
             activityTrustMultiplier: multitaskPolicy.GetSignalTrust(HeuristicBaselineTracker.KeyCpu),
-            holdThreshold: profile.HoldThreshold);
+            holdThreshold: profile.HoldThreshold,
+            scalingActivities: multitaskPolicy.GetScalingActivity(HeuristicBaselineTracker.KeyCpu));
 
         var networkDownScore = BuildSoftSignalScore(
             HeuristicBaselineTracker.KeyNetworkDown, "Network Down", profile.FloorMarginMultiplier,
@@ -1864,7 +1865,8 @@ public sealed partial class HeuristicAutoSleepEvaluator
             " KB/s",
             enabled: true, available: true, isWarmingUp, powerCtx, displayCtx,
             activityTrustMultiplier: multitaskPolicy.GetSignalTrust(HeuristicBaselineTracker.KeyNetworkDown),
-            holdThreshold: profile.HoldThreshold);
+            holdThreshold: profile.HoldThreshold,
+            scalingActivities: multitaskPolicy.GetScalingActivity(HeuristicBaselineTracker.KeyNetworkDown));
 
         var networkUpScore = BuildSoftSignalScore(
             HeuristicBaselineTracker.KeyNetworkUp, "Network Up", profile.FloorMarginMultiplier,
@@ -1874,7 +1876,8 @@ public sealed partial class HeuristicAutoSleepEvaluator
             " KB/s",
             enabled: true, available: true, isWarmingUp, powerCtx, displayCtx,
             activityTrustMultiplier: multitaskPolicy.GetSignalTrust(HeuristicBaselineTracker.KeyNetworkUp),
-            holdThreshold: profile.HoldThreshold);
+            holdThreshold: profile.HoldThreshold,
+            scalingActivities: multitaskPolicy.GetScalingActivity(HeuristicBaselineTracker.KeyNetworkUp));
 
         if (leftStreamClient is not null && StreamingClients.CarriesMostTraffic(telemetry, leftStreamClient))
         {
@@ -1897,7 +1900,8 @@ public sealed partial class HeuristicAutoSleepEvaluator
             " MB/s",
             config.EnableDiskIoSignal, telemetry.IsDiskTelemetryAvailable, isWarmingUp, powerCtx, displayCtx,
             activityTrustMultiplier: multitaskPolicy.GetSignalTrust(HeuristicBaselineTracker.KeyDiskIo),
-            holdThreshold: profile.HoldThreshold);
+            holdThreshold: profile.HoldThreshold,
+            scalingActivities: multitaskPolicy.GetScalingActivity(HeuristicBaselineTracker.KeyDiskIo));
 
         var netMaxContribution = Math.Max(networkDownScore.EffectiveContribution, networkUpScore.EffectiveContribution);
         var netAnyRelativeSurge = networkDownScore.IsRelativeSurge || networkUpScore.IsRelativeSurge;
@@ -2229,7 +2233,8 @@ public sealed partial class HeuristicAutoSleepEvaluator
             "%",
             config.EnableGpuSignal, gpuTelemetryAvail, isWarmingUp, powerCtx, displayCtx,
             activityTrustMultiplier: multitaskPolicy.GetSignalTrust(HeuristicBaselineTracker.KeyGpu),
-            holdThreshold: profile.HoldThreshold);
+            holdThreshold: profile.HoldThreshold,
+            scalingActivities: multitaskPolicy.GetScalingActivity(HeuristicBaselineTracker.KeyGpu));
 
         if (isUnattendedGameFallback && gpuScore.Status != SignalReliabilityStatus.Unavailable && gpuComputeEncodeSmoothed < GpuComputeEncodeMinWorkPercent)
         {
@@ -4899,9 +4904,17 @@ public sealed partial class HeuristicAutoSleepEvaluator
         BaselinePowerContext powerCtx = BaselinePowerContext.Ac,
         PhysicalDisplayContext displayCtx = PhysicalDisplayContext.ExternalMonitorConnected,
         double activityTrustMultiplier = 1.0,
-        double holdThreshold = 0.45)
+        double holdThreshold = 0.45,
+        ActivityFlags scalingActivities = ActivityFlags.Normal)
     {
+        var evalNowUtc = _lastTickUtc ?? DateTimeOffset.UtcNow;
         var rec = _tracker.GetRecord(key, powerCtx, displayCtx);
+        var nominalWeight = _tracker.GetNominalWeight(key);
+        var feedbackMultiplier = _tracker.GetFeedbackMultiplier(key, evalNowUtc);
+        var clampedActivityMult = Math.Clamp(activityTrustMultiplier, 0.1, 1.5);
+        var learnedTrust = nominalWeight > 0.0
+            ? Math.Clamp((rec.ReliabilityWeight / nominalWeight) * feedbackMultiplier, 0.0, 1.0)
+            : 0.0;
         var effectiveEdge = _tracker.GetEffectiveEdge(key, powerCtx, displayCtx);
         var threshold = _tracker.ComputeEffectiveThreshold(key, marginMult, powerCtx, displayCtx);
         var baselineText = available ? $"floor {rec.MedianP50:F1}{unitSuffix} (edge {effectiveEdge:F1}{unitSuffix})" : "N/A";
@@ -4929,7 +4942,13 @@ public sealed partial class HeuristicAutoSleepEvaluator
                 20.0,
                 rec.WorkSampleMinutes,
                 workAvgText,
-                thresholdText);
+                thresholdText,
+                LearnedTrust: 0.0,
+                NominalWeight: nominalWeight,
+                RawReliabilityWeight: rec.ReliabilityWeight,
+                FeedbackMultiplier: feedbackMultiplier,
+                ActivityTrustMultiplier: 1.0,
+                ScalingActivities: ActivityFlags.Normal);
         }
 
         // Bounded [0.00, 1.00] Hill saturation curve starting cleanly from 0 at the deadband-enforced quiet edge.
@@ -4940,7 +4959,6 @@ public sealed partial class HeuristicAutoSleepEvaluator
 
         // No separate warm-up status: a signal counts from its first reading, and its quiet floor simply firms up
         // as confidence grows (noted in the reason text while it is still low).
-        var nominalWeight = _tracker.GetNominalWeight(key);
         var status = rec.IsPruned
             ? SignalReliabilityStatus.Pruned
             : rec.ReliabilityWeight < nominalWeight * 0.9
@@ -4952,8 +4970,8 @@ public sealed partial class HeuristicAutoSleepEvaluator
         var cappedResidualWeight = Math.Min(nominalWeight, PrunedSurgeResidualWeight);
         var effectiveWeight = (rec.IsPruned
             ? (isRelativeSurge ? cappedResidualWeight : 0.0)
-            : _tracker.GetEffectiveWeight(key, _lastTickUtc ?? DateTimeOffset.UtcNow, powerCtx, displayCtx))
-            * Math.Clamp(activityTrustMultiplier, 0.1, 1.5);
+            : _tracker.GetEffectiveWeight(key, evalNowUtc, powerCtx, displayCtx))
+            * clampedActivityMult;
         var asymptote = effectiveWeight <= 0.0
             ? 0.0
             : Math.Clamp(Math.Max(nominalWeight, effectiveWeight), 0.0, 1.0);
@@ -5007,7 +5025,13 @@ public sealed partial class HeuristicAutoSleepEvaluator
             20.0,
             rec.WorkSampleMinutes,
             workAvgText,
-            thresholdText);
+            thresholdText,
+            LearnedTrust: Math.Round(learnedTrust, 4),
+            NominalWeight: nominalWeight,
+            RawReliabilityWeight: rec.ReliabilityWeight,
+            FeedbackMultiplier: feedbackMultiplier,
+            ActivityTrustMultiplier: clampedActivityMult,
+            ScalingActivities: Math.Abs(clampedActivityMult - 1.0) < 0.005 ? ActivityFlags.Normal : scalingActivities);
     }
 
     /// <summary>A wakelock still being judged: SystemSleep blocks sleep; DisplayOnly holds displays on without blocking sleep.</summary>

@@ -499,20 +499,20 @@
                             MinTableWidth="0">
                             <Grid x:Name="SignalTableGrid" RowDefinitions="Auto,*">
                                 <Border Grid.Row="0" Classes="table-header" Padding="16,9">
-                                    <Grid ColumnSpacing="12">
+                                    <Grid ColumnSpacing="10">
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="0.35*" MinWidth="136" />
-                                            <ColumnDefinition Width="96" />
-                                            <ColumnDefinition Width="132" />
-                                            <ColumnDefinition Width="50" />
+                                            <ColumnDefinition Width="86" />
+                                            <ColumnDefinition Width="124" />
+                                            <ColumnDefinition Width="48" />
                                             <ColumnDefinition Width="46" />
-                                            <ColumnDefinition Width="88" />
-                                            <ColumnDefinition Width="1.0*" MinWidth="90" />
+                                            <ColumnDefinition Width="84" />
+                                            <ColumnDefinition Width="1.0*" MinWidth="80" />
                                         </Grid.ColumnDefinitions>
                                         <TextBlock Grid.Column="0" Classes="table-col-header" Text="Signal" ToolTip.Tip="Activity or power lock WakeGuard is watching." />
                                         <TextBlock Grid.Column="1" Classes="table-col-header" HorizontalAlignment="Right" TextAlignment="Right" Text="Current" ToolTip.Tip="What is happening right now." />
                                         <TextBlock Grid.Column="2" Classes="table-col-header" HorizontalAlignment="Right" TextAlignment="Right" Text="Normal Idle" ToolTip.Tip="Typical level when your PC is sitting idle." />
-                                        <TextBlock Grid.Column="3" Classes="table-col-header" HorizontalAlignment="Right" TextAlignment="Right" Text="Trust" ToolTip.Tip="How much WakeGuard currently trusts this signal (blank when not judged)." />
+                                        <TextBlock Grid.Column="3" Classes="table-col-header" HorizontalAlignment="Right" TextAlignment="Right" Text="Trust" ToolTip.Tip="Long-term reliability WakeGuard has learned for this signal (blank when not judged)." />
                                         <TextBlock Grid.Column="4" Classes="table-col-header" HorizontalAlignment="Right" TextAlignment="Right" Text="Impact" ToolTip.Tip="How strongly this is holding sleep right now (* means a sudden spike)." />
                                         <TextBlock Grid.Column="5" Classes="table-col-header" HorizontalAlignment="Right" TextAlignment="Right" Text="Status" ToolTip.Tip="Whether this signal is active, holding, reduced, ignored, or unjudged." />
                                         <TextBlock Grid.Column="6" Classes="table-col-header" HorizontalAlignment="Right" TextAlignment="Right" Text="Notes" ToolTip.Tip="Plain-English reason for how this item is being handled." />
@@ -548,15 +548,15 @@
                                                 MaxHeight="38"
                                                 Padding="16,0"
                                                 ToolTip.Tip="{Binding RowToolTipText}">
-                                                <Grid ColumnSpacing="12" Height="38">
+                                                <Grid ColumnSpacing="10" Height="38">
                                                     <Grid.ColumnDefinitions>
                                                         <ColumnDefinition Width="0.35*" MinWidth="136" />
-                                                        <ColumnDefinition Width="96" />
-                                                        <ColumnDefinition Width="132" />
-                                                        <ColumnDefinition Width="50" />
+                                                        <ColumnDefinition Width="86" />
+                                                        <ColumnDefinition Width="124" />
+                                                        <ColumnDefinition Width="48" />
                                                         <ColumnDefinition Width="46" />
-                                                        <ColumnDefinition Width="88" />
-                                                        <ColumnDefinition Width="1.0*" MinWidth="90" />
+                                                        <ColumnDefinition Width="84" />
+                                                        <ColumnDefinition Width="1.0*" MinWidth="80" />
                                                     </Grid.ColumnDefinitions>
 
                                                     <TextBlock

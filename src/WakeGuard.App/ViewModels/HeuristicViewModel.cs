@@ -36,7 +36,14 @@ public sealed class HeuristicSignalRowViewModel : ObservableObject
     /// <summary>Media, calls, screen, game, remote, Allowed, scheduled job: rows that explain, with no weight or score.</summary>
     public bool IsContextRow => Score.SignalKey.StartsWith(HeuristicAutoSleepEvaluator.ContextRowPrefix, StringComparison.Ordinal);
     public bool IsUnjudged => Score.IsUnjudged;
-    public string WeightText => IsContextRow || Score.IsUnjudged ? "—" : $"{Score.ReliabilityWeight * 100:F0}%";
+    public string WeightText => IsContextRow || Score.IsUnjudged
+        ? "—"
+        : $"{Math.Clamp(Score.LearnedTrust ?? Score.ReliabilityWeight, 0.0, 1.0) * 100:F0}%";
+    public bool HasLiveActivityScaling =>
+        IsLearnedLoadSignal(Score.SignalKey)
+        && !Score.IsUnjudged
+        && Score.Status is not (SignalReliabilityStatus.Unavailable or SignalReliabilityStatus.Pruned)
+        && Math.Abs(Score.ActivityTrustMultiplier - 1.0) >= 0.005;
     public string ScoreText => IsContextRow || Score.IsUnjudged ? "—" : Score.IsRelativeSurge ? $"{Score.ActivityScore * 100:F0}%*" : $"{Score.ActivityScore * 100:F0}%";
     public string StatusText => Score.IsUnjudged
         ? "Not judged while you're using the PC"
@@ -108,9 +115,87 @@ public sealed class HeuristicSignalRowViewModel : ObservableObject
             if (IsLearnedLoadSignal(Score.SignalKey))
             {
                 text = CompactLoadNote(text);
+                if (HasLiveActivityScaling)
+                {
+                    var cue = FormatActivityScalingCue(Score.ScalingActivities, Score.ActivityTrustMultiplier);
+                    text = string.IsNullOrWhiteSpace(text) ? cue : $"{text} · {cue}";
+                }
             }
             return text;
         }
+    }
+
+    private static ActivityFlags PickPrimaryScalingActivity(ActivityFlags activities, bool isBoost)
+    {
+        if (isBoost)
+        {
+            if ((activities & ActivityFlags.Creating) != 0) return ActivityFlags.Creating;
+            if ((activities & ActivityFlags.Remote) != 0) return ActivityFlags.Remote;
+            if ((activities & ActivityFlags.ListeningAudio) != 0) return ActivityFlags.ListeningAudio;
+            if ((activities & ActivityFlags.WatchingVideo) != 0) return ActivityFlags.WatchingVideo;
+            if ((activities & ActivityFlags.Gaming) != 0) return ActivityFlags.Gaming;
+            if ((activities & ActivityFlags.Call) != 0) return ActivityFlags.Call;
+            if ((activities & ActivityFlags.Locked) != 0) return ActivityFlags.Locked;
+        }
+        else
+        {
+            if ((activities & ActivityFlags.WatchingVideo) != 0) return ActivityFlags.WatchingVideo;
+            if ((activities & ActivityFlags.Gaming) != 0) return ActivityFlags.Gaming;
+            if ((activities & ActivityFlags.ListeningAudio) != 0) return ActivityFlags.ListeningAudio;
+            if ((activities & ActivityFlags.Call) != 0) return ActivityFlags.Call;
+            if ((activities & ActivityFlags.Remote) != 0) return ActivityFlags.Remote;
+            if ((activities & ActivityFlags.Locked) != 0) return ActivityFlags.Locked;
+            if ((activities & ActivityFlags.Creating) != 0) return ActivityFlags.Creating;
+        }
+        return ActivityFlags.Normal;
+    }
+
+    private static string FormatActivityScalingCue(ActivityFlags activities, double multiplier)
+    {
+        var isBoost = multiplier > 1.0;
+        return PickPrimaryScalingActivity(activities, isBoost) switch
+        {
+            ActivityFlags.Creating => isBoost ? "boosted for creative work" : "scaled for creative work",
+            ActivityFlags.ListeningAudio => isBoost ? "boosted for audio" : "scaled for audio",
+            ActivityFlags.WatchingVideo => isBoost ? "boosted for video" : "scaled for video",
+            ActivityFlags.Gaming => isBoost ? "boosted for gaming" : "scaled for gaming",
+            ActivityFlags.Call => isBoost ? "boosted for call" : "scaled for call",
+            ActivityFlags.Remote => isBoost ? "boosted for remote" : "scaled for remote",
+            ActivityFlags.Locked => isBoost ? "boosted while locked" : "scaled while locked",
+            _ => isBoost ? "boosted for activity" : "scaled for activity"
+        };
+    }
+
+    private static string FormatActivityScalingExplanation(ActivityFlags activities, double multiplier)
+    {
+        var isBoost = multiplier > 1.0;
+        return PickPrimaryScalingActivity(activities, isBoost) switch
+        {
+            ActivityFlags.ListeningAudio => isBoost
+                ? "Live Activity: Temporarily boosted while listening to audio; returns to normal 30s after audio stops."
+                : "Live Activity: Temporarily scaled down while listening to audio; returns to normal 30s after audio stops.",
+            ActivityFlags.WatchingVideo => isBoost
+                ? "Live Activity: Temporarily boosted while watching video; returns to normal 30s after playback stops."
+                : "Live Activity: Temporarily scaled down while watching video; returns to normal 30s after playback stops.",
+            ActivityFlags.Gaming => isBoost
+                ? "Live Activity: Temporarily boosted while gaming; returns to normal 30s after gaming stops."
+                : "Live Activity: Temporarily scaled down while gaming; returns to normal 30s after gaming stops.",
+            ActivityFlags.Creating => isBoost
+                ? "Live Activity: Temporarily boosted while doing creative work; returns to normal 30s after it ends."
+                : "Live Activity: Temporarily scaled down while doing creative work; returns to normal 30s after it ends.",
+            ActivityFlags.Call => isBoost
+                ? "Live Activity: Temporarily boosted during an active call; returns to normal 30s after the call ends."
+                : "Live Activity: Temporarily scaled down during an active call; returns to normal 30s after the call ends.",
+            ActivityFlags.Remote => isBoost
+                ? "Live Activity: Temporarily boosted during a remote session; returns to normal 30s after it ends."
+                : "Live Activity: Temporarily scaled down during a remote session; returns to normal 30s after it ends.",
+            ActivityFlags.Locked => isBoost
+                ? "Live Activity: Temporarily boosted while the PC is locked; returns to normal 30s after unlock."
+                : "Live Activity: Temporarily scaled down while the PC is locked; returns to normal 30s after unlock.",
+            _ => isBoost
+                ? "Live Activity: Temporarily boosted for current activity; returns to normal 30s after it ends."
+                : "Live Activity: Temporarily scaled down for current activity; returns to normal 30s after it ends."
+        };
     }
 
     private static string CompactLoadNote(string raw)
@@ -179,7 +264,32 @@ public sealed class HeuristicSignalRowViewModel : ObservableObject
             sb.AppendLine($"Live Reading: {CurrentReadingText} · Quiet Floor/Edge: {FloorEdgeText}");
             if (!string.IsNullOrWhiteSpace(Score.EffectiveThresholdText))
             {
-                sb.AppendLine($"Hold Edge: {Score.EffectiveThresholdText} · Weight: {WeightText} · Score: {ScoreText}");
+                sb.AppendLine($"Hold Edge: {Score.EffectiveThresholdText} · Trust: {WeightText} · Impact: {ScoreText}");
+            }
+            if (Score.LearnedTrust.HasValue)
+            {
+                var trustSummary = Score.Status switch
+                {
+                    SignalReliabilityStatus.Unavailable => "Signal unavailable",
+                    SignalReliabilityStatus.Pruned => "Paused due to noisy idle chatter",
+                    SignalReliabilityStatus.DownWeighted => "Reduced due to recent idle chatter",
+                    _ => "Healthy"
+                };
+                if (Math.Abs(Score.FeedbackMultiplier - 1.0) >= 0.015)
+                {
+                    trustSummary += Score.FeedbackMultiplier < 1.0
+                        ? "; lowered slightly from sleeps you didn't mind (drifts back over ~2 months)"
+                        : "; boosted from sleeps you objected to (drifts back over ~2 months)";
+                }
+                sb.AppendLine($"Trust: {trustSummary}");
+                if (Score.NominalWeight < 0.99 || string.Equals(Score.SignalKey, HeuristicBaselineTracker.KeyDiskIo, StringComparison.OrdinalIgnoreCase))
+                {
+                    sb.AppendLine("Max Impact: Capped lower than CPU, GPU, or network so routine disk bursts don't over-hold sleep.");
+                }
+                if (HasLiveActivityScaling)
+                {
+                    sb.AppendLine(FormatActivityScalingExplanation(Score.ScalingActivities, Score.ActivityTrustMultiplier));
+                }
             }
             sb.AppendLine($"Quiet Baseline: learned from {Score.QuietSampleMinutes:F0} min idle, {HeuristicBaselineTracker.LearningConfidence(Score.QuietSampleMinutes) * 100:F0}% confidence (keeps adapting; saved across reboots)");
             if (Score.WorkSampleMinutes >= 1.0 && !string.IsNullOrWhiteSpace(Score.WorkAverageText))

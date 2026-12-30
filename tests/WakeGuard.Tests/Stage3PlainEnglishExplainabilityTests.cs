@@ -268,4 +268,110 @@ public sealed class Stage3PlainEnglishExplainabilityTests
         Assert.NotNull(wp);
         Assert.True(wp!.AutoIgnoreSuppressedByUndo);
     }
+
+    [Fact]
+    public void NormalizedLearnedTrust_AndActivityScalingMetadata_PreserveScoringMath()
+    {
+        var cfg = new HeuristicConfig();
+
+        // 1. Healthy Disk I/O (nominal 0.75) shows LearnedTrust == 1.0 while scoring weight stays 0.75
+        var tracker = new HeuristicBaselineTracker(null, T0);
+        var eval = new HeuristicAutoSleepEvaluator(tracker);
+        eval.Reset(T0);
+        var normalSnap = MakeSnap(T0.AddSeconds(10), TimeSpan.FromMinutes(10), cpu: 15.0, gpu: 5.0, disk: 3.0, netDown: 40.0);
+        eval.Evaluate(cfg, normalSnap, T0.AddSeconds(10));
+        var normalResult = eval.Evaluate(cfg, normalSnap with { SampledUtc = T0.AddSeconds(20) }, T0.AddSeconds(20));
+
+        var normalCpu = Assert.Single(normalResult.Signals, s => s.SignalKey == HeuristicBaselineTracker.KeyCpu);
+        var normalDisk = Assert.Single(normalResult.Signals, s => s.SignalKey == HeuristicBaselineTracker.KeyDiskIo);
+        Assert.Equal(1.0, normalDisk.LearnedTrust!.Value, 4);
+        Assert.Equal(0.75, normalDisk.NominalWeight, 4);
+        Assert.Equal(0.75, normalDisk.RawReliabilityWeight, 4);
+        Assert.Equal(0.75, normalDisk.ReliabilityWeight, 2);
+        Assert.Equal(1.0, normalDisk.ActivityTrustMultiplier, 4);
+        Assert.Equal(ActivityFlags.Normal, normalDisk.ScalingActivities);
+
+        // 2. Negative feedback lowers normalized Disk I/O trust to 0.93 (not 0.75 * 0.93)
+        var diskRec = tracker.GetRecord(HeuristicBaselineTracker.KeyDiskIo);
+        diskRec.FeedbackMultiplier = 0.93;
+        diskRec.LastFeedbackUtc = T0.AddSeconds(30);
+        var negRes = eval.Evaluate(cfg, normalSnap with { SampledUtc = T0.AddSeconds(30) }, T0.AddSeconds(30));
+        var negDisk = Assert.Single(negRes.Signals, s => s.SignalKey == HeuristicBaselineTracker.KeyDiskIo);
+        Assert.Equal(0.93, negDisk.LearnedTrust!.Value, 3);
+        Assert.Equal(Math.Round(0.75 * 0.93, 2), negDisk.ReliabilityWeight, 2);
+
+        // 3. Positive feedback clamps LearnedTrust to 1.0
+        diskRec.FeedbackMultiplier = 1.15;
+        diskRec.LastFeedbackUtc = T0.AddSeconds(40);
+        var posRes = eval.Evaluate(cfg, normalSnap with { SampledUtc = T0.AddSeconds(40) }, T0.AddSeconds(40));
+        var posDisk = Assert.Single(posRes.Signals, s => s.SignalKey == HeuristicBaselineTracker.KeyDiskIo);
+        Assert.Equal(1.0, posDisk.LearnedTrust!.Value, 4);
+
+        // Reset feedback to 0.93 for activity-scaling comparison
+        diskRec.FeedbackMultiplier = 0.93;
+        diskRec.LastFeedbackUtc = T0.AddSeconds(40);
+
+        // 4. ListeningAudio (past 30s hysteresis) leaves LearnedTrust unchanged while live scoring still scales down
+        var tAudio = T0.AddMinutes(2);
+        var baseSnap = MakeSnap(tAudio, TimeSpan.FromMinutes(10), cpu: 15.0, gpu: 5.0, disk: 3.0, netDown: 40.0);
+        var audioSnap = baseSnap with { ActiveAudioPlaybackApps = ["firefox.exe"], MaxAudioPeakLevel = 0.35 };
+
+        var normState = UserLearnedProfileStore.ExportToJson(tracker.State, tAudio);
+        var normTracker = new HeuristicBaselineTracker(UserLearnedProfileStore.ImportFromJson(normState, tAudio).Baseline, tAudio);
+        var normEval = new HeuristicAutoSleepEvaluator(normTracker);
+        normEval.Reset(tAudio);
+        normEval.Evaluate(cfg, baseSnap, tAudio);
+        normEval.Evaluate(cfg, baseSnap with { SampledUtc = tAudio.AddSeconds(18) }, tAudio.AddSeconds(18));
+        var normCmpRes = normEval.Evaluate(cfg, baseSnap with { SampledUtc = tAudio.AddSeconds(36) }, tAudio.AddSeconds(36));
+        var normCmpCpu = Assert.Single(normCmpRes.Signals, s => s.SignalKey == HeuristicBaselineTracker.KeyCpu);
+
+        var audioTracker = new HeuristicBaselineTracker(UserLearnedProfileStore.ImportFromJson(normState, tAudio).Baseline, tAudio);
+        var audioEval = new HeuristicAutoSleepEvaluator(audioTracker);
+        audioEval.Reset(tAudio);
+        audioEval.Evaluate(cfg, audioSnap, tAudio);
+        audioEval.Evaluate(cfg, audioSnap with { SampledUtc = tAudio.AddSeconds(18) }, tAudio.AddSeconds(18));
+        var audioRes = audioEval.Evaluate(cfg, audioSnap with { SampledUtc = tAudio.AddSeconds(36) }, tAudio.AddSeconds(36));
+
+        var audioCpu = Assert.Single(audioRes.Signals, s => s.SignalKey == HeuristicBaselineTracker.KeyCpu);
+        var audioDisk = Assert.Single(audioRes.Signals, s => s.SignalKey == HeuristicBaselineTracker.KeyDiskIo);
+        var audioNetDown = Assert.Single(audioRes.Signals, s => s.SignalKey == HeuristicBaselineTracker.KeyNetworkDown);
+
+        Assert.Equal(normCmpCpu.LearnedTrust!.Value, audioCpu.LearnedTrust!.Value, 4);
+        Assert.Equal(0.93, audioDisk.LearnedTrust!.Value, 3);
+        Assert.Equal(0.90, audioCpu.ActivityTrustMultiplier, 4);
+        Assert.Equal(0.95, audioDisk.ActivityTrustMultiplier, 4);
+        Assert.Equal(0.75, audioNetDown.ActivityTrustMultiplier, 4);
+        Assert.Equal(ActivityFlags.ListeningAudio, audioCpu.ScalingActivities);
+        Assert.Equal(ActivityFlags.ListeningAudio, audioDisk.ScalingActivities);
+        Assert.Equal(ActivityFlags.ListeningAudio, audioNetDown.ScalingActivities);
+        Assert.Equal(0.90, audioCpu.ReliabilityWeight, 2);
+        Assert.True(audioCpu.ActivityScore < normCmpCpu.ActivityScore);
+        Assert.True(audioCpu.EffectiveContribution < normCmpCpu.EffectiveContribution);
+
+        // 5. WatchingVideo (past 30s hysteresis) leaves LearnedTrust unchanged and sets WatchingVideo scaling flag
+        var tVideo = T0.AddMinutes(5);
+        var videoEval = new HeuristicAutoSleepEvaluator(tracker);
+        videoEval.Reset(tVideo);
+        var videoSnap = MakeSnap(tVideo, TimeSpan.FromMinutes(10), cpu: 15.0, gpu: 10.0, disk: 3.0, netDown: 40.0) with { GpuVideoDecodePercent = 25.0 };
+        videoEval.Evaluate(cfg, videoSnap, tVideo);
+        videoEval.Evaluate(cfg, videoSnap with { SampledUtc = tVideo.AddSeconds(18) }, tVideo.AddSeconds(18));
+        var videoRes = videoEval.Evaluate(cfg, videoSnap with { SampledUtc = tVideo.AddSeconds(36) }, tVideo.AddSeconds(36));
+
+        var videoCpu = Assert.Single(videoRes.Signals, s => s.SignalKey == HeuristicBaselineTracker.KeyCpu);
+        Assert.Equal(normalCpu.LearnedTrust!.Value, videoCpu.LearnedTrust!.Value, 4);
+        Assert.Equal(0.70, videoCpu.ActivityTrustMultiplier, 4);
+        Assert.Equal(ActivityFlags.WatchingVideo, videoCpu.ScalingActivities);
+
+        // 6. Technical Details includes raw decimal breakdown for learned signals
+        var tech = SleepControlTechnicalDetailsFormatter.BuildHeuristicDetails(
+            new SleepControlSettings { Heuristic = cfg },
+            audioSnap,
+            audioRes,
+            tracker,
+            "None",
+            "None");
+        Assert.Contains("Base=0.75/0.75", tech, StringComparison.Ordinal);
+        Assert.Contains("Fb=×0.93", tech, StringComparison.Ordinal);
+        Assert.Contains("Act=×0.95", tech, StringComparison.Ordinal);
+    }
 }
