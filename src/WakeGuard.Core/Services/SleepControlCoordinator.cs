@@ -989,6 +989,7 @@ public sealed class SleepControlCoordinator : IDisposable
         var now = nowOverrideUtc ?? DateTimeOffset.UtcNow;
         var key = lockedKey.Trim();
         var restored = false;
+        var restoredFromSnapshot = false;
         var subject = key;
 
         await _tickLock.WaitAsync().ConfigureAwait(false);
@@ -1018,9 +1019,11 @@ public sealed class SleepControlCoordinator : IDisposable
                 }
                 lock (_stateLock)
                 {
-                    if (_baselineTracker.RestoreGameLearning(exe, now))
+                    var (gameRestored, gameFromSnap) = _baselineTracker.RestoreGameLearningDetailed(exe, now);
+                    if (gameRestored)
                     {
                         restored = true;
+                        restoredFromSnapshot |= gameFromSnap;
                         if (!_baselineLoadFailed)
                         {
                             _configStore.SaveHeuristicBaseline(_baselineTracker.State, now);
@@ -1053,15 +1056,14 @@ public sealed class SleepControlCoordinator : IDisposable
                 lock (_stateLock)
                 {
                     var baselineChanged = false;
-                    // Also clear matching undone wakelock posterior flags
-                    foreach (var (pk, wp) in _baselineTracker.State.WakelockPosteriors)
+                    // Also clear matching undone wakelock posterior flags (and restore snapshot if captured)
+                    foreach (var (pk, wp) in _baselineTracker.State.WakelockPosteriors.ToArray())
                     {
                         if (wp is not null && wp.AutoIgnoreSuppressedByUndo
                             && (string.Equals(wp.CallerKey, canonKey, StringComparison.OrdinalIgnoreCase)
                                 || string.Equals(wp.CallerName, subject, StringComparison.OrdinalIgnoreCase)))
                         {
-                            wp.AutoIgnoreSuppressedByUndo = false;
-                            wp.LastUpdatedUtc = now;
+                            restoredFromSnapshot |= _baselineTracker.RestoreWakelockPosteriorFromLock(pk, wp, now);
                             restored = true;
                             baselineChanged = true;
                         }
@@ -1078,12 +1080,14 @@ public sealed class SleepControlCoordinator : IDisposable
                 string? canonWakelockKey = null;
                 string? bSubject = null;
                 bool bRestored;
+                bool bFromSnap;
                 lock (_stateLock)
                 {
-                    (bRestored, bSubject, canonWakelockKey) = _baselineTracker.RestoreLockedItemInBaseline(key, now);
+                    (bRestored, bSubject, canonWakelockKey, bFromSnap) = _baselineTracker.RestoreLockedItemInBaselineDetailed(key, now);
                     if (bRestored)
                     {
                         restored = true;
+                        restoredFromSnapshot |= bFromSnap;
                         if (!string.IsNullOrWhiteSpace(bSubject))
                         {
                             subject = bSubject;
@@ -1129,7 +1133,9 @@ public sealed class SleepControlCoordinator : IDisposable
             target: $"Restored {subject}",
             prev: "Locked / Ignored",
             next: "Restored",
-            err: "Learning resumed for this item.",
+            err: restoredFromSnapshot
+                ? "Restored previous learned state and returned entry to Recent."
+                : "Cleared lock and resumed fresh learning for this item.",
             initiator: ChangeInitiator.User,
             nowUtc: now);
         return true;

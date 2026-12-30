@@ -406,6 +406,9 @@ public sealed class WakelockPosteriorRecord
     public double? LastReportedQuietFloor { get; set; }
     public DateTimeOffset? LastQuietFloorChangeReportedUtc { get; set; }
     public DateTimeOffset LastUpdatedUtc { get; set; }
+
+    /// <summary>Optional pre-undo snapshot so restoring from "Locked &amp; Ignored" truly reverses an Undo/Ignore.</summary>
+    public UndoRestoreSnapshot? RestoreSnapshot { get; set; }
 }
 
 /// <summary>Continuous Bayesian evaluation result for an uncorroborated wakelock.</summary>
@@ -454,6 +457,9 @@ public sealed class LearnedAppKindRecord
     public double CreativeMinutes { get; set; }
     public ActivityFlags SuppressedKinds { get; set; } = ActivityFlags.Normal;
     public DateTimeOffset LastSeenUtc { get; set; }
+
+    /// <summary>Optional pre-undo snapshots keyed by single <see cref="ActivityFlags"/> name for true reversible Restore.</summary>
+    public Dictionary<string, UndoRestoreSnapshot>? RestoreSnapshots { get; set; }
 }
 
 /// <summary>Factorized 1D break-length counts for one single <see cref="ActivityFlags"/> label or <see cref="DepartureTransitionKind"/>.</summary>
@@ -621,6 +627,22 @@ public sealed record LearningConfidenceInfo(
     string PlainEnglishLabel = "",
     string PlainEnglishDetail = "");
 
+/// <summary>Persisted pre-undo snapshot allowing "Restore" in Locked &amp; Ignored to truly reverse an Undo/Ignore.</summary>
+public sealed class UndoRestoreSnapshot
+{
+    public LearnedAdjustmentKind Kind { get; set; }
+    public string Subject { get; set; } = string.Empty;
+    public DateTimeOffset CapturedAtUtc { get; set; }
+    public double AfterValue { get; set; }
+    public DateTimeOffset AfterUpdatedUtc { get; set; }
+    public AppCareRecord? AfterAppCare { get; set; }
+    public LearnedAppKindRecord? AfterAppKind { get; set; }
+    public ActivityFlags AppActivityKind { get; set; } = ActivityFlags.Normal;
+    public WakelockPosteriorRecord? AfterWakelockPosterior { get; set; }
+    public List<LearnedAdjustment> RemovedAdjustments { get; set; } = [];
+    public List<LearningChangeEvent> RemovedLearningChanges { get; set; } = [];
+}
+
 /// <summary>Persisted record of an adjustment the user explicitly undid (shown in "Locked &amp; Ignored" until restored).</summary>
 public sealed class UndoneAdjustmentRecord
 {
@@ -629,6 +651,9 @@ public sealed class UndoneAdjustmentRecord
     public string Subject { get; set; } = string.Empty;
     public string PlainSummary { get; set; } = string.Empty;
     public DateTimeOffset UndoneAtUtc { get; set; }
+
+    /// <summary>Optional pre-undo snapshot so restoring returns the item to Recent and restores decayed learned state.</summary>
+    public UndoRestoreSnapshot? RestoreSnapshot { get; set; }
 }
 
 public sealed class HeuristicBaselineState
@@ -904,6 +929,33 @@ public sealed class HeuristicBaselineState
         }
         UndoneAdjustments ??= [];
         UndoneAdjustments.RemoveAll(u => u is null || string.IsNullOrWhiteSpace(u.Key));
+        foreach (var u in UndoneAdjustments)
+        {
+            SanitizeUndoRestoreSnapshot(u.RestoreSnapshot);
+        }
+        foreach (var wp in WakelockPosteriors.Values)
+        {
+            if (wp is not null)
+            {
+                SanitizeUndoRestoreSnapshot(wp.RestoreSnapshot);
+            }
+        }
+        foreach (var ak in LearnedAppKinds.Values)
+        {
+            if (ak?.RestoreSnapshots is { Count: > 0 } rawSnaps)
+            {
+                var normalized = EnsureIgnoreCaseDictionary(rawSnaps);
+                foreach (var snap in normalized.Values)
+                {
+                    SanitizeUndoRestoreSnapshot(snap);
+                }
+                ak.RestoreSnapshots = normalized.Count > 0 ? normalized : null;
+            }
+            else if (ak is not null)
+            {
+                ak.RestoreSnapshots = null;
+            }
+        }
         RecentLearningChanges ??= [];
         RecentLearningChanges.RemoveAll(e => e is null || string.IsNullOrWhiteSpace(e.Title));
         if (RecentLearningChanges.Count == 0 && LearnedAdjustments.Count > 0)
@@ -985,6 +1037,42 @@ public sealed class HeuristicBaselineState
             DayOfWeekRoutines[i].MemoryDays = 42.0;
         }
         IsNormalized = true;
+    }
+
+    private static void SanitizeUndoRestoreSnapshot(UndoRestoreSnapshot? snap)
+    {
+        if (snap is null) return;
+        if (!double.IsFinite(snap.AfterValue) || snap.AfterValue < 0) snap.AfterValue = 0.0;
+        if (snap.AfterWakelockPosterior is { } awp)
+        {
+            if (!double.IsFinite(awp.Alpha) || awp.Alpha <= 0) awp.Alpha = WakelockPosteriorRecord.PriorAlpha;
+            if (!double.IsFinite(awp.Beta) || awp.Beta <= 0) awp.Beta = WakelockPosteriorRecord.PriorBeta;
+            if (awp.SilentGapCounts is not null) HourlyUsageProfile.SanitizeNonNegative(awp.SilentGapCounts);
+            awp.RestoreSnapshot = null;
+        }
+        if (snap.AfterAppKind is { } aak)
+        {
+            aak.RestoreSnapshots = null;
+        }
+        snap.RemovedAdjustments ??= [];
+        snap.RemovedAdjustments.RemoveAll(a => a is null);
+        foreach (var adj in snap.RemovedAdjustments)
+        {
+            if (!double.IsFinite(adj.BeforeValue) || adj.BeforeValue < 0) adj.BeforeValue = 0.0;
+            if (adj.BeforeWakelockPosterior is { } bwp)
+            {
+                if (!double.IsFinite(bwp.Alpha) || bwp.Alpha <= 0) bwp.Alpha = WakelockPosteriorRecord.PriorAlpha;
+                if (!double.IsFinite(bwp.Beta) || bwp.Beta <= 0) bwp.Beta = WakelockPosteriorRecord.PriorBeta;
+                if (bwp.SilentGapCounts is not null) HourlyUsageProfile.SanitizeNonNegative(bwp.SilentGapCounts);
+                bwp.RestoreSnapshot = null;
+            }
+            if (adj.BeforeAppKind is { } bak)
+            {
+                bak.RestoreSnapshots = null;
+            }
+        }
+        snap.RemovedLearningChanges ??= [];
+        snap.RemovedLearningChanges.RemoveAll(e => e is null || string.IsNullOrWhiteSpace(e.Title));
     }
 
     private void FoldLegacyInternalContextSignals()
@@ -5089,6 +5177,7 @@ public sealed partial class HeuristicBaselineTracker
     public IReadOnlyList<LearnedAdjustment> UndoLearnedAdjustment(string id, DateTimeOffset nowUtc)
     {
         List<LearnedAdjustment> undone;
+        List<LearningChangeEvent> removedChanges = [];
         LearnedAdjustment target;
         lock (_learnedGate)
         {
@@ -5112,9 +5201,22 @@ public sealed partial class HeuristicBaselineTracker
             if (_state.RecentLearningChanges is { Count: > 0 } changes)
             {
                 var undoneIds = new HashSet<string>(undone.Select(u => u.Id), StringComparer.OrdinalIgnoreCase);
+                removedChanges = changes
+                    .Where(e => e.ReversibleAdjustmentId is not null && undoneIds.Contains(e.ReversibleAdjustmentId))
+                    .ToList();
                 changes.RemoveAll(e => e.ReversibleAdjustmentId is not null && undoneIds.Contains(e.ReversibleAdjustmentId));
             }
         }
+
+        var snapshot = new UndoRestoreSnapshot
+        {
+            Kind = target.Kind,
+            Subject = target.Subject,
+            CapturedAtUtc = nowUtc,
+            AppActivityKind = target.AppActivityKind,
+            RemovedAdjustments = undone.ToList(),
+            RemovedLearningChanges = removedChanges
+        };
 
         switch (target.Kind)
         {
@@ -5122,11 +5224,17 @@ public sealed partial class HeuristicBaselineTracker
                 if (BoundsByKey.ContainsKey(target.Subject))
                 {
                     var rec = GetRecord(target.Subject);
+                    snapshot.AfterValue = rec.FeedbackMultiplier;
+                    snapshot.AfterUpdatedUtc = rec.LastFeedbackUtc;
                     rec.FeedbackMultiplier = target.BeforeValue;
                     rec.LastFeedbackUtc = target.BeforeUpdatedUtc;
                 }
                 break;
             case LearnedAdjustmentKind.AppCare:
+                if (_state.AppCare.TryGetValue(target.Subject, out var currentCare) && currentCare is not null)
+                {
+                    snapshot.AfterAppCare = CopyAppCare(currentCare);
+                }
                 if (target.BeforeAppCare is { } care)
                 {
                     _state.AppCare[target.Subject] = CopyAppCare(care);
@@ -5139,6 +5247,8 @@ public sealed partial class HeuristicBaselineTracker
             case LearnedAdjustmentKind.AppSleepPatience:
                 if (_state.AppHabits.TryGetValue(target.Subject, out var sleepHabit))
                 {
+                    snapshot.AfterValue = sleepHabit.PatienceMinutes;
+                    snapshot.AfterUpdatedUtc = sleepHabit.PatienceUpdatedUtc;
                     sleepHabit.PatienceMinutes = target.BeforeValue;
                     sleepHabit.PatienceUpdatedUtc = target.BeforeUpdatedUtc;
                 }
@@ -5146,6 +5256,8 @@ public sealed partial class HeuristicBaselineTracker
             case LearnedAdjustmentKind.AppDisplayPatience:
                 if (_state.AppHabits.TryGetValue(target.Subject, out var displayHabit))
                 {
+                    snapshot.AfterValue = displayHabit.DisplayPatienceMinutes;
+                    snapshot.AfterUpdatedUtc = displayHabit.DisplayPatienceUpdatedUtc;
                     displayHabit.DisplayPatienceMinutes = target.BeforeValue;
                     displayHabit.DisplayPatienceUpdatedUtc = target.BeforeUpdatedUtc;
                 }
@@ -5153,23 +5265,35 @@ public sealed partial class HeuristicBaselineTracker
             case LearnedAdjustmentKind.ActivityDisplayPatience:
                 if (_state.ActivityAwayHabits.TryGetValue(target.Subject, out var actDisplayHabit))
                 {
+                    snapshot.AfterValue = actDisplayHabit.DisplayPatienceMinutes;
+                    snapshot.AfterUpdatedUtc = actDisplayHabit.DisplayPatienceUpdatedUtc;
                     actDisplayHabit.DisplayPatienceMinutes = target.BeforeValue;
                     actDisplayHabit.DisplayPatienceUpdatedUtc = target.BeforeUpdatedUtc;
                 }
                 break;
             case LearnedAdjustmentKind.MediaPatience:
+                snapshot.AfterValue = _state.MediaPatienceMinutes;
+                snapshot.AfterUpdatedUtc = _state.MediaPatienceUpdatedUtc;
                 _state.MediaPatienceMinutes = target.BeforeValue;
                 _state.MediaPatienceUpdatedUtc = target.BeforeUpdatedUtc;
                 break;
             case LearnedAdjustmentKind.HibernateCaution:
+                snapshot.AfterValue = _state.HibernateCaution;
+                snapshot.AfterUpdatedUtc = _state.HibernateCautionUpdatedUtc;
                 _state.HibernateCaution = target.BeforeValue;
                 _state.HibernateCautionUpdatedUtc = target.BeforeUpdatedUtc;
                 break;
             case LearnedAdjustmentKind.AppActivity:
             {
+                _state.LearnedAppKinds.TryGetValue(target.Subject, out var existingKind);
+                if (existingKind is not null)
+                {
+                    snapshot.AfterAppKind = CopyAppKind(existingKind);
+                }
                 var suppressed = target.AppActivityKind != ActivityFlags.Normal
                     ? target.AppActivityKind
                     : GetLearnedActivityForApp(target.Subject);
+                snapshot.AppActivityKind = suppressed;
                 var rec = target.BeforeAppKind is { } prevKind
                     ? CopyAppKind(prevKind)
                     : new LearnedAppKindRecord { LastSeenUtc = nowUtc };
@@ -5192,9 +5316,18 @@ public sealed partial class HeuristicBaselineTracker
                     rec.CreativeMinutes = 0;
                 }
                 rec.SuppressedKinds |= suppressed;
-                if (_state.LearnedAppKinds.TryGetValue(target.Subject, out var existingKind) && existingKind is not null)
+                if (existingKind is not null)
                 {
                     rec.SuppressedKinds |= existingKind.SuppressedKinds;
+                    if (existingKind.RestoreSnapshots is { Count: > 0 } prevSnaps)
+                    {
+                        rec.RestoreSnapshots = new Dictionary<string, UndoRestoreSnapshot>(prevSnaps, StringComparer.OrdinalIgnoreCase);
+                    }
+                }
+                rec.RestoreSnapshots ??= new Dictionary<string, UndoRestoreSnapshot>(StringComparer.OrdinalIgnoreCase);
+                foreach (var flag in EnumerateSingleActivityFlags(suppressed))
+                {
+                    rec.RestoreSnapshots[flag.ToString()] = snapshot;
                 }
                 rec.LastSeenUtc = nowUtc;
                 _state.LearnedAppKinds[target.Subject] = rec;
@@ -5203,6 +5336,11 @@ public sealed partial class HeuristicBaselineTracker
             case LearnedAdjustmentKind.WakelockAutoIgnore:
             {
                 _state.EnsureRoutinesNormalized();
+                _state.WakelockPosteriors.TryGetValue(target.Subject, out var existingWp);
+                if (existingWp is not null)
+                {
+                    snapshot.AfterWakelockPosterior = CopyWakelockPosterior(existingWp);
+                }
                 WakelockPosteriorRecord rec;
                 if (target.BeforeWakelockPosterior is { } prevWp)
                 {
@@ -5210,7 +5348,6 @@ public sealed partial class HeuristicBaselineTracker
                 }
                 else
                 {
-                    _state.WakelockPosteriors.TryGetValue(target.Subject, out var existingWp);
                     rec = new WakelockPosteriorRecord
                     {
                         CallerKey = existingWp?.CallerKey ?? target.WakelockCanonicalKey ?? target.Subject,
@@ -5224,6 +5361,7 @@ public sealed partial class HeuristicBaselineTracker
                 }
                 rec.AutoIgnoreSuppressedByUndo = true;
                 rec.AutoIgnoreAdjustmentEmitted = false;
+                rec.RestoreSnapshot = snapshot;
                 rec.LastUpdatedUtc = nowUtc;
                 _state.WakelockPosteriors[target.Subject] = rec;
                 break;
@@ -5260,7 +5398,8 @@ public sealed partial class HeuristicBaselineTracker
                     Kind = target.Kind,
                     Subject = target.Subject,
                     PlainSummary = friendly,
-                    UndoneAtUtc = nowUtc
+                    UndoneAtUtc = nowUtc,
+                    RestoreSnapshot = snapshot
                 });
             }
         }
@@ -5311,23 +5450,25 @@ public sealed partial class HeuristicBaselineTracker
         _state.LastSavedUtc = nowUtc;
     }
 
-    /// <summary>Clears game suppression so behavioral learning can recognize this executable again.</summary>
-    public bool RestoreGameLearning(string exeName, DateTimeOffset nowUtc)
+    /// <summary>Clears game suppression so behavioral learning can recognize this executable again (restoring snapshot if present).</summary>
+    public bool RestoreGameLearning(string exeName, DateTimeOffset nowUtc) =>
+        RestoreGameLearningDetailed(exeName, nowUtc).Restored;
+
+    /// <summary>Clears game suppression and restores any captured pre-undo snapshot decayed forward to <paramref name="nowUtc"/>.</summary>
+    public (bool Restored, bool RestoredFromSnapshot) RestoreGameLearningDetailed(string exeName, DateTimeOffset nowUtc)
     {
         var key = AppKey(exeName);
         if (key.Length == 0 || !_state.LearnedAppKinds.TryGetValue(key, out var rec) || rec is null)
         {
-            return false;
+            return (false, false);
         }
         if ((rec.SuppressedKinds & ActivityFlags.Gaming) == 0)
         {
-            return false;
+            return (false, false);
         }
-        DecayAppKindRecord(rec, nowUtc);
-        rec.SuppressedKinds &= ~ActivityFlags.Gaming;
-        rec.LastSeenUtc = nowUtc;
+        var restoredFromSnapshot = RestoreAppKindFlags(rec, ActivityFlags.Gaming, nowUtc);
         _state.LastSavedUtc = nowUtc;
-        return true;
+        return (true, restoredFromSnapshot);
     }
 
     /// <summary>Returns all baseline-backed suppressions/undone items for the "Locked &amp; Ignored" list.</summary>
@@ -5419,17 +5560,30 @@ public sealed partial class HeuristicBaselineTracker
     /// <summary>Restores a baseline-backed locked item so learning resumes normally.</summary>
     public (bool Restored, string? Subject, string? CanonicalWakelockKey) RestoreLockedItemInBaseline(string key, DateTimeOffset nowUtc)
     {
+        var (restored, subject, canonKey, _) = RestoreLockedItemInBaselineDetailed(key, nowUtc);
+        return (restored, subject, canonKey);
+    }
+
+    /// <summary>
+    /// Restores a baseline-backed locked item. When a pre-undo snapshot exists, restores learned values
+    /// decayed forward to <paramref name="nowUtc"/>, consumes the snapshot, and re-inserts removed
+    /// entries back into <c>Recent</c> in their original chronological order.
+    /// </summary>
+    public (bool Restored, string? Subject, string? CanonicalWakelockKey, bool RestoredFromSnapshot) RestoreLockedItemInBaselineDetailed(
+        string key,
+        DateTimeOffset nowUtc)
+    {
         if (string.IsNullOrWhiteSpace(key))
         {
-            return (false, null, null);
+            return (false, null, null, false);
         }
         _state.EnsureRoutinesNormalized();
 
         if (key.StartsWith("game:", StringComparison.OrdinalIgnoreCase))
         {
             var exe = key["game:".Length..].Trim();
-            var restored = RestoreGameLearning(exe, nowUtc);
-            return (restored, exe, null);
+            var (restored, fromSnap) = RestoreGameLearningDetailed(exe, nowUtc);
+            return (restored, exe, null, fromSnap);
         }
 
         if (key.StartsWith("app-activity:", StringComparison.OrdinalIgnoreCase))
@@ -5442,34 +5596,45 @@ public sealed partial class HeuristicBaselineTracker
                 var flagText = rest[(colon + 1)..];
                 if (_state.LearnedAppKinds.TryGetValue(appKey, out var rec) && rec is not null)
                 {
-                    var beforeSuppressed = rec.SuppressedKinds;
-                    var afterSuppressed = Enum.TryParse<ActivityFlags>(flagText, ignoreCase: true, out var parsed)
-                        ? beforeSuppressed & ~parsed
-                        : beforeSuppressed & ActivityFlags.Gaming;
-                    if (afterSuppressed == beforeSuppressed)
+                    var flagsToRestore = Enum.TryParse<ActivityFlags>(flagText, ignoreCase: true, out var parsed)
+                        ? parsed & rec.SuppressedKinds
+                        : rec.SuppressedKinds & ~ActivityFlags.Gaming;
+                    if (flagsToRestore == ActivityFlags.Normal)
                     {
-                        return (false, null, null);
+                        return (false, null, null, false);
                     }
-                    DecayAppKindRecord(rec, nowUtc);
-                    rec.SuppressedKinds = afterSuppressed;
-                    rec.LastSeenUtc = nowUtc;
+                    var fromSnap = RestoreAppKindFlags(rec, flagsToRestore, nowUtc);
                     _state.LastSavedUtc = nowUtc;
-                    return (true, FriendlySubject(appKey), null);
+                    return (true, FriendlySubject(appKey), null, fromSnap);
                 }
             }
-            return (false, null, null);
+            return (false, null, null, false);
         }
 
         if (key.StartsWith("wait:", StringComparison.OrdinalIgnoreCase))
         {
-            var match = _state.UndoneAdjustments.FirstOrDefault(u => string.Equals(u.Key, key, StringComparison.OrdinalIgnoreCase));
+            UndoneAdjustmentRecord? match;
+            lock (_learnedGate)
+            {
+                match = _state.UndoneAdjustments.FirstOrDefault(u => string.Equals(u.Key, key, StringComparison.OrdinalIgnoreCase));
+                if (match is not null)
+                {
+                    _state.UndoneAdjustments.Remove(match);
+                }
+            }
             if (match is not null)
             {
-                _state.UndoneAdjustments.Remove(match);
+                var fromSnap = false;
+                if (match.RestoreSnapshot is { } snap)
+                {
+                    match.RestoreSnapshot = null;
+                    fromSnap = ApplyWaitRestoreSnapshot(snap, nowUtc);
+                    ReinsertRestoredEntries(snap);
+                }
                 _state.LastSavedUtc = nowUtc;
-                return (true, FriendlySubject(match.Subject), null);
+                return (true, FriendlySubject(match.Subject), null, fromSnap);
             }
-            return (false, null, null);
+            return (false, null, null, false);
         }
 
         if (key.StartsWith("wakelock:", StringComparison.OrdinalIgnoreCase))
@@ -5477,17 +5642,271 @@ public sealed partial class HeuristicBaselineTracker
             var postKey = key["wakelock:".Length..];
             if (_state.WakelockPosteriors.TryGetValue(postKey, out var wp) && wp is not null && wp.AutoIgnoreSuppressedByUndo)
             {
-                ApplyWakelockDecay(wp, nowUtc);
-                wp.AutoIgnoreSuppressedByUndo = false;
-                wp.LastUpdatedUtc = nowUtc;
-                _state.LastSavedUtc = nowUtc;
-                var subject = FriendlySubject(!string.IsNullOrWhiteSpace(wp.CallerName) ? wp.CallerName : wp.CallerKey);
-                return (true, subject, wp.CallerKey);
+                var fromSnap = RestoreWakelockPosteriorFromLock(postKey, wp, nowUtc);
+                var currentWp = _state.WakelockPosteriors[postKey];
+                var subject = FriendlySubject(!string.IsNullOrWhiteSpace(currentWp.CallerName) ? currentWp.CallerName : currentWp.CallerKey);
+                return (true, subject, currentWp.CallerKey, fromSnap);
             }
-            return (false, null, null);
+            return (false, null, null, false);
         }
 
-        return (false, null, null);
+        return (false, null, null, false);
+    }
+
+    internal bool RestoreWakelockPosteriorFromLock(string postKey, WakelockPosteriorRecord wp, DateTimeOffset nowUtc)
+    {
+        var snap = wp.RestoreSnapshot;
+        wp.RestoreSnapshot = null;
+        wp.AutoIgnoreSuppressedByUndo = false;
+
+        var fromSnap = false;
+        if (snap?.AfterWakelockPosterior is { } prevAfter)
+        {
+            var restored = CopyWakelockPosterior(prevAfter);
+            restored.AutoIgnoreSuppressedByUndo = false;
+            restored.RestoreSnapshot = null;
+            if (restored.LastUpdatedUtc == default)
+            {
+                restored.LastUpdatedUtc = snap.CapturedAtUtc;
+            }
+            ApplyWakelockDecay(restored, nowUtc);
+            _state.WakelockPosteriors[postKey] = restored;
+            fromSnap = true;
+        }
+        else
+        {
+            ApplyWakelockDecay(wp, nowUtc);
+            wp.LastUpdatedUtc = nowUtc;
+        }
+
+        if (snap is not null)
+        {
+            ReinsertRestoredEntries(snap);
+            fromSnap = true;
+        }
+        _state.LastSavedUtc = nowUtc;
+        return fromSnap;
+    }
+
+    private bool RestoreAppKindFlags(LearnedAppKindRecord rec, ActivityFlags flagsToRestore, DateTimeOffset nowUtc)
+    {
+        DecayAppKindRecord(rec, nowUtc);
+        rec.SuppressedKinds &= ~flagsToRestore;
+        rec.LastSeenUtc = nowUtc;
+
+        if (rec.RestoreSnapshots is not { Count: > 0 } snapMap)
+        {
+            return false;
+        }
+
+        var restoredAny = false;
+        var reinsertedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var flag in EnumerateSingleActivityFlags(flagsToRestore))
+        {
+            var fk = flag.ToString();
+            if (!snapMap.Remove(fk, out var snap) || snap is null)
+            {
+                continue;
+            }
+            if (snap.AfterAppKind is { } after)
+            {
+                var decayed = CopyAppKind(after);
+                if (decayed.LastSeenUtc == default)
+                {
+                    decayed.LastSeenUtc = snap.CapturedAtUtc;
+                }
+                DecayAppKindRecord(decayed, nowUtc);
+                switch (flag)
+                {
+                    case ActivityFlags.Gaming:
+                        rec.GameMinutes = decayed.GameMinutes;
+                        rec.GameDays = decayed.GameDays;
+                        rec.LastGameDay = decayed.LastGameDay;
+                        break;
+                    case ActivityFlags.WatchingVideo:
+                        rec.VideoMinutes = decayed.VideoMinutes;
+                        break;
+                    case ActivityFlags.Remote:
+                        rec.StreamMinutes = decayed.StreamMinutes;
+                        rec.StreamOccasions = decayed.StreamOccasions;
+                        rec.LastStreamUtc = decayed.LastStreamUtc;
+                        break;
+                    case ActivityFlags.Creating:
+                        rec.CreativeMinutes = decayed.CreativeMinutes;
+                        break;
+                }
+            }
+
+            var sig = string.Join('|', snap.RemovedAdjustments.Select(a => a.Id));
+            if (sig.Length == 0 || reinsertedIds.Add(sig))
+            {
+                ReinsertRestoredEntries(snap);
+            }
+            restoredAny = true;
+        }
+
+        if (snapMap.Count == 0)
+        {
+            rec.RestoreSnapshots = null;
+        }
+        return restoredAny;
+    }
+
+    private bool ApplyWaitRestoreSnapshot(UndoRestoreSnapshot snap, DateTimeOffset nowUtc)
+    {
+        var basisUtc = snap.AfterUpdatedUtc != default ? snap.AfterUpdatedUtc : snap.CapturedAtUtc;
+        switch (snap.Kind)
+        {
+            case LearnedAdjustmentKind.SignalTrust:
+                if (BoundsByKey.ContainsKey(snap.Subject))
+                {
+                    var rec = GetRecord(snap.Subject);
+                    var keep = basisUtc != default && nowUtc > basisUtc
+                        ? Math.Exp(-(nowUtc - basisUtc).TotalDays / FeedbackRelaxDays)
+                        : 1.0;
+                    var raw = double.IsFinite(snap.AfterValue) && snap.AfterValue > 0 ? snap.AfterValue : 1.0;
+                    rec.FeedbackMultiplier = Math.Clamp(1.0 + (raw - 1.0) * keep, MinFeedbackMultiplier, MaxFeedbackMultiplier);
+                    rec.LastFeedbackUtc = nowUtc;
+                }
+                return true;
+            case LearnedAdjustmentKind.AppCare:
+                if (snap.AfterAppCare is { } afterCare)
+                {
+                    var restored = CopyAppCare(afterCare);
+                    var careBasis = restored.LastUpdatedUtc != default ? restored.LastUpdatedUtc : snap.CapturedAtUtc;
+                    if (careBasis != default && nowUtc > careBasis)
+                    {
+                        var f = Math.Exp(-(nowUtc - careBasis).TotalDays / AppCareMemoryDays);
+                        restored.Care *= f;
+                        restored.Ignore *= f;
+                    }
+                    restored.LastUpdatedUtc = nowUtc;
+                    _state.AppCare[snap.Subject] = restored;
+                }
+                return true;
+            case LearnedAdjustmentKind.AppSleepPatience:
+            {
+                if (!_state.AppHabits.TryGetValue(snap.Subject, out var habit) || habit is null)
+                {
+                    habit = new AppHabitRecord();
+                    _state.AppHabits[snap.Subject] = habit;
+                }
+                habit.PatienceMinutes = Math.Max(0.0, snap.AfterValue) * ComputeDecayFactor(basisUtc, nowUtc, AppHabitMemoryDays);
+                habit.PatienceUpdatedUtc = nowUtc;
+                return true;
+            }
+            case LearnedAdjustmentKind.AppDisplayPatience:
+            {
+                if (!_state.AppHabits.TryGetValue(snap.Subject, out var habit) || habit is null)
+                {
+                    habit = new AppHabitRecord();
+                    _state.AppHabits[snap.Subject] = habit;
+                }
+                habit.DisplayPatienceMinutes = Math.Max(0.0, snap.AfterValue) * ComputeDecayFactor(basisUtc, nowUtc, AppHabitMemoryDays);
+                habit.DisplayPatienceUpdatedUtc = nowUtc;
+                return true;
+            }
+            case LearnedAdjustmentKind.ActivityDisplayPatience:
+            {
+                if (!_state.ActivityAwayHabits.TryGetValue(snap.Subject, out var actHabit) || actHabit is null)
+                {
+                    actHabit = new ActivityAwayRecord();
+                    _state.ActivityAwayHabits[snap.Subject] = actHabit;
+                }
+                actHabit.DisplayPatienceMinutes = Math.Max(0.0, snap.AfterValue) * ComputeDecayFactor(basisUtc, nowUtc, ActivityAwayMemoryDays);
+                actHabit.DisplayPatienceUpdatedUtc = nowUtc;
+                return true;
+            }
+            case LearnedAdjustmentKind.MediaPatience:
+                _state.MediaPatienceMinutes = Math.Max(0.0, snap.AfterValue) * ComputeDecayFactor(basisUtc, nowUtc, MediaPatienceMemoryDays);
+                _state.MediaPatienceUpdatedUtc = nowUtc;
+                return true;
+            case LearnedAdjustmentKind.HibernateCaution:
+                _state.HibernateCaution = Math.Max(0.0, snap.AfterValue) * ComputeDecayFactor(basisUtc, nowUtc, 30.0);
+                _state.HibernateCautionUpdatedUtc = nowUtc;
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private void ReinsertRestoredEntries(UndoRestoreSnapshot snap)
+    {
+        lock (_learnedGate)
+        {
+            if (snap.RemovedAdjustments is { Count: > 0 })
+            {
+                _state.LearnedAdjustments ??= [];
+                var existingIds = new HashSet<string>(_state.LearnedAdjustments.Select(a => a.Id), StringComparer.OrdinalIgnoreCase);
+                foreach (var adj in snap.RemovedAdjustments)
+                {
+                    if (adj is not null && existingIds.Add(adj.Id))
+                    {
+                        _state.LearnedAdjustments.Add(adj);
+                    }
+                }
+                _state.LearnedAdjustments = _state.LearnedAdjustments
+                    .Select((item, idx) => (item, idx))
+                    .OrderBy(t => t.item.AtUtc)
+                    .ThenBy(t => t.idx)
+                    .Select(t => t.item)
+                    .ToList();
+                if (_state.LearnedAdjustments.Count > MaxLearnedAdjustments)
+                {
+                    _state.LearnedAdjustments.RemoveRange(0, _state.LearnedAdjustments.Count - MaxLearnedAdjustments);
+                }
+            }
+
+            var eventsToRestore = snap.RemovedLearningChanges is { Count: > 0 }
+                ? snap.RemovedLearningChanges
+                : snap.RemovedAdjustments.Select(BuildLearningChangeEvent).ToList();
+
+            if (eventsToRestore.Count > 0)
+            {
+                _state.RecentLearningChanges ??= [];
+                var existingEventIds = new HashSet<string>(_state.RecentLearningChanges.Select(e => e.Id), StringComparer.OrdinalIgnoreCase);
+                var existingRevIds = new HashSet<string>(
+                    _state.RecentLearningChanges.Where(e => !string.IsNullOrWhiteSpace(e.ReversibleAdjustmentId)).Select(e => e.ReversibleAdjustmentId!),
+                    StringComparer.OrdinalIgnoreCase);
+
+                foreach (var ev in eventsToRestore)
+                {
+                    if (ev is null || existingEventIds.Contains(ev.Id))
+                    {
+                        continue;
+                    }
+                    if (!string.IsNullOrWhiteSpace(ev.ReversibleAdjustmentId) && existingRevIds.Contains(ev.ReversibleAdjustmentId))
+                    {
+                        continue;
+                    }
+                    _state.RecentLearningChanges.Add(ev);
+                    existingEventIds.Add(ev.Id);
+                    if (!string.IsNullOrWhiteSpace(ev.ReversibleAdjustmentId))
+                    {
+                        existingRevIds.Add(ev.ReversibleAdjustmentId);
+                    }
+                }
+
+                _state.RecentLearningChanges = _state.RecentLearningChanges
+                    .Select((item, idx) => (item, idx))
+                    .OrderBy(t => t.item.AtUtc)
+                    .ThenBy(t => t.idx)
+                    .Select(t => t.item)
+                    .ToList();
+                if (_state.RecentLearningChanges.Count > MaxLearningChangeEvents)
+                {
+                    _state.RecentLearningChanges.RemoveRange(0, _state.RecentLearningChanges.Count - MaxLearningChangeEvents);
+                }
+            }
+        }
+    }
+
+    private static IEnumerable<ActivityFlags> EnumerateSingleActivityFlags(ActivityFlags flags)
+    {
+        if ((flags & ActivityFlags.Gaming) != 0) yield return ActivityFlags.Gaming;
+        if ((flags & ActivityFlags.WatchingVideo) != 0) yield return ActivityFlags.WatchingVideo;
+        if ((flags & ActivityFlags.Remote) != 0) yield return ActivityFlags.Remote;
+        if ((flags & ActivityFlags.Creating) != 0) yield return ActivityFlags.Creating;
     }
 
     public AppCareVerdict GetAppCare(string? nameOrPath)

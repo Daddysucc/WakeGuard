@@ -946,7 +946,7 @@ public sealed partial class HeuristicViewModel : ObservableObject
         {
             RefreshLockedAndLearningLists();
             _onCrossViewStateMutated?.Invoke();
-            _showFeedback("Restored item — WakeGuard resumed learning for it.", false);
+            _showFeedback("Restored item — returned to Recent and resumed learning.", false);
         }
     }
 

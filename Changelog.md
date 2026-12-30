@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.3.3
+
+A focused usability and correctness release making **Restore** in **Heuristic → What Changed & Why → Locked & Ignored** truly reversible.
+
+### True Reversible Restore
+- **Snapshot & chronological return to `Recent`:** Undoing or ignoring an entry in *Recent* now persists an optional pre-undo snapshot of the removed `Recent` item(s), adjustment record(s), and prior learned state on the lock entry in `learned-profile.json`. Clicking **Restore** reverses the lock, restores the learned state, re-inserts the entry back into *Recent* in its exact original chronological position (respecting list caps and deduplication), and clears the consumed snapshot so profile size stays bounded.
+- **Forward time-decay on delayed restores:** When restoring an item days or weeks later, WakeGuard applies the normal forward time-decay to `nowUtc` across signal trust, app care, patience timers, hibernate caution, learned app-activity counters, and wakelock posteriors instead of resurrecting stale un-decayed values.
+- **Graceful fallback & zero live OS commands:** Legacy `v1.3.2` lock entries without a snapshot, manual *Game Ignore List* entries, and Blockers *Always Allow* pins continue to clear cleanly and resume fresh learning. **Restore** never triggers live `powercfg` or wake-disarm commands directly; *Change Log* now distinguishes restored prior learning from resumed fresh learning, and **Reset Learning** / **Reset Everything** clear all lock snapshots cleanly.
+
 ## 1.3.2
 
 A major reliability, safety, and cross-PC portability release building on `1.3.1`, adding ghost-wake HID protection, clearer learned-trust cues, and fixes from a whole-program audit pass.
