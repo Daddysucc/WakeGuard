@@ -426,22 +426,36 @@ public sealed partial class WindowsSystemPowerController : ISystemPowerControlle
 
             case PowerCompletionAction.ShutDown:
             {
-                var res = _runner.RunAsync(new ProcessCommand("shutdown.exe", ["/s", "/t", "0"])).GetAwaiter().GetResult();
-                return new PowerCommandResult(
-                    res.IsSuccess,
-                    "shutdown.exe /s /t 0",
-                    res.ExitCode,
-                    res.IsSuccess ? null : res.StandardError.Trim());
+                try
+                {
+                    var res = _runner.RunAsync(new ProcessCommand("shutdown.exe", ["/s", "/t", "0"])).GetAwaiter().GetResult();
+                    return new PowerCommandResult(
+                        res.IsSuccess,
+                        "shutdown.exe /s /t 0",
+                        res.ExitCode,
+                        res.IsSuccess ? null : res.StandardError.Trim());
+                }
+                catch (Exception ex)
+                {
+                    return new PowerCommandResult(false, "shutdown.exe /s /t 0", null, ex.Message);
+                }
             }
 
             case PowerCompletionAction.Restart:
             {
-                var res = _runner.RunAsync(new ProcessCommand("shutdown.exe", ["/r", "/t", "0"])).GetAwaiter().GetResult();
-                return new PowerCommandResult(
-                    res.IsSuccess,
-                    "shutdown.exe /r /t 0",
-                    res.ExitCode,
-                    res.IsSuccess ? null : res.StandardError.Trim());
+                try
+                {
+                    var res = _runner.RunAsync(new ProcessCommand("shutdown.exe", ["/r", "/t", "0"])).GetAwaiter().GetResult();
+                    return new PowerCommandResult(
+                        res.IsSuccess,
+                        "shutdown.exe /r /t 0",
+                        res.ExitCode,
+                        res.IsSuccess ? null : res.StandardError.Trim());
+                }
+                catch (Exception ex)
+                {
+                    return new PowerCommandResult(false, "shutdown.exe /r /t 0", null, ex.Message);
+                }
             }
 
             default:
@@ -601,7 +615,6 @@ public sealed partial class WindowsSystemPowerController : ISystemPowerControlle
 
         var hadBlock = _isShutdownBlockActive;
         var sink = _topLevelSink;
-        _topLevelSink = null;
         if (hadBlock || sink is not null)
         {
             void TeardownOnUi()
@@ -615,6 +628,7 @@ public sealed partial class WindowsSystemPowerController : ISystemPowerControlle
                     _isShutdownBlockActive = false;
                     _shutdownBlockReason = null;
                 }
+                _topLevelSink = null;
                 if (sink is not null)
                 {
                     try { sink.Dispose(); } catch { }

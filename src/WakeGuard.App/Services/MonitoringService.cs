@@ -72,7 +72,13 @@ public sealed class MonitoringService : IDisposable
     private DateTimeOffset? _pauseUntilUtc;
     private Func<bool>? _isSelfKeepAwakeActiveProvider;
     private Func<IReadOnlyList<TemporaryMitigationRecord>>? _activeMitigationsProvider;
-    private bool _disposed;
+    private readonly EventHandler<Guid> _onActivePowerSchemeChanged;
+    private readonly EventHandler<DisplayState> _onDisplayStateChanged;
+    private readonly EventHandler _onSystemSuspending;
+    private readonly EventHandler _onSessionEnding;
+    private readonly EventHandler<DateTimeOffset> _onSystemResumed;
+    private int _activePolls;
+    private volatile bool _disposed;
 
     public MonitoringService(
         WakeGuardStore store,
@@ -105,7 +111,7 @@ public sealed class MonitoringService : IDisposable
             }
         }, null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
 
-        _powerListener.ActivePowerSchemeChanged += (_, _) =>
+        _onActivePowerSchemeChanged = (_, _) =>
         {
             if (!_disposed)
             {
@@ -118,21 +124,36 @@ public sealed class MonitoringService : IDisposable
                 }
             }
         };
-        _powerListener.DisplayStateChanged += (_, _) => _ = TriggerRefreshAsync(forceOverrideRefresh: false);
-        _powerListener.SystemSuspending += (_, _) =>
+        _onDisplayStateChanged = (_, _) => _ = TriggerRefreshAsync(forceOverrideRefresh: false);
+        _onSystemSuspending = (_, _) =>
         {
-            try { _store.CloseAllOpenViolations(DateTimeOffset.UtcNow, ViolationEndReason.SystemSuspend); } catch { }
+            if (!_disposed)
+            {
+                try { _store.CloseAllOpenViolations(DateTimeOffset.UtcNow, ViolationEndReason.SystemSuspend); } catch { }
+            }
         };
-        _powerListener.SessionEnding += (_, _) =>
+        _onSessionEnding = (_, _) =>
         {
-            try { _store.CloseAllOpenViolations(DateTimeOffset.UtcNow, ViolationEndReason.AppShutdown); } catch { }
+            if (!_disposed)
+            {
+                try { _store.CloseAllOpenViolations(DateTimeOffset.UtcNow, ViolationEndReason.AppShutdown); } catch { }
+            }
         };
-        _powerListener.SystemResumed += (_, _) =>
+        _onSystemResumed = (_, _) =>
         {
-            _pendingJustResumed = true;
-            _needsLastWakeRefresh = true;
-            _ = TriggerRefreshAsync(forceOverrideRefresh: true);
+            if (!_disposed)
+            {
+                _pendingJustResumed = true;
+                _needsLastWakeRefresh = true;
+                _ = TriggerRefreshAsync(forceOverrideRefresh: true);
+            }
         };
+
+        _powerListener.ActivePowerSchemeChanged += _onActivePowerSchemeChanged;
+        _powerListener.DisplayStateChanged += _onDisplayStateChanged;
+        _powerListener.SystemSuspending += _onSystemSuspending;
+        _powerListener.SessionEnding += _onSessionEnding;
+        _powerListener.SystemResumed += _onSystemResumed;
 
         ReloadRuntimeSettings();
     }
@@ -377,8 +398,25 @@ public sealed class MonitoringService : IDisposable
         }
     }
 
-    public Task TriggerRefreshAsync(bool forceOverrideRefresh = true) =>
-        ExecutePollOnceAsync(forceOverrideRefresh, _cts.Token);
+    public Task TriggerRefreshAsync(bool forceOverrideRefresh = true)
+    {
+        if (_disposed)
+        {
+            return Task.CompletedTask;
+        }
+
+        CancellationToken ct;
+        try
+        {
+            ct = _cts.Token;
+        }
+        catch (ObjectDisposedException)
+        {
+            return Task.CompletedTask;
+        }
+
+        return ExecutePollOnceAsync(forceOverrideRefresh, ct);
+    }
 
     private async Task RunLoopAsync(CancellationToken ct)
     {
@@ -472,13 +510,28 @@ public sealed class MonitoringService : IDisposable
             return;
         }
 
-        if (!await _pollLock.WaitAsync(0, ct).ConfigureAwait(false))
-        {
-            return;
-        }
-
+        Interlocked.Increment(ref _activePolls);
+        var acquiredLock = false;
         try
         {
+            try
+            {
+                if (!await _pollLock.WaitAsync(0, ct).ConfigureAwait(false))
+                {
+                    return;
+                }
+                acquiredLock = true;
+            }
+            catch (ObjectDisposedException)
+            {
+                return;
+            }
+
+            if (_disposed || ct.IsCancellationRequested)
+            {
+                return;
+            }
+
             var now = DateTimeOffset.UtcNow;
             _lastPollUtc = now;
 
@@ -696,7 +749,17 @@ public sealed class MonitoringService : IDisposable
         }
         finally
         {
-            _pollLock.Release();
+            if (acquiredLock)
+            {
+                try
+                {
+                    _pollLock.Release();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
+            Interlocked.Decrement(ref _activePolls);
         }
     }
 
@@ -834,11 +897,19 @@ public sealed class MonitoringService : IDisposable
         }
 
         _disposed = true;
+        _powerListener.ActivePowerSchemeChanged -= _onActivePowerSchemeChanged;
+        _powerListener.DisplayStateChanged -= _onDisplayStateChanged;
+        _powerListener.SystemSuspending -= _onSystemSuspending;
+        _powerListener.SessionEnding -= _onSessionEnding;
+        _powerListener.SystemResumed -= _onSystemResumed;
         try { _store.CloseAllOpenViolations(DateTimeOffset.UtcNow, ViolationEndReason.AppShutdown); } catch { }
         _planSwitchDebounceTimer.Dispose();
-        _cts.Cancel();
+        try { _cts.Cancel(); } catch (ObjectDisposedException) { }
         try { _loopTask?.Wait(TimeSpan.FromSeconds(2)); } catch { }
-        _cts.Dispose();
-        _pollLock.Dispose();
+        if ((_loopTask is null || _loopTask.IsCompleted) && Volatile.Read(ref _activePolls) == 0)
+        {
+            _cts.Dispose();
+            _pollLock.Dispose();
+        }
     }
 }

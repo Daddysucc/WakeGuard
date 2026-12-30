@@ -1185,6 +1185,246 @@ public sealed class WakeGuardStore
         tx.Commit();
     }
 
+    /// <summary>
+    /// Atomically imports entities, instances, managed settings, external notes, and app settings
+    /// inside a single SQLite transaction so any failure rolls back all writes.
+    /// </summary>
+    internal (int Entities, int Instances, int ManagedSettings, int ExternalNotes, int AppSettings) ImportStateTransaction(
+        IReadOnlyList<RequestEntity> entities,
+        IReadOnlyList<ManagedSetting> managedSettings,
+        IReadOnlyList<ExternalNote> externalNotes,
+        IReadOnlyList<KeyValuePair<string, string>> appSettings,
+        DateTimeOffset importedUtc)
+    {
+        using var conn = _db.OpenConnection();
+        using var tx = conn.BeginTransaction();
+
+        var entitiesImported = 0;
+        var instancesImported = 0;
+        foreach (var entity in entities)
+        {
+            var existing = GetEntityInternal(conn, tx, "canonical_key = @key", ("@key", entity.CanonicalKey), includeInstances: false);
+            long entityId;
+            if (existing is null)
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = """
+                    INSERT INTO request_entities (
+                        caller_type, canonical_name, canonical_key, resolved_path, status,
+                        is_managed, is_drifted, desired_override_types, last_observed_override_types,
+                        observed_request_types, last_reason, user_note, date_added_utc,
+                        first_seen_utc, last_seen_utc, last_violation_utc, total_violation_count
+                    ) VALUES (
+                        @caller_type, @canonical_name, @canonical_key, @resolved_path, @status,
+                        @is_managed, @is_drifted, @desired, @last_observed,
+                        @observed_req, @last_reason, @user_note, @date_added,
+                        @first_seen, @last_seen, @last_violation, @total_violations
+                    );
+                    SELECT last_insert_rowid();
+                    """;
+                BindEntityParams(cmd, entity);
+                entityId = Convert.ToInt64(cmd.ExecuteScalar());
+            }
+            else
+            {
+                entityId = existing.Id;
+                using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = """
+                    UPDATE request_entities SET
+                        caller_type = @caller_type,
+                        canonical_name = @canonical_name,
+                        resolved_path = @resolved_path,
+                        status = @status,
+                        is_managed = @is_managed,
+                        is_drifted = @is_drifted,
+                        desired_override_types = @desired,
+                        last_observed_override_types = @last_observed,
+                        observed_request_types = @observed_req,
+                        last_reason = @last_reason,
+                        user_note = @user_note,
+                        date_added_utc = @date_added,
+                        first_seen_utc = @first_seen,
+                        last_seen_utc = @last_seen,
+                        last_violation_utc = @last_violation,
+                        total_violation_count = @total_violations
+                    WHERE id = @id;
+                    """;
+                cmd.Parameters.AddWithValue("@id", entityId);
+                BindEntityParams(cmd, entity);
+                cmd.ExecuteNonQuery();
+            }
+            entitiesImported++;
+
+            foreach (var inst in entity.Instances ?? [])
+            {
+                var hwId = inst.HardwareInstanceId ?? string.Empty;
+                var ts = ToIsoUtc(inst.LastSeenUtc);
+
+                using var selectCmd = conn.CreateCommand();
+                selectCmd.Transaction = tx;
+                selectCmd.CommandText = """
+                    SELECT id, is_override_active, resolved_path
+                    FROM request_entity_instances
+                    WHERE entity_id = @eid AND raw_caller_name = @raw AND hardware_instance_id = @hw;
+                    """;
+                selectCmd.Parameters.AddWithValue("@eid", entityId);
+                selectCmd.Parameters.AddWithValue("@raw", inst.RawCallerName);
+                selectCmd.Parameters.AddWithValue("@hw", hwId);
+
+                long? existingInstId = null;
+                var currentOverrideActive = false;
+                string? currentPath = null;
+                using (var reader = selectCmd.ExecuteReader())
+                {
+                    if (reader.Read())
+                    {
+                        existingInstId = reader.GetInt64(0);
+                        currentOverrideActive = reader.GetInt32(1) != 0;
+                        currentPath = reader.IsDBNull(2) ? null : reader.GetString(2);
+                    }
+                }
+
+                if (existingInstId is null)
+                {
+                    using var insertCmd = conn.CreateCommand();
+                    insertCmd.Transaction = tx;
+                    insertCmd.CommandText = """
+                        INSERT INTO request_entity_instances (
+                            entity_id, raw_caller_name, hardware_instance_id, resolved_path,
+                            is_override_active, first_seen_utc, last_seen_utc, seen_count
+                        ) VALUES (
+                            @eid, @raw, @hw, @path, @active, @ts, @ts, 0
+                        );
+                        """;
+                    insertCmd.Parameters.AddWithValue("@eid", entityId);
+                    insertCmd.Parameters.AddWithValue("@raw", inst.RawCallerName);
+                    insertCmd.Parameters.AddWithValue("@hw", hwId);
+                    insertCmd.Parameters.AddWithValue("@path", (object?)inst.ResolvedPath ?? DBNull.Value);
+                    insertCmd.Parameters.AddWithValue("@active", inst.IsOverrideActive ? 1 : 0);
+                    insertCmd.Parameters.AddWithValue("@ts", ts);
+                    insertCmd.ExecuteNonQuery();
+                }
+                else
+                {
+                    using var updateCmd = conn.CreateCommand();
+                    updateCmd.Transaction = tx;
+                    updateCmd.CommandText = """
+                        UPDATE request_entity_instances SET
+                            resolved_path = @path,
+                            is_override_active = @active,
+                            last_seen_utc = @ts
+                        WHERE id = @id;
+                        """;
+                    updateCmd.Parameters.AddWithValue("@id", existingInstId.Value);
+                    updateCmd.Parameters.AddWithValue("@path", (object?)(inst.ResolvedPath ?? currentPath) ?? DBNull.Value);
+                    updateCmd.Parameters.AddWithValue("@active", inst.IsOverrideActive ? 1 : 0);
+                    updateCmd.Parameters.AddWithValue("@ts", ts);
+                    updateCmd.ExecuteNonQuery();
+                }
+                instancesImported++;
+            }
+        }
+
+        var settingsImported = 0;
+        foreach (var setting in managedSettings)
+        {
+            using var checkCmd = conn.CreateCommand();
+            checkCmd.Transaction = tx;
+            checkCmd.CommandText = "SELECT id FROM managed_settings WHERE setting_key = @key;";
+            checkCmd.Parameters.AddWithValue("@key", setting.SettingKey);
+            var existingObj = checkCmd.ExecuteScalar();
+            if (existingObj is null or DBNull)
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = """
+                    INSERT INTO managed_settings (
+                        setting_key, category, scope_id, display_name, original_value,
+                        desired_value, last_observed_value, is_locked, lock_reason,
+                        is_managed, last_checked_utc, updated_utc
+                    ) VALUES (
+                        @key, @cat, @scope, @name, @orig, @desired, @obs, @locked,
+                        @lock_reason, @managed, @checked, @updated
+                    );
+                    """;
+                BindManagedSettingParams(cmd, setting);
+                cmd.ExecuteNonQuery();
+            }
+            else
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = """
+                    UPDATE managed_settings SET
+                        category = @cat,
+                        scope_id = @scope,
+                        display_name = @name,
+                        original_value = @orig,
+                        desired_value = @desired,
+                        last_observed_value = @obs,
+                        is_locked = @locked,
+                        lock_reason = @lock_reason,
+                        is_managed = @managed,
+                        last_checked_utc = @checked,
+                        updated_utc = @updated
+                    WHERE id = @id;
+                    """;
+                cmd.Parameters.AddWithValue("@id", Convert.ToInt64(existingObj));
+                BindManagedSettingParams(cmd, setting);
+                cmd.ExecuteNonQuery();
+            }
+            settingsImported++;
+        }
+
+        var notesImported = 0;
+        foreach (var note in externalNotes)
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                INSERT INTO external_notes (note_key, title, content, is_seed, updated_utc)
+                VALUES (@key, @title, @content, @seed, @updated)
+                ON CONFLICT(note_key) DO UPDATE SET
+                    title = excluded.title,
+                    content = excluded.content,
+                    is_seed = excluded.is_seed,
+                    updated_utc = excluded.updated_utc;
+                """;
+            cmd.Parameters.AddWithValue("@key", note.NoteKey);
+            cmd.Parameters.AddWithValue("@title", note.Title);
+            cmd.Parameters.AddWithValue("@content", note.Content);
+            cmd.Parameters.AddWithValue("@seed", note.IsSeed ? 1 : 0);
+            cmd.Parameters.AddWithValue("@updated", ToIsoUtc(note.UpdatedUtc));
+            cmd.ExecuteNonQuery();
+            notesImported++;
+        }
+
+        var appSettingsImported = 0;
+        var importedIso = ToIsoUtc(importedUtc);
+        foreach (var (key, value) in appSettings)
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                INSERT INTO app_settings (key, value, updated_utc)
+                VALUES (@k, @v, @ts)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_utc = excluded.updated_utc;
+                """;
+            cmd.Parameters.AddWithValue("@k", key);
+            cmd.Parameters.AddWithValue("@v", value);
+            cmd.Parameters.AddWithValue("@ts", importedIso);
+            cmd.ExecuteNonQuery();
+            appSettingsImported++;
+        }
+
+        tx.Commit();
+        return (entitiesImported, instancesImported, settingsImported, notesImported, appSettingsImported);
+    }
+
     private static RequestEntity? GetEntityInternal(
         SqliteConnection conn,
         SqliteTransaction? tx,

@@ -618,6 +618,10 @@ public sealed partial class WasapiAudioSessionProvider : IAudioSessionProvider
             {
                 peak = 0f;
             }
+            else
+            {
+                peak = NormalizePeakValue(peak);
+            }
 
             var sessionMuted = endpointMuted.Value;
             var sessionVol = 1.0f;
@@ -651,6 +655,9 @@ public sealed partial class WasapiAudioSessionProvider : IAudioSessionProvider
                 IsBluetoothDevice: IsBluetoothEndpoint(endpoint.InstanceId, endpoint.FriendlyName)));
         }
     }
+
+    public static float NormalizePeakValue(float rawPeak) =>
+        float.IsFinite(rawPeak) ? Math.Clamp(rawPeak, 0f, 1f) : 0f;
 
     public static bool IsBluetoothEndpoint(string? instanceId, string? friendlyName)
     {

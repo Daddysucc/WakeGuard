@@ -10,9 +10,17 @@ public static partial class WakeTimerSource
 {
     public const string Prefix = "Wake timer: ";
 
-    // Power-Troubleshooter / powercfg text: "Windows will execute 'NT TASK\Microsoft\Windows\...\Reboot_AC' scheduled task that requested waking the computer."
+    // Power-Troubleshooter / powercfg text:
+    // English: "Windows will execute 'NT TASK\Microsoft\Windows\...\Reboot_AC' scheduled task that requested waking the computer."
+    // Locale-independent: any quoted or unquoted "NT TASK\..." token.
     [GeneratedRegex(@"'(?:NT TASK\\)?(?<task>[^']+)'\s+scheduled task", RegexOptions.IgnoreCase)]
-    private static partial Regex TaskRegex();
+    private static partial Regex EnglishTaskRegex();
+
+    [GeneratedRegex(@"['""„“«「]\s*NT TASK\\(?<task>[^'""“”»」\r\n]+?)\s*['""“”»」]", RegexOptions.IgnoreCase)]
+    private static partial Regex QuotedNtTaskRegex();
+
+    [GeneratedRegex(@"\bNT TASK\\(?<task>[^\s'""“”»」\r\n]+)", RegexOptions.IgnoreCase)]
+    private static partial Regex UnquotedNtTaskRegex();
 
     public static bool IsWakeTimer(string? source) =>
         !string.IsNullOrWhiteSpace(source)
@@ -28,7 +36,15 @@ public static partial class WakeTimerSource
             return null;
         }
 
-        var match = TaskRegex().Match(text);
+        var match = EnglishTaskRegex().Match(text);
+        if (!match.Success)
+        {
+            match = QuotedNtTaskRegex().Match(text);
+        }
+        if (!match.Success)
+        {
+            match = UnquotedNtTaskRegex().Match(text);
+        }
         if (!match.Success)
         {
             return null;

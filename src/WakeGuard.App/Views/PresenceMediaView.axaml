@@ -67,7 +67,7 @@
                             BorderBrush="{DynamicResource StatusWarnBrush}"
                             IsVisible="{Binding IsHibernateUnavailableWarningVisible}">
                             <TextBlock
-                                Text="Hibernate is unavailable on this PC (disabled via powercfg -h off or firmware). WakeGuard will fall back cleanly to Sleep."
+                                Text="Hibernate is unavailable on this PC (disabled in Windows or unsupported by your hardware). WakeGuard will fall back cleanly to Sleep."
                                 Foreground="{DynamicResource StatusWarnBrush}"
                                 FontSize="11.5"
                                 TextWrapping="Wrap" />

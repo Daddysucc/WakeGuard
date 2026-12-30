@@ -59,7 +59,19 @@ public sealed class WindowsSystemMitigationController : ISystemMitigationControl
 
         var cmd = CommandBuilder.BuildSetOverride(callerType, rawCallerName.Trim(), merged);
         var cmdText = CommandBuilder.FormatForLog(cmd);
-        var res = await _runner.RunAsync(cmd, ct).ConfigureAwait(false);
+        ProcessResult res;
+        try
+        {
+            res = await _runner.RunAsync(cmd, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return new PowerCommandResult(false, cmdText, null, ex.Message, previous.Value);
+        }
         return new PowerCommandResult(
             res.IsSuccess,
             cmdText,
@@ -84,7 +96,19 @@ public sealed class WindowsSystemMitigationController : ISystemMitigationControl
             ? CommandBuilder.BuildRemoveOverride(callerType, rawCallerName.Trim())
             : CommandBuilder.BuildSetOverride(callerType, rawCallerName.Trim(), restore);
         var cmdText = CommandBuilder.FormatForLog(cmd);
-        var res = await _runner.RunAsync(cmd, ct).ConfigureAwait(false);
+        ProcessResult res;
+        try
+        {
+            res = await _runner.RunAsync(cmd, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return new PowerCommandResult(false, cmdText, null, ex.Message);
+        }
         return new PowerCommandResult(
             res.IsSuccess,
             cmdText,
@@ -226,7 +250,19 @@ public sealed class WindowsSystemMitigationController : ISystemMitigationControl
 
         var cmd = CommandBuilder.BuildSetDeviceWake(resolvedTarget, enable: false);
         var cmdText = CommandBuilder.FormatForLog(cmd);
-        var res = await _runner.RunAsync(cmd, ct).ConfigureAwait(false);
+        ProcessResult res;
+        try
+        {
+            res = await _runner.RunAsync(cmd, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return new PowerCommandResult(false, cmdText, null, ex.Message, AppliedTarget: resolvedTarget);
+        }
         return new PowerCommandResult(
             res.IsSuccess,
             cmdText,
@@ -362,7 +398,19 @@ public sealed class WindowsSystemMitigationController : ISystemMitigationControl
 
         var cmd = CommandBuilder.BuildSetDeviceWake(deviceName.Trim(), enable: true);
         var cmdText = CommandBuilder.FormatForLog(cmd);
-        var res = await _runner.RunAsync(cmd, ct).ConfigureAwait(false);
+        ProcessResult res;
+        try
+        {
+            res = await _runner.RunAsync(cmd, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return new PowerCommandResult(false, cmdText, null, ex.Message);
+        }
         return new PowerCommandResult(
             res.IsSuccess,
             cmdText,

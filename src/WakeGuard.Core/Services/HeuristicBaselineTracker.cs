@@ -5251,15 +5251,18 @@ public sealed partial class HeuristicBaselineTracker
                 LearnedAdjustmentKind.AppCare => $"Background app priority undone for {FriendlySubject(target.Subject)}",
                 _ => $"Undid adjustment for {FriendlySubject(target.Subject)}"
             };
-            _state.UndoneAdjustments.RemoveAll(u => string.Equals(u.Key, lockedKey, StringComparison.OrdinalIgnoreCase));
-            _state.UndoneAdjustments.Add(new UndoneAdjustmentRecord
+            lock (_learnedGate)
             {
-                Key = lockedKey,
-                Kind = target.Kind,
-                Subject = target.Subject,
-                PlainSummary = friendly,
-                UndoneAtUtc = nowUtc
-            });
+                _state.UndoneAdjustments.RemoveAll(u => string.Equals(u.Key, lockedKey, StringComparison.OrdinalIgnoreCase));
+                _state.UndoneAdjustments.Add(new UndoneAdjustmentRecord
+                {
+                    Key = lockedKey,
+                    Kind = target.Kind,
+                    Subject = target.Subject,
+                    PlainSummary = friendly,
+                    UndoneAtUtc = nowUtc
+                });
+            }
         }
 
         _state.LastSavedUtc = nowUtc;
@@ -5330,81 +5333,87 @@ public sealed partial class HeuristicBaselineTracker
     /// <summary>Returns all baseline-backed suppressions/undone items for the "Locked &amp; Ignored" list.</summary>
     public IReadOnlyList<LockedOrIgnoredItem> GetLockedOrIgnoredItemsFromBaseline()
     {
-        _state.EnsureRoutinesNormalized();
-        var items = new List<LockedOrIgnoredItem>();
-
-        foreach (var (rawKey, rec) in _state.LearnedAppKinds)
+        lock (_learnedGate)
         {
-            if (rec is null || rec.SuppressedKinds == ActivityFlags.Normal)
+            _state.EnsureRoutinesNormalized();
+            var items = new List<LockedOrIgnoredItem>();
+
+            foreach (var (rawKey, rec) in _state.LearnedAppKinds.ToArray())
             {
-                continue;
+                if (rec is null || rec.SuppressedKinds == ActivityFlags.Normal)
+                {
+                    continue;
+                }
+                var nonGame = rec.SuppressedKinds & ~ActivityFlags.Gaming;
+                if (nonGame != ActivityFlags.Normal)
+                {
+                    var subject = FriendlySubject(rawKey);
+                    items.Add(new LockedOrIgnoredItem(
+                        BuildLockedAppActivityKey(rawKey, nonGame),
+                        LockedOverrideKind.SuppressedAppActivity,
+                        "Ignored app",
+                        subject,
+                        $"Stopped recognizing {subject} as {nonGame} automatically.",
+                        rec.LastSeenUtc == default ? DateTimeOffset.UtcNow : rec.LastSeenUtc));
+                }
             }
-            var nonGame = rec.SuppressedKinds & ~ActivityFlags.Gaming;
-            if (nonGame != ActivityFlags.Normal)
+
+            foreach (var u in _state.UndoneAdjustments.ToArray())
             {
-                var subject = FriendlySubject(rawKey);
+                var subject = FriendlySubject(u.Subject);
                 items.Add(new LockedOrIgnoredItem(
-                    BuildLockedAppActivityKey(rawKey, nonGame),
-                    LockedOverrideKind.SuppressedAppActivity,
-                    "Ignored app",
+                    u.Key,
+                    LockedOverrideKind.UndoneWaitShift,
+                    "Undone change",
                     subject,
-                    $"Stopped recognizing {subject} as {nonGame} automatically.",
-                    rec.LastSeenUtc == default ? DateTimeOffset.UtcNow : rec.LastSeenUtc));
+                    u.PlainSummary,
+                    u.UndoneAtUtc));
             }
-        }
 
-        foreach (var u in _state.UndoneAdjustments)
-        {
-            var subject = FriendlySubject(u.Subject);
-            items.Add(new LockedOrIgnoredItem(
-                u.Key,
-                LockedOverrideKind.UndoneWaitShift,
-                "Undone change",
-                subject,
-                u.PlainSummary,
-                u.UndoneAtUtc));
-        }
-
-        foreach (var (postKey, wp) in _state.WakelockPosteriors)
-        {
-            if (wp is null || !wp.AutoIgnoreSuppressedByUndo)
+            foreach (var (postKey, wp) in _state.WakelockPosteriors.ToArray())
             {
-                continue;
+                if (wp is null || !wp.AutoIgnoreSuppressedByUndo)
+                {
+                    continue;
+                }
+                var subject = FriendlySubject(!string.IsNullOrWhiteSpace(wp.CallerName) ? wp.CallerName : wp.CallerKey);
+                items.Add(new LockedOrIgnoredItem(
+                    BuildLockedWakelockKey(postKey),
+                    LockedOverrideKind.UndoneWakelockIgnore,
+                    "Always Allowed",
+                    subject,
+                    $"Auto-ignore undone for {subject}; WakeGuard won't auto-ignore its power lock.",
+                    wp.LastUpdatedUtc == default ? DateTimeOffset.UtcNow : wp.LastUpdatedUtc));
             }
-            var subject = FriendlySubject(!string.IsNullOrWhiteSpace(wp.CallerName) ? wp.CallerName : wp.CallerKey);
-            items.Add(new LockedOrIgnoredItem(
-                BuildLockedWakelockKey(postKey),
-                LockedOverrideKind.UndoneWakelockIgnore,
-                "Always Allowed",
-                subject,
-                $"Auto-ignore undone for {subject}; WakeGuard won't auto-ignore its power lock.",
-                wp.LastUpdatedUtc == default ? DateTimeOffset.UtcNow : wp.LastUpdatedUtc));
-        }
 
-        return items;
+            return items;
+        }
     }
 
     /// <summary>Returns canonical/caller keys whose wakelock auto-ignore was explicitly undone by the user.</summary>
     public IReadOnlySet<string> GetSuppressedWakelockKeys()
     {
-        var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var (postKey, wp) in _state.WakelockPosteriors)
+        lock (_learnedGate)
         {
-            if (wp is null || !wp.AutoIgnoreSuppressedByUndo)
+            var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var (postKey, wp) in _state.WakelockPosteriors.ToArray())
             {
-                continue;
+                if (wp is null || !wp.AutoIgnoreSuppressedByUndo)
+                {
+                    continue;
+                }
+                keys.Add(postKey);
+                if (!string.IsNullOrWhiteSpace(wp.CallerKey))
+                {
+                    keys.Add(wp.CallerKey);
+                }
+                if (!string.IsNullOrWhiteSpace(wp.CallerName))
+                {
+                    keys.Add(wp.CallerName);
+                }
             }
-            keys.Add(postKey);
-            if (!string.IsNullOrWhiteSpace(wp.CallerKey))
-            {
-                keys.Add(wp.CallerKey);
-            }
-            if (!string.IsNullOrWhiteSpace(wp.CallerName))
-            {
-                keys.Add(wp.CallerName);
-            }
+            return keys;
         }
-        return keys;
     }
 
     /// <summary>Restores a baseline-backed locked item so learning resumes normally.</summary>

@@ -37,6 +37,7 @@ public sealed partial class PowerBroadcastListener : IDisposable
     public event EventHandler<Guid>? ActivePowerSchemeChanged;
     public event EventHandler<DateTimeOffset>? SystemResumed;
     public event EventHandler? SystemSuspending;
+    public event EventHandler? QueryEndSession;
     public event EventHandler? SessionEnding;
 
     public void Start()
@@ -64,9 +65,23 @@ public sealed partial class PowerBroadcastListener : IDisposable
         }
     }
 
+    internal IntPtr ProcessMessageForTest(int msg, IntPtr wParam, IntPtr lParam)
+    {
+        var handled = false;
+        return WndProc(IntPtr.Zero, msg, wParam, lParam, ref handled);
+    }
+
     private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
-        if (msg == WmQueryEndSession || (msg == WmEndSession && wParam != IntPtr.Zero))
+        if (msg == WmQueryEndSession)
+        {
+            // Shutdown may still be cancelled (or Restart Manager may just be probing).
+            // Never trigger app exit here; wait for confirmed WM_ENDSESSION (wParam != 0).
+            QueryEndSession?.Invoke(this, EventArgs.Empty);
+            return IntPtr.Zero;
+        }
+
+        if (msg == WmEndSession && wParam != IntPtr.Zero)
         {
             SessionEnding?.Invoke(this, EventArgs.Empty);
             return IntPtr.Zero;

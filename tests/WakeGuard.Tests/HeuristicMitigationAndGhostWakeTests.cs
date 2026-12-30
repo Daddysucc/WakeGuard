@@ -272,6 +272,7 @@ public sealed class HeuristicMitigationAndGhostWakeTests
 
         // 3. Past 60m of flat quiet with zero media, GPU, CPU, Net, Disk, and input -> DISPLAY lock mitigated
         eval.Evaluate(cfg, QuietSnapshot(dispReq), T0.AddMinutes(56));
+        eval.Evaluate(cfg, QuietSnapshot(dispReq), T0.AddMinutes(90));
         var r65 = eval.Evaluate(cfg, QuietSnapshot(dispReq), T0.AddMinutes(120));
         Assert.NotEqual(HeuristicPhase.BackgroundWork, r65.Phase);
         Assert.Single(r65.ActiveMitigations!);
@@ -1049,8 +1050,7 @@ public sealed class HeuristicMitigationAndGhostWakeTests
             File.WriteAllText(profilePath, "{}");
             using var exclusiveLock = new FileStream(profilePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
 
-            var loaded = configStore.LoadHeuristicBaseline();
-            Assert.Null(loaded);
+            Assert.Throws<IOException>(() => configStore.LoadHeuristicBaseline());
         }
         finally
         {

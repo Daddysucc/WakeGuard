@@ -1136,8 +1136,8 @@ public sealed partial class HeuristicViewModel : ObservableObject
     }
 
     private static string FormatSharedPolicySummary(PresenceAndMediaPolicy p) =>
-        $"Action: {p.SleepAction} · Warning: {p.PreSleepWarningSeconds}s · Jitter: {p.MouseJitterTolerancePx}px · " +
-        $"Games: {(p.EnableGameDetection ? "On" : "Off")} · Host RDP: {(p.RespectActiveRdpSession ? "On" : "Off")}";
+        $"Action: {KeepAwakeViewModel.FormatPowerActionLabel(p.SleepAction)} · Warning: {p.PreSleepWarningSeconds}s · Jitter: {p.MouseJitterTolerancePx}px · " +
+        $"Games: {(p.EnableGameDetection ? "On" : "Off")} · Remote Desktop: {(p.RespectActiveRdpSession ? "On" : "Off")}";
 
     private void ApplyLiveState(SleepControlLiveState live)
     {
@@ -1383,7 +1383,7 @@ public sealed partial class HeuristicViewModel : ObservableObject
                        && !_sleepControl.IsHibernateAvailable;
         HasHibernateWarningBanner = showWarn;
         HibernateWarningBannerText = showWarn
-            ? "Hibernate is disabled in Windows (hiberfil.sys unavailable) — Heuristic will automatically fall back to Sleep unless Hibernate is enabled (powercfg /h on)."
+            ? "Hibernate is disabled in Windows — Heuristic will automatically fall back to Sleep unless you enable Hibernate in Windows Power Options."
             : string.Empty;
         OnPropertyChanged(nameof(HasAnySituationalBanner));
     }

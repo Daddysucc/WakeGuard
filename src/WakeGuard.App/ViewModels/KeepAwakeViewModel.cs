@@ -204,6 +204,21 @@ public sealed partial class KeepAwakeViewModel : ObservableObject
         return "No hold active";
     }
 
+    public static string FormatPowerActionLabel(PowerCompletionAction action) => action switch
+    {
+        PowerCompletionAction.MonitorOnly => "Monitor Only",
+        PowerCompletionAction.SwitchToAutoSleep => "Auto-Sleep Guard",
+        PowerCompletionAction.SwitchToHeuristic => "Heuristic",
+        PowerCompletionAction.TurnOffDisplays => "Turn off displays",
+        PowerCompletionAction.Sleep => "Sleep",
+        PowerCompletionAction.Hibernate => "Hibernate",
+        PowerCompletionAction.LockPc => "Lock PC",
+        PowerCompletionAction.ShutDown => "Shut down",
+        PowerCompletionAction.Restart => "Restart",
+        PowerCompletionAction.LogOff => "Sign out",
+        _ => "Power action"
+    };
+
     public static bool TryParseLocalTimeOfDay(string? input, out TimeSpan tod)
     {
         tod = default;
@@ -330,7 +345,7 @@ public sealed partial class KeepAwakeViewModel : ObservableObject
         if (value)
         {
             UseDurationTimer = false;
-            if (TimeSpan.TryParse(TargetTimeText.Trim(), out var tod))
+            if (TryParseLocalTimeOfDay(TargetTimeText, out var tod))
             {
                 var candidate = new DateTimeOffset(TargetDate.Date + tod, TimeZoneInfo.Local.GetUtcOffset(TargetDate.Date + tod));
                 var rolled = RollForwardTargetIfPast(candidate, DateTimeOffset.Now);
@@ -340,7 +355,7 @@ public sealed partial class KeepAwakeViewModel : ObservableObject
                     try
                     {
                         TargetDate = rolled.Date;
-                        TargetTimeText = rolled.ToString("HH:mm");
+                        TargetTimeText = rolled.ToString("t", CultureInfo.CurrentCulture);
                     }
                     finally
                     {
@@ -359,7 +374,11 @@ public sealed partial class KeepAwakeViewModel : ObservableObject
         PersistIfReady(resetTimer: true);
     }
     partial void OnTargetDateChanged(DateTime value) => PersistIfReady(resetTimer: true);
-    partial void OnTargetTimeTextChanged(string value) => PersistIfReady(resetTimer: true);
+    partial void OnTargetTimeTextChanged(string value)
+    {
+        if (_isLoadingFromService) return;
+        CommitTargetTimeInternal(value);
+    }
 
     partial void OnCpuRuleEnabledChanged(bool value) => PersistIfReady();
     partial void OnCpuThresholdPercentChanged(int value) => PersistIfReady();
@@ -447,6 +466,44 @@ public sealed partial class KeepAwakeViewModel : ObservableObject
 
     [RelayCommand]
     private void OpenGeneralSettings() => _openGeneralSettings?.Invoke();
+
+    [RelayCommand]
+    private void CommitTargetTime(string? text) => CommitTargetTimeInternal(text ?? TargetTimeText);
+
+    [RelayCommand]
+    private void CommitTargetProcess(string? text)
+    {
+        var trimmed = (text ?? TargetProcessName)?.Trim() ?? string.Empty;
+        if (!string.Equals(TargetProcessName, trimmed, StringComparison.Ordinal))
+        {
+            TargetProcessName = trimmed;
+            return;
+        }
+        PersistIfReady();
+    }
+
+    private void CommitTargetTimeInternal(string? raw)
+    {
+        if (!TryParseLocalTimeOfDay(raw, out var tod))
+        {
+            return;
+        }
+
+        var candidate = new DateTimeOffset(TargetDate.Date + tod, TimeZoneInfo.Local.GetUtcOffset(TargetDate.Date + tod));
+        var rolled = RollForwardTargetIfPast(candidate, DateTimeOffset.Now);
+        _isLoadingFromService = true;
+        try
+        {
+            TargetDate = rolled.Date;
+            TargetTimeText = rolled.ToString("t", CultureInfo.CurrentCulture);
+        }
+        finally
+        {
+            _isLoadingFromService = false;
+        }
+
+        PersistIfReady(resetTimer: true);
+    }
 
     [RelayCommand]
     private void ApplyTimerPreset(string minutesStr)
@@ -549,7 +606,7 @@ public sealed partial class KeepAwakeViewModel : ObservableObject
         var ok = await _sleepControl.ExecuteQuickPowerActionAsync(action, ChangeInitiator.User);
         if (!ok)
         {
-            _showFeedback($"Power action '{actionName}' was cancelled or failed.", true);
+            _showFeedback($"Power action '{FormatPowerActionLabel(action)}' was cancelled or failed.", true);
         }
     }
 
@@ -626,9 +683,9 @@ public sealed partial class KeepAwakeViewModel : ObservableObject
             ka.TimerEnabled = TimerEnabled;
             ka.TimerKind = UseDateTimeTimer ? KeepAwakeTimerKind.TargetDateTime : KeepAwakeTimerKind.Duration;
             ka.TimerDurationMinutes = Math.Clamp(TimerDurationMinutes, 1, 10080);
-            if (UseDateTimeTimer)
+            if (UseDateTimeTimer && parsedTarget is { } validTarget)
             {
-                ka.TargetDateTimeLocal = parsedTarget;
+                ka.TargetDateTimeLocal = validTarget;
             }
             ka.CpuRuleEnabled = CpuRuleEnabled;
             ka.CpuThresholdPercent = Math.Clamp(CpuThresholdPercent, 1, 99);

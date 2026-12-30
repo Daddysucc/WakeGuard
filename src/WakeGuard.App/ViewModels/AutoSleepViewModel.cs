@@ -428,8 +428,8 @@ public sealed partial class AutoSleepViewModel : ObservableObject
     }
 
     private static string FormatSharedPolicySummary(PresenceAndMediaPolicy p) =>
-        $"Action: {p.SleepAction} · Warning: {p.PreSleepWarningSeconds}s · Jitter: {p.MouseJitterTolerancePx}px · " +
-        $"Games: {(p.EnableGameDetection ? "On" : "Off")} · Host RDP: {(p.RespectActiveRdpSession ? "On" : "Off")}";
+        $"Action: {KeepAwakeViewModel.FormatPowerActionLabel(p.SleepAction)} · Warning: {p.PreSleepWarningSeconds}s · Jitter: {p.MouseJitterTolerancePx}px · " +
+        $"Games: {(p.EnableGameDetection ? "On" : "Off")} · Remote Desktop: {(p.RespectActiveRdpSession ? "On" : "Off")}";
 
     private void ApplyLiveState(SleepControlLiveState live)
     {

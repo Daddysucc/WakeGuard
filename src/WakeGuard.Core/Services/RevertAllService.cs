@@ -269,15 +269,58 @@ public sealed class RevertAllService
         var failed = 0;
         var errors = new List<string>();
         var touchedPowerPlan = false;
+        var remainingEntitySteps = plan.Steps
+            .Where(s => s.EntityId.HasValue)
+            .GroupBy(s => s.EntityId!.Value)
+            .ToDictionary(g => g.Key, g => g.Count());
+        var failedEntityIds = new HashSet<long>();
 
         foreach (var step in plan.Steps)
         {
-            var res = await _runner.RunAsync(step.Command, cancellationToken).ConfigureAwait(false);
             var cmdText = CommandBuilder.FormatForLog(step.Command);
+            ProcessResult res;
+            try
+            {
+                res = await _runner.RunAsync(step.Command, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                failed++;
+                if (step.EntityId is { } failedEid)
+                {
+                    failedEntityIds.Add(failedEid);
+                }
+                var err = ex.Message;
+                errors.Add($"{step.TargetKey}: {err}");
+                _store.AppendChangeLog(new ChangeLogEntry
+                {
+                    TimestampUtc = nowUtc,
+                    ActionType = step.ActionType,
+                    EntityId = step.EntityId,
+                    SettingKey = step.SettingKey,
+                    TargetDescription = step.Description,
+                    PreviousValue = step.PreviousValue,
+                    NewValue = step.NewValue,
+                    CommandExecuted = cmdText,
+                    ExitCode = null,
+                    Succeeded = false,
+                    ErrorMessage = err,
+                    Initiator = ChangeInitiator.RevertAll
+                });
+                continue;
+            }
 
             if (!res.IsSuccess)
             {
                 failed++;
+                if (step.EntityId is { } failedEid)
+                {
+                    failedEntityIds.Add(failedEid);
+                }
                 var err = string.IsNullOrWhiteSpace(res.StandardError)
                     ? $"Command exited with code {res.ExitCode}."
                     : res.StandardError.Trim();
@@ -305,9 +348,20 @@ public sealed class RevertAllService
                 touchedPowerPlan = true;
                 if (readBackVerifier is not null)
                 {
-                    await _runner.RunAsync(CommandBuilder.BuildActivateCurrentScheme(), cancellationToken)
-                        .ConfigureAwait(false);
-                    touchedPowerPlan = false;
+                    try
+                    {
+                        await _runner.RunAsync(CommandBuilder.BuildActivateCurrentScheme(), cancellationToken)
+                            .ConfigureAwait(false);
+                        touchedPowerPlan = false;
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch
+                    {
+                        // Leave touchedPowerPlan = true so end-of-loop activation retries once.
+                    }
                 }
             }
 
@@ -317,6 +371,10 @@ public sealed class RevertAllService
                 if (!verified)
                 {
                     failed++;
+                    if (step.EntityId is { } failedEid)
+                    {
+                        failedEntityIds.Add(failedEid);
+                    }
                     var verifyErr = $"Read-back verification failed for '{step.Description}': expected '{step.NewValue ?? "<removed>"}', observed '{observedVal ?? "<null>"}'.";
                     errors.Add($"{step.TargetKey}: {verifyErr}");
                     _store.AppendChangeLog(new ChangeLogEntry
@@ -339,7 +397,19 @@ public sealed class RevertAllService
             }
 
             succeeded++;
-            ApplyStoreSideEffect(step, nowUtc);
+            if (step.EntityId is { } eid)
+            {
+                MarkInstanceOverrideCleared(eid, step);
+                remainingEntitySteps[eid] = Math.Max(0, remainingEntitySteps[eid] - 1);
+                if (remainingEntitySteps[eid] == 0 && !failedEntityIds.Contains(eid))
+                {
+                    ApplyStoreSideEffect(step, nowUtc);
+                }
+            }
+            else
+            {
+                ApplyStoreSideEffect(step, nowUtc);
+            }
             _store.AppendChangeLog(new ChangeLogEntry
             {
                 TimestampUtc = nowUtc,
@@ -358,7 +428,18 @@ public sealed class RevertAllService
 
         if (touchedPowerPlan)
         {
-            await _runner.RunAsync(CommandBuilder.BuildActivateCurrentScheme(), cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await _runner.RunAsync(CommandBuilder.BuildActivateCurrentScheme(), cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                errors.Add($"powercfg /setactive SCHEME_CURRENT: {ex.Message}");
+            }
         }
 
         return new RevertExecutionResult(
@@ -367,6 +448,23 @@ public sealed class RevertAllService
             failed,
             plan.SkippedLockedKeys,
             errors);
+    }
+
+    private void MarkInstanceOverrideCleared(long entityId, RevertStep step)
+    {
+        if (step.ActionType != ChangeActionType.OverrideRemoved || step.Command.Arguments.Count < 3)
+        {
+            return;
+        }
+
+        var rawName = step.Command.Arguments[2];
+        var entity = _store.GetEntityById(entityId, includeInstances: true);
+        var inst = entity?.Instances.FirstOrDefault(i =>
+            string.Equals(i.RawCallerName.Trim(), rawName.Trim(), StringComparison.OrdinalIgnoreCase));
+        if (inst is not null)
+        {
+            _store.SetInstanceOverrideActive(inst.Id, false);
+        }
     }
 
     private void ApplyStoreSideEffect(RevertStep step, DateTimeOffset nowUtc)

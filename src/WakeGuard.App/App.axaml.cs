@@ -30,6 +30,8 @@ public partial class App : Application
     private SettingsWindow? _settingsWindow;
     private OverrideManagementService? _overrideService;
     private DialogService? _dialogService;
+    private readonly List<PowerActionCountdownWindow> _openCountdownWindows = [];
+    private readonly List<ToastNotificationWindow> _openToastWindows = [];
     private bool _disposed;
     private bool _exiting;
 
@@ -89,14 +91,21 @@ public partial class App : Application
             var audioAttribution = new AudioAttributionService(audioProvider);
             var evaluator = new PollEvaluator(store, crossReferencer, normalizer, audioAttribution: audioAttribution);
 
-            _overrideService = new OverrideManagementService(store, runner, overridesParser, normalizer);
+            var overrideRegistryReader = new WindowsOverrideRegistryReader();
+            _overrideService = new OverrideManagementService(store, runner, overridesParser, normalizer, overrideRegistryReader);
             _dialogService = new DialogService(store);
             _updateService = new UpdateService(store, ExitApplication);
 
             _powerListener = new PowerBroadcastListener();
+            _powerListener.QueryEndSession += (_, _) =>
+            {
+                // Shutdown may still be cancelled (or Restart Manager may only be probing):
+                // save learning non-destructively without closing violations or exiting.
+                _sleepControl?.SaveLearningNow();
+            };
             _powerListener.SessionEnding += (_, _) =>
             {
-                // Saved here, not only on exit: Windows can end the process before the posted exit runs
+                // Confirmed WM_ENDSESSION (wParam != 0): Windows can end the process before the posted exit runs
                 try { store.CloseAllOpenViolations(DateTimeOffset.UtcNow, ViolationEndReason.AppShutdown); } catch { }
                 _sleepControl?.SaveLearningNow();
                 Dispatcher.UIThread.Post(ExitApplication);
@@ -113,7 +122,7 @@ public partial class App : Application
                 lastWakeProvider,
                 evaluator,
                 _powerListener,
-                overrideRegistryReader: new WindowsOverrideRegistryReader());
+                overrideRegistryReader: overrideRegistryReader);
 
             var gameDetectionProvider = new WindowsGameDetectionProvider();
             var remoteSessionProvider = new WindowsRemoteSessionProvider();
@@ -125,7 +134,7 @@ public partial class App : Application
                 lidClosedProvider: () => _powerListener.IsLidClosed);
             var powerController = new WindowsSystemPowerController(runner);
             powerController.InitializeOnUiThread();
-            var mitigationController = new WindowsSystemMitigationController(runner, new WindowsNativeHardwareInspector(), new WindowsOverrideRegistryReader());
+            var mitigationController = new WindowsSystemMitigationController(runner, new WindowsNativeHardwareInspector(), overrideRegistryReader);
             var hardwareProfileProvider = new WindowsHardwareProfileProvider(powerController);
 
             MainWindowViewModel? vmRef = null;
@@ -143,6 +152,11 @@ public partial class App : Application
                 () => _monitoring.GetLatestActivePlan(),
                 request =>
                 {
+                    if (_exiting || _disposed)
+                    {
+                        return Task.FromResult(CountdownOutcome.Cancelled);
+                    }
+
                     if (!NotificationPolicy.ShouldShowCountdownWindow(store, request))
                     {
                         return Task.FromResult(CountdownOutcome.Confirmed);
@@ -151,6 +165,12 @@ public partial class App : Application
                     var tcs = new TaskCompletionSource<CountdownOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
                     Dispatcher.UIThread.Post(() =>
                     {
+                        if (_exiting || _disposed)
+                        {
+                            tcs.TrySetResult(CountdownOutcome.Cancelled);
+                            return;
+                        }
+
                         try
                         {
                             var win = new PowerActionCountdownWindow(request)
@@ -159,7 +179,12 @@ public partial class App : Application
                                 ShowActivated = !request.AllowDelay || NotificationPolicy.IsDestructivePowerAction(request),
                                 WindowStartupLocation = WindowStartupLocation.CenterScreen
                             };
-                            win.Closed += (_, _) => tcs.TrySetResult(win.Outcome);
+                            _openCountdownWindows.Add(win);
+                            win.Closed += (_, _) =>
+                            {
+                                _openCountdownWindows.Remove(win);
+                                tcs.TrySetResult(win.Outcome);
+                            };
                             win.Show();
                         }
                         catch (Exception ex)
@@ -195,11 +220,40 @@ public partial class App : Application
             _powerListener.SystemSuspending += (_, _) => _sleepControl?.NotifySystemSuspending();
             _powerListener.SystemResumed += async (_, _) =>
             {
-                _sleepControl?.NotifySystemWakeDetected();
-                var resumedAt = DateTimeOffset.UtcNow;
-                var wakeInfo = await _monitoring.RefreshLastWakeAsync(resumedAt);
-                _ = _monitoring.TriggerRefreshAsync(forceOverrideRefresh: false);
-                Dispatcher.UIThread.Post(() => _sleepControl?.NotifySystemResumed(wakeInfo));
+                if (_exiting || _disposed)
+                {
+                    return;
+                }
+
+                try
+                {
+                    _sleepControl?.NotifySystemWakeDetected();
+                    var resumedAt = DateTimeOffset.UtcNow;
+                    if (_monitoring is not { } monitoring)
+                    {
+                        return;
+                    }
+
+                    var wakeInfo = await monitoring.RefreshLastWakeAsync(resumedAt);
+                    if (_exiting || _disposed)
+                    {
+                        return;
+                    }
+
+                    _ = monitoring.TriggerRefreshAsync(forceOverrideRefresh: false);
+                    Dispatcher.UIThread.Post(() =>
+                    {
+                        if (_exiting || _disposed)
+                        {
+                            return;
+                        }
+                        _sleepControl?.NotifySystemResumed(wakeInfo);
+                    });
+                }
+                catch (Exception ex)
+                {
+                    CrashLogger.LogException("App.SystemResumed", ex);
+                }
             };
 
             var planNameResolver = new PowerPlanNameResolver(runner);
@@ -478,13 +532,18 @@ public partial class App : Application
 
     private void ShowOffenderToast(OffenderToastAlert alert, WakeGuardStore store)
     {
-        if (!NotificationPolicy.IsToastNotificationsEnabled(store))
+        if (_exiting || _disposed || !NotificationPolicy.IsToastNotificationsEnabled(store))
         {
             return;
         }
 
         Dispatcher.UIThread.Post(() =>
         {
+            if (_exiting || _disposed)
+            {
+                return;
+            }
+
             var req = alert.Request;
             var headline = alert.IsDisplayViolation && alert.IsSleepViolation
                 ? "Display & Sleep Blocked Past Timeout"
@@ -505,15 +564,23 @@ public partial class App : Application
                 showOffenderActions: true,
                 autoCloseAfter: TimeSpan.FromSeconds(18));
 
+            _openToastWindows.Add(toast);
             toast.Closed += async (_, _) =>
+            {
+                _openToastWindows.Remove(toast);
+                if (_exiting || _disposed)
+                {
+                    return;
+                }
                 await HandleToastActionAsync(toast.SelectedAction, alert, store);
+            };
             toast.Show();
         });
     }
 
     private async Task HandleToastActionAsync(ToastAction action, OffenderToastAlert alert, WakeGuardStore store)
     {
-        if (_overrideService is null || _monitoring is null || _dialogService is null || _mainViewModel is null)
+        if (_exiting || _disposed || _overrideService is null || _monitoring is null || _dialogService is null || _mainViewModel is null)
         {
             return;
         }
@@ -603,6 +670,10 @@ public partial class App : Application
         if (_exiting) return;
         _exiting = true;
 
+        // Close open countdown/toast windows BEFORE DisposeServices() so any background tick
+        // waiting on a countdown prompt cancels immediately instead of stalling exit.
+        CloseTransientWindows();
+
         try
         {
             _mainWindow?.AllowExplicitExit();
@@ -634,6 +705,21 @@ public partial class App : Application
         {
             desktop.Shutdown(exitCode);
         }
+    }
+
+    private void CloseTransientWindows()
+    {
+        foreach (var win in _openCountdownWindows.ToArray())
+        {
+            try { win.Close(); } catch { }
+        }
+        _openCountdownWindows.Clear();
+
+        foreach (var toast in _openToastWindows.ToArray())
+        {
+            try { toast.Close(); } catch { }
+        }
+        _openToastWindows.Clear();
     }
 
     private void DisposeServices()

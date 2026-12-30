@@ -24,6 +24,7 @@ public sealed class OverrideManagementService
     private readonly IProcessRunner _runner;
     private readonly PowerOverridesParser _overridesParser;
     private readonly CallerNormalizer _normalizer;
+    private readonly IOverrideRegistryReader? _overrideRegistryReader;
 
     public event EventHandler<(string CanonicalKey, string CanonicalName)>? EntityLeftAllowed;
 
@@ -31,12 +32,14 @@ public sealed class OverrideManagementService
         WakeGuardStore store,
         IProcessRunner runner,
         PowerOverridesParser overridesParser,
-        CallerNormalizer normalizer)
+        CallerNormalizer normalizer,
+        IOverrideRegistryReader? overrideRegistryReader = null)
     {
         _store = store;
         _runner = runner;
         _overridesParser = overridesParser;
         _normalizer = normalizer;
+        _overrideRegistryReader = overrideRegistryReader;
     }
 
     public async Task<OverrideOperationResult> BlockAsync(
@@ -93,7 +96,29 @@ public sealed class OverrideManagementService
             return new OverrideOperationResult(false, entity, err);
         }
 
-        var liveOverrides = await QueryLiveOverridesAsync(cancellationToken).ConfigureAwait(false);
+        var (liveOk, liveOverrides, liveErr) = await TryQueryLiveOverridesAsync(cancellationToken).ConfigureAwait(false);
+        if (!liveOk)
+        {
+            var verifyErr = $"Read-back verification failed: {liveErr}";
+            _store.AppendChangeLog(new ChangeLogEntry
+            {
+                TimestampUtc = nowUtc,
+                ActionType = entity.LastObservedOverrideTypes == PowerRequestTypeFlags.None
+                    ? ChangeActionType.OverrideAdded
+                    : ChangeActionType.OverrideUpdated,
+                EntityId = entity.Id,
+                TargetDescription = $"{entity.CallerType}: {targetRawName}",
+                PreviousValue = prevValue,
+                NewValue = PowerRequestTypeHelper.FormatFlags(filtered),
+                CommandExecuted = cmdLog,
+                ExitCode = runResult.ExitCode,
+                Succeeded = false,
+                ErrorMessage = verifyErr,
+                Initiator = initiator
+            });
+            return new OverrideOperationResult(false, entity, verifyErr);
+        }
+
         var verified = liveOverrides.FirstOrDefault(o =>
             o.CallerType == entity.CallerType
             && string.Equals(o.RawCallerName.Trim(), targetRawName.Trim(), StringComparison.OrdinalIgnoreCase));
@@ -173,7 +198,12 @@ public sealed class OverrideManagementService
         var entity = _store.GetEntityById(entityId, includeInstances: true)
                      ?? throw new KeyNotFoundException($"Entity {entityId} was not found.");
 
-        var liveBefore = await QueryLiveOverridesAsync(cancellationToken).ConfigureAwait(false);
+        var (liveBeforeOk, liveBefore, liveBeforeErr) = await TryQueryLiveOverridesAsync(cancellationToken).ConfigureAwait(false);
+        if (!liveBeforeOk)
+        {
+            return new OverrideOperationResult(false, entity, $"Could not read current Windows overrides before unblocking: {liveBeforeErr}");
+        }
+
         var targets = FindMatchingLiveOverrides(entity, liveBefore).Select(o => o.RawCallerName).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         if (targets.Count == 0)
         {
@@ -213,7 +243,27 @@ public sealed class OverrideManagementService
             }
         }
 
-        var liveAfter = await QueryLiveOverridesAsync(cancellationToken).ConfigureAwait(false);
+        var (liveAfterOk, liveAfter, liveAfterErr) = await TryQueryLiveOverridesAsync(cancellationToken).ConfigureAwait(false);
+        if (!liveAfterOk)
+        {
+            var verifyErr = $"Read-back verification failed: {liveAfterErr}";
+            _store.AppendChangeLog(new ChangeLogEntry
+            {
+                TimestampUtc = nowUtc,
+                ActionType = ChangeActionType.OverrideRemoved,
+                EntityId = entity.Id,
+                TargetDescription = $"{entity.CallerType}: {entity.CanonicalName}",
+                PreviousValue = PowerRequestTypeHelper.FormatFlags(prevFlags),
+                NewValue = string.Empty,
+                CommandExecuted = string.Join("; ", commandsRun),
+                ExitCode = lastExitCode,
+                Succeeded = false,
+                ErrorMessage = verifyErr,
+                Initiator = initiator
+            });
+            return new OverrideOperationResult(false, entity, verifyErr);
+        }
+
         var stillPresent = FindMatchingLiveOverrides(entity, liveAfter);
         if (stillPresent.Count > 0)
         {
@@ -277,7 +327,12 @@ public sealed class OverrideManagementService
                      ?? throw new KeyNotFoundException($"Entity {entityId} was not found.");
 
         var prevStatus = entity.Status;
-        var liveBefore = await QueryLiveOverridesAsync(cancellationToken).ConfigureAwait(false);
+        var (liveBeforeOk, liveBefore, liveBeforeErr) = await TryQueryLiveOverridesAsync(cancellationToken).ConfigureAwait(false);
+        if (!liveBeforeOk)
+        {
+            return new OverrideOperationResult(false, entity, $"Could not read current Windows overrides before allowing: {liveBeforeErr}");
+        }
+
         if (FindMatchingLiveOverrides(entity, liveBefore).Count > 0)
         {
             var unblockRes = await UnblockAsync(entityId, initiator, nowUtc, cancellationToken).ConfigureAwait(false);
@@ -433,7 +488,13 @@ public sealed class OverrideManagementService
 
         if (removeStaleIds)
         {
-            var live = await QueryLiveOverridesAsync(cancellationToken).ConfigureAwait(false);
+            var (liveOk, live, liveErr) = await TryQueryLiveOverridesAsync(cancellationToken).ConfigureAwait(false);
+            if (!liveOk)
+            {
+                return new OverrideOperationResult(false, _store.GetEntityById(entityId),
+                    $"Applied override to new ID, but could not query live overrides to remove stale IDs: {liveErr}");
+            }
+
             var stale = FindMatchingLiveOverrides(entity, live)
                 .Where(o => !string.Equals(o.RawCallerName.Trim(), newRawDriverName.Trim(), StringComparison.OrdinalIgnoreCase))
                 .ToList();
@@ -486,7 +547,14 @@ public sealed class OverrideManagementService
             return new DeleteEntityResult(false, $"Entity {entityId} does not exist.");
         }
 
-        var live = await QueryLiveOverridesAsync(cancellationToken).ConfigureAwait(false);
+        var (liveOk, live, liveErr) = await TryQueryLiveOverridesAsync(cancellationToken).ConfigureAwait(false);
+        if (!liveOk)
+        {
+            return new DeleteEntityResult(
+                false,
+                $"Cannot safely delete '{entity.CanonicalName}' because live Windows overrides could not be read: {liveErr}");
+        }
+
         var active = FindMatchingLiveOverrides(entity, live);
         if (active.Count > 0)
         {
@@ -555,8 +623,54 @@ public sealed class OverrideManagementService
 
     public async Task<IReadOnlyList<ParsedPowerOverride>> QueryLiveOverridesAsync(CancellationToken cancellationToken = default)
     {
-        var result = await _runner.RunAsync(CommandBuilder.BuildQueryOverrides(), cancellationToken).ConfigureAwait(false);
-        return _overridesParser.Parse(result.StandardOutput);
+        var (ok, overrides, error) = await TryQueryLiveOverridesAsync(cancellationToken).ConfigureAwait(false);
+        if (!ok)
+        {
+            throw new InvalidOperationException(error ?? "Failed to read live Windows power request overrides.");
+        }
+        return overrides;
+    }
+
+    private async Task<(bool Ok, IReadOnlyList<ParsedPowerOverride> Overrides, string? ErrorMessage)> TryQueryLiveOverridesAsync(
+        CancellationToken cancellationToken)
+    {
+        string? powerCfgFailure = null;
+        try
+        {
+            var result = await _runner.RunAsync(CommandBuilder.BuildQueryOverrides(), cancellationToken).ConfigureAwait(false);
+            if (result.IsSuccess && !_overridesParser.HasUnrecognizedHeader(result.StandardOutput))
+            {
+                return (true, _overridesParser.Parse(result.StandardOutput), null);
+            }
+
+            powerCfgFailure = !result.IsSuccess
+                ? (string.IsNullOrWhiteSpace(result.StandardError)
+                    ? $"powercfg /requestsoverride exited with code {result.ExitCode}."
+                    : result.StandardError.Trim())
+                : "powercfg /requestsoverride returned an unrecognized localized header.";
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            powerCfgFailure = ex.Message;
+        }
+
+        if (_overrideRegistryReader is not null)
+        {
+            try
+            {
+                return (true, _overrideRegistryReader.ReadOverrides(), null);
+            }
+            catch (Exception ex)
+            {
+                return (false, [], $"{powerCfgFailure} Registry fallback failed: {ex.Message}");
+            }
+        }
+
+        return (false, [], powerCfgFailure);
     }
 
     public IReadOnlyList<ParsedPowerOverride> FindMatchingLiveOverrides(

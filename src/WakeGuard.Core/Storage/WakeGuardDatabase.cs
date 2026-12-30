@@ -59,8 +59,8 @@ public sealed class WakeGuardDatabase
         using var conn = new SqliteConnection(_connectionString);
         conn.Open();
 
-        ExecuteNonQuery(conn, "PRAGMA journal_mode=WAL;");
         ExecuteNonQuery(conn, "PRAGMA busy_timeout=5000;");
+        ExecuteNonQuery(conn, "PRAGMA journal_mode=WAL;");
         ExecuteNonQuery(conn, "PRAGMA foreign_keys=ON;");
 
         var version = ReadUserVersion(conn);

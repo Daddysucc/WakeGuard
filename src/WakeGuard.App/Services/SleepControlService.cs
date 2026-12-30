@@ -19,10 +19,12 @@ public sealed class SleepControlService : IDisposable
     private static readonly TimeSpan StallCheckInterval = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan StallThreshold = TimeSpan.FromSeconds(30);
 
+    private readonly Lock _immediateTicksLock = new();
+    private readonly HashSet<Task> _inFlightImmediateTicks = [];
     private PeriodicTimer? _loopTimer;
     private volatile bool _liveUiActive;
     private Task? _loopTask;
-    private bool _disposed;
+    private volatile bool _disposed;
     private long _tickStartedMs;
     private int _consecutiveTickFailures;
     private volatile bool _stallReported;
@@ -61,7 +63,13 @@ public sealed class SleepControlService : IDisposable
             hardwareProfileProvider: hardwareProfileProvider,
             onMitigationsChanged: onMitigationsChanged);
 
-        _coordinator.StateChanged += (_, s) => StateChanged?.Invoke(this, s);
+        _coordinator.StateChanged += (_, s) =>
+        {
+            if (!_disposed)
+            {
+                StateChanged?.Invoke(this, s);
+            }
+        };
     }
 
     public SleepControlSettings Settings => _coordinator.Settings;
@@ -78,7 +86,14 @@ public sealed class SleepControlService : IDisposable
     public MachineArchetype EffectiveArchetype => _coordinator.EffectiveArchetype;
 
     /// <inheritdoc cref="SleepControlCoordinator.SaveLearningNow"/>
-    public void SaveLearningNow() => _coordinator.SaveLearningNow();
+    public void SaveLearningNow()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+        _coordinator.SaveLearningNow();
+    }
 
     public bool PollMediaPreview
     {
@@ -100,7 +115,7 @@ public sealed class SleepControlService : IDisposable
         get => _liveUiActive;
         set
         {
-            if (_liveUiActive == value)
+            if (_disposed || _liveUiActive == value)
             {
                 return;
             }
@@ -120,6 +135,10 @@ public sealed class SleepControlService : IDisposable
 
     private void UpdateTickPeriod()
     {
+        if (_disposed)
+        {
+            return;
+        }
         try
         {
             if (_telemetry is WindowsSystemTelemetryProvider windowsTelemetry)
@@ -196,6 +215,11 @@ public sealed class SleepControlService : IDisposable
     /// </summary>
     private async Task SafeTickAsync(string source, bool trackStall = true)
     {
+        if (_disposed)
+        {
+            return;
+        }
+
         if (trackStall)
         {
             Interlocked.Exchange(ref _tickStartedMs, Environment.TickCount64);
@@ -206,7 +230,7 @@ public sealed class SleepControlService : IDisposable
             await TickAsync(DateTimeOffset.UtcNow).ConfigureAwait(false);
             _consecutiveTickFailures = 0;
         }
-        catch (OperationCanceledException) when (_cts.IsCancellationRequested)
+        catch (OperationCanceledException) when (_disposed || _cts.IsCancellationRequested)
         {
             // Shutdown
         }
@@ -249,17 +273,75 @@ public sealed class SleepControlService : IDisposable
             $"Sleep-control tick has not completed for {runningFor.TotalSeconds:0}s; live readouts are frozen until it returns.");
     }
 
-    private void ScheduleImmediateTick() =>
-        _ = Task.Run(() => SafeTickAsync("immediate", trackStall: false));
+    private void ScheduleImmediateTick()
+    {
+        if (_disposed || _cts.IsCancellationRequested)
+        {
+            return;
+        }
 
-    public void NotifySystemSuspending() =>
+        Task task;
+        lock (_immediateTicksLock)
+        {
+            if (_disposed || _cts.IsCancellationRequested)
+            {
+                return;
+            }
+
+            task = Task.Run(() => SafeTickAsync("immediate", trackStall: false));
+            _inFlightImmediateTicks.Add(task);
+        }
+
+        _ = task.ContinueWith(
+            t =>
+            {
+                lock (_immediateTicksLock)
+                {
+                    _inFlightImmediateTicks.Remove(t);
+                }
+            },
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+    }
+
+    internal int PendingImmediateTickCount
+    {
+        get
+        {
+            lock (_immediateTicksLock)
+            {
+                return _inFlightImmediateTicks.Count;
+            }
+        }
+    }
+
+    public void NotifySystemSuspending()
+    {
+        if (_disposed)
+        {
+            return;
+        }
         _coordinator.NotifySystemSuspending();
+    }
 
-    public void NotifySystemWakeDetected() =>
+    public void NotifySystemWakeDetected()
+    {
+        if (_disposed)
+        {
+            return;
+        }
         _coordinator.NotifySystemWakeDetected();
+    }
 
-    public void NotifySystemResumed(LastWakeInfo? wakeInfo = null) =>
+    public void NotifySystemResumed(LastWakeInfo? wakeInfo = null)
+    {
+        if (_disposed)
+        {
+            return;
+        }
         _coordinator.NotifySystemResumed(null, wakeInfo);
+    }
 
     public async Task<bool> UndoHeuristicMitigationAsync(string mitigationId)
     {
@@ -411,14 +493,25 @@ public sealed class SleepControlService : IDisposable
 
     public void Dispose()
     {
-        if (_disposed)
+        Task[] pendingImmediate;
+        lock (_immediateTicksLock)
         {
-            return;
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            pendingImmediate = [.. _inFlightImmediateTicks];
+            _inFlightImmediateTicks.Clear();
         }
 
-        _disposed = true;
         _cts.Cancel();
         try { _loopTask?.Wait(TimeSpan.FromSeconds(2)); } catch { }
+        if (pendingImmediate.Length > 0)
+        {
+            try { Task.WhenAll(pendingImmediate).Wait(TimeSpan.FromSeconds(2)); } catch { }
+        }
         _cts.Dispose();
 
         _coordinator.Dispose();

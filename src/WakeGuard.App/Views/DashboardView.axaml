@@ -41,11 +41,15 @@
                 Classes="value-pill"
                 CornerRadius="999"
                 Padding="12,4"
+                MaxWidth="340"
                 VerticalAlignment="Top"
                 ToolTip.Tip="{Binding ActivePlanTooltip}">
                 <TextBlock
+                    x:Name="PlanChipTextBlock"
                     Text="{Binding PlanChipText}"
                     FontSize="12"
+                    MaxLines="1"
+                    TextTrimming="CharacterEllipsis"
                     Foreground="{DynamicResource TextSecondaryBrush}" />
             </Border>
         </Grid>

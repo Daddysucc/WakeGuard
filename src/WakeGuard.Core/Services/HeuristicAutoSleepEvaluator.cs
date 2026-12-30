@@ -490,8 +490,24 @@ public sealed partial class HeuristicAutoSleepEvaluator
     public HeuristicBaselineTracker Tracker => _tracker;
     public HeuristicMitigationStoreState Mitigations => _mitigationState;
 
-    public void Reset(DateTimeOffset armedUtc)
+    public void Reset(DateTimeOffset armedUtc) => Reset(armedUtc, clearPendingSleepOutcome: false);
+
+    public void Reset(DateTimeOffset armedUtc, bool clearPendingSleepOutcome)
     {
+        if (clearPendingSleepOutcome)
+        {
+            _lastSleepExecutedUtc = null;
+            _lastHibernateUtc = null;
+            _appsBusyAtSleep.Clear();
+            _signalsActiveAtSleep.Clear();
+            _mitigatedSystemCallersAtSleep.Clear();
+            _mitigatedDisplayCallersAtDisplayOff.Clear();
+            _mediaCutoffAtSleep = false;
+            _appInFrontAtSleep = null;
+            _trailingQuietAtSleepSec = 0.0;
+            _deferredAdaptationEvents.Clear();
+        }
+
         _armedUtc = armedUtc;
         _lastTickUtc = armedUtc;
         _lastAudioStoppedUtc = null;
@@ -1083,9 +1099,9 @@ public sealed partial class HeuristicAutoSleepEvaluator
                 : (nowUtc == _lastTickUtc.Value ? 1.0 : 0.0))
             : 1.0;
         var isSuspendOrClockJump = _lastTickUtc.HasValue
-            && ((_suspendedPendingResume && rawDeltaSec > 180.0)
+            && ((_suspendedPendingResume && rawDeltaSec > 30.0)
                 || (_postWakeObs is not null && rawDeltaSec > 180.0)
-                || rawDeltaSec > 7200.0);
+                || rawDeltaSec > 3600.0);
         _suspendedPendingResume = false;
         double elapsedSec;
         if (isSuspendOrClockJump)
@@ -1399,11 +1415,12 @@ public sealed partial class HeuristicAutoSleepEvaluator
             && VideoPlayerOrBrowserProcesses.Contains(fgKey);
 
         // A learned streaming host sending a stream counts like a known one (a minute's grace for still screens)
+        var (liveNetDown, liveNetUp) = ResolveLiveNetworkThroughput(telemetry);
         var remoteSession = telemetry.RemoteSession;
         if (remoteSession is not { IsRemoteActive: true }
             && telemetry.TopNetworkProcessName is { } learnedHost
             && _tracker.IsLearnedStreamingHost(learnedHost)
-            && telemetry.NetworkUploadKBps >= 150.0)
+            && liveNetUp >= 150.0)
         {
             _learnedStreamHost = learnedHost;
             _learnedStreamUntilUtc = nowUtc + TimeSpan.FromSeconds(60);
@@ -1457,11 +1474,16 @@ public sealed partial class HeuristicAutoSleepEvaluator
         else if (config.EnableGameDetection && game is null)
         {
             var topGpuProc = telemetry.TopGpuProcessName;
-            var bgThreeDGpu = Math.Max(telemetry.Gpu3DPercent, telemetry.GpuUsagePercent);
+            var safeBgGpu3D = SanitizePercent(telemetry.Gpu3DPercent);
+            var safeBgGpuUsage = SanitizePercent(telemetry.GpuUsagePercent);
+            var safeBgGpuCompute = SanitizePercent(telemetry.GpuComputePercent);
+            var safeBgGpuEncode = SanitizePercent(telemetry.GpuVideoEncodePercent);
+            var safeBgGpuDecode = SanitizePercent(telemetry.GpuVideoDecodePercent);
+            var bgThreeDGpu = Math.Max(safeBgGpu3D, safeBgGpuUsage);
             var isBg3DGame = !string.IsNullOrWhiteSpace(topGpuProc)
                 && bgThreeDGpu >= 20.0
-                && Math.Max(telemetry.GpuComputePercent, telemetry.GpuVideoEncodePercent) < 15.0
-                && telemetry.GpuVideoDecodePercent < 15.0
+                && Math.Max(safeBgGpuCompute, safeBgGpuEncode) < 15.0
+                && safeBgGpuDecode < 15.0
                 && (_tracker.IsLearnedGame(topGpuProc)
                     || (_lastDetectedGameProcessName is not null && MatchesGameProcess(topGpuProc, _lastDetectedGameProcessName)));
             if (isBg3DGame)
@@ -1578,7 +1600,7 @@ public sealed partial class HeuristicAutoSleepEvaluator
         // Behavioral recognition (fixed in Phase 3): learns detected games, browsers/video players (via decode >= 8% or GSMTC Video),
         // streaming hosts (via network asymmetry or RemoteSession.StreamingHost), and creative/dev apps.
         var isCreativeFg = ActivityClassifier.IsKnownCreativeProcess(fgKey) || _tracker.IsLearnedCreativeApp(fgKey);
-        var threeDGpu = Math.Max(telemetry.Gpu3DPercent, telemetry.GpuUsagePercent);
+        var threeDGpu = Math.Max(SanitizePercent(telemetry.Gpu3DPercent), SanitizePercent(telemetry.GpuUsagePercent));
         var gameLikeApp = game is { IsInAltTabGrace: false } && combinedInputIdle < TimeSpan.FromMinutes(2)
             ? game.ProcessName
             : telemetry.IsFullscreenAppActive
@@ -1586,7 +1608,7 @@ public sealed partial class HeuristicAutoSleepEvaluator
               && !isCreativeFg
               && telemetry.IsGpuTelemetryAvailable
               && threeDGpu >= 35.0
-              && telemetry.GpuVideoDecodePercent < 15.0
+              && SanitizePercent(telemetry.GpuVideoDecodePercent) < 15.0
               && combinedInputIdle < TimeSpan.FromMinutes(2)
                 ? telemetry.FullscreenAppName
                 : null;
@@ -1612,8 +1634,8 @@ public sealed partial class HeuristicAutoSleepEvaluator
         if (telemetry.TopNetworkProcessName is { } netProc
             && HeuristicBaselineTracker.LooksLikeStreamingHost(netProc)
             && telemetry.TopNetworkKBps >= 250.0
-            && telemetry.NetworkUploadKBps >= 200.0
-            && telemetry.NetworkUploadKBps >= 2.0 * telemetry.NetworkDownloadKBps)
+            && liveNetUp >= 200.0
+            && liveNetUp >= 2.0 * liveNetDown)
         {
             streamingAppNow = netProc;
         }
@@ -1798,13 +1820,16 @@ public sealed partial class HeuristicAutoSleepEvaluator
         // Evaluate Tier-2 signals against context-conditioned quiet floors using fixed per-signal EMA smoothing
         var signalScores = new List<HeuristicSignalScore>();
 
-        var hasSplitNet = telemetry.NetworkUploadKBps > 0.0 || telemetry.NetworkDownloadKBps > 0.0;
-        var rawNetDown = hasSplitNet ? telemetry.NetworkDownloadKBps : telemetry.TotalNetworkKBps;
-        var rawNetUp = hasSplitNet ? telemetry.NetworkUploadKBps : 0.0;
+        var rawNetDown = liveNetDown;
+        var rawNetUp = liveNetUp;
 
-        var rawGpuComputeEncode = Math.Max(telemetry.GpuComputePercent, telemetry.GpuVideoEncodePercent);
+        var safeGpuUsage = SanitizePercent(telemetry.GpuUsagePercent);
+        var safeGpu3D = SanitizePercent(telemetry.Gpu3DPercent);
+        var safeGpuCompute = SanitizePercent(telemetry.GpuComputePercent);
+        var safeGpuEncode = SanitizePercent(telemetry.GpuVideoEncodePercent);
+        var rawGpuComputeEncode = Math.Max(safeGpuCompute, safeGpuEncode);
         var gpuTelemetryAvail = telemetry.IsGpuTelemetryAvailable || rawGpuComputeEncode > 0.0;
-        var effectiveGpuRaw = Math.Max(telemetry.GpuUsagePercent, rawGpuComputeEncode);
+        var effectiveGpuRaw = Math.Max(safeGpuUsage, rawGpuComputeEncode);
 
         // Phase 5.5: Freeze baseline updates & clear stale EMA during temporary GPU / Disk counter dropouts
         var gpuBaselineFrozen = UpdateDropoutFreezeState(HeuristicBaselineTracker.KeyGpu, config.EnableGpuSignal && gpuTelemetryAvail, nowUtc);
@@ -2222,11 +2247,11 @@ public sealed partial class HeuristicAutoSleepEvaluator
         var gpuRawText = !gpuTelemetryAvail
             ? "Unavailable"
             : rawGpuComputeEncode >= 5.0
-                ? telemetry.GpuComputePercent >= telemetry.GpuVideoEncodePercent
-                    ? $"{effectiveGpuRaw:F1}% (Compute {telemetry.GpuComputePercent:F0}%)"
-                    : $"{effectiveGpuRaw:F1}% (Encode {telemetry.GpuVideoEncodePercent:F0}%)"
-                : telemetry.Gpu3DPercent >= 5.0
-                    ? $"{effectiveGpuRaw:F1}% (3D {telemetry.Gpu3DPercent:F0}%)"
+                ? safeGpuCompute >= safeGpuEncode
+                    ? $"{effectiveGpuRaw:F1}% (Compute {safeGpuCompute:F0}%)"
+                    : $"{effectiveGpuRaw:F1}% (Encode {safeGpuEncode:F0}%)"
+                : safeGpu3D >= 5.0
+                    ? $"{effectiveGpuRaw:F1}% (3D {safeGpu3D:F0}%)"
                     : $"{effectiveGpuRaw:F1}%";
         var gpuScore = BuildSoftSignalScore(
             HeuristicBaselineTracker.KeyGpu, "GPU", profile.FloorMarginMultiplier,
@@ -2294,7 +2319,7 @@ public sealed partial class HeuristicAutoSleepEvaluator
             && (game is null || isUnattendedGameFallback || (activeActivities & ActivityFlags.Creating) != 0);
         if (gpuComputeEncodeActive)
         {
-            var engineKind = telemetry.GpuComputePercent >= telemetry.GpuVideoEncodePercent ? "GPU Compute" : "GPU Video Encode";
+            var engineKind = safeGpuCompute >= safeGpuEncode ? "GPU Compute" : "GPU Video Encode";
             var clampedEncodeTrust = Math.Clamp(double.IsFinite(gpuComputeEncodeTrust) ? gpuComputeEncodeTrust : 1.0, 0.1, 1.5);
             gpuScore = gpuScore with
             {
@@ -3336,7 +3361,7 @@ public sealed partial class HeuristicAutoSleepEvaluator
                 var isAudioDriver = IsAudioDriverRequest(sr);
                 var isConfirmedSilentAudio = wakelockAudioApps.Count == 0
                     && (!activeCaptureAllowed || (telemetry.ActiveMicCaptureApps?.Count ?? 0) == 0)
-                    && (ignoreAudioPeak || telemetry.MaxAudioPeakLevel < 0.01)
+                    && (ignoreAudioPeak || SanitizeAudioPeak(telemetry.MaxAudioPeakLevel) < 0.01)
                     && isAudioDriver;
 
                 var corrob = ClassifyWakelockCorroboration(
@@ -5493,15 +5518,16 @@ public sealed partial class HeuristicAutoSleepEvaluator
             {
                 var hasRealAudio = effectiveAudioApps.Count > 0
                     || (activeCaptureAllowed && (telemetry.ActiveMicCaptureApps?.Count ?? 0) > 0)
-                    || (!ignoreAudioPeak && telemetry.MaxAudioPeakLevel >= 0.01);
+                    || (!ignoreAudioPeak && SanitizeAudioPeak(telemetry.MaxAudioPeakLevel) >= 0.01);
                 return hasRealAudio ? WakelockCorroboration.ActiveAudioMedia : WakelockCorroboration.None;
             }
             if (IsNetworkDriverRequest(r))
             {
+                var (drvDown, drvUp) = ResolveLiveNetworkThroughput(telemetry);
                 var hasActiveNet = networkDownScore.ActivityScore >= 0.25
                     || networkUpScore.ActivityScore >= 0.25
-                    || telemetry.NetworkDownloadKBps >= 64.0
-                    || telemetry.NetworkUploadKBps >= 64.0;
+                    || drvDown >= 64.0
+                    || drvUp >= 64.0;
                 return hasActiveNet ? WakelockCorroboration.ActiveComputeOrIo : WakelockCorroboration.None;
             }
             var ownerBusyDrv = GetOwnerBusy(telemetry, key);
@@ -5640,6 +5666,31 @@ public sealed partial class HeuristicAutoSleepEvaluator
     private static readonly TimeSpan SilentAudioMinAwayQuiet = TimeSpan.FromMinutes(3);
     private static readonly TimeSpan SilentAudioRepeatOffenderCutoff = TimeSpan.FromMinutes(2);
 
+    private static (double DownKBps, double UpKBps) ResolveLiveNetworkThroughput(SystemTelemetrySnapshot telemetry)
+    {
+        var total = double.IsFinite(telemetry.TotalNetworkKBps) && telemetry.TotalNetworkKBps > 0.0
+            ? telemetry.TotalNetworkKBps
+            : 0.0;
+        if (total <= 0.0)
+        {
+            return (0.0, 0.0);
+        }
+
+        var down = double.IsFinite(telemetry.NetworkDownloadKBps) && telemetry.NetworkDownloadKBps > 0.0
+            ? telemetry.NetworkDownloadKBps
+            : 0.0;
+        var up = double.IsFinite(telemetry.NetworkUploadKBps) && telemetry.NetworkUploadKBps > 0.0
+            ? telemetry.NetworkUploadKBps
+            : 0.0;
+        return up > 0.0 || down > 0.0 ? (down, up) : (total, 0.0);
+    }
+
+    private static double SanitizeAudioPeak(double peak) =>
+        double.IsFinite(peak) ? Math.Clamp(peak, 0.0, 1.0) : 0.0;
+
+    private static double SanitizePercent(double value) =>
+        double.IsFinite(value) && value > 0.0 ? value : 0.0;
+
     private static IReadOnlyList<string> FilterStandaloneAudiodg(IReadOnlyList<string> apps, double maxPeak)
     {
         if (apps.Count == 0)
@@ -5660,7 +5711,7 @@ public sealed partial class HeuristicAutoSleepEvaluator
             return apps;
         }
 
-        if (hasOther || maxPeak < 0.01)
+        if (hasOther || SanitizeAudioPeak(maxPeak) < 0.01)
         {
             return apps.Where(a => !IsAudiodgProcess(a)).ToList();
         }
@@ -5686,7 +5737,7 @@ public sealed partial class HeuristicAutoSleepEvaluator
     {
         if (effectiveAudioApps.Count > 0
             || (activeCaptureAllowed && (telemetry.ActiveMicCaptureApps?.Count ?? 0) > 0)
-            || (!ignoreAudioPeak && telemetry.MaxAudioPeakLevel >= 0.01))
+            || (!ignoreAudioPeak && SanitizeAudioPeak(telemetry.MaxAudioPeakLevel) >= 0.01))
         {
             _silentAudioHeldElapsed.Clear();
             return;

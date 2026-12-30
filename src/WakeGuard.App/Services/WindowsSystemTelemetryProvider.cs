@@ -139,6 +139,8 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
     private DateTimeOffset _pdhGpuRetryAfterUtc = DateTimeOffset.MinValue;
     private int _pdhThermalFailureCount;
     private DateTimeOffset _pdhThermalRetryAfterUtc = DateTimeOffset.MinValue;
+    private long _pdhThermalRetryAfterUtcTicks = DateTimeOffset.MinValue.Ticks;
+    private volatile IReadOnlyList<string> _lastGoodRunningProcessNames = [];
     private DateTimeOffset _lastTopCpuSampleUtc = DateTimeOffset.MinValue;
     private IReadOnlyDictionary<int, ProcessCounters> _prevProcCpuMs = new Dictionary<int, ProcessCounters>();
     private string? _cachedTopCpuProcessName;
@@ -241,6 +243,9 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
             _cachedGpuVideoEncodePercent = 0;
             _cachedTopGpuProcessName = null;
             _cachedSafeIoHold = SafeIoHoldSnapshot.Empty;
+            _lastUploadKBps = 0;
+            _lastDownloadKBps = 0;
+            Volatile.Write(ref _lastResourceCompletedUtcTicks, DateTimeOffset.MinValue.Ticks);
             Volatile.Write(ref _hasSampledDisplayTopology, 0);
             WriteCachedHasExternalMonitor(null);
             _lastResourceSampleUtc = DateTimeOffset.MinValue;
@@ -427,8 +432,8 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
         else
         {
             var lastThermalTicks = Volatile.Read(ref _lastThermalSampleUtcTicks);
-            if ((lastThermalTicks == DateTimeOffset.MinValue.Ticks
-                    || nowUtc.Ticks - lastThermalTicks >= ResourceInterval.Ticks)
+            var retryAfterTicks = Volatile.Read(ref _pdhThermalRetryAfterUtcTicks);
+            if (ShouldTriggerThermalResourceRefresh(lastThermalTicks, retryAfterTicks, nowUtc, ResourceInterval)
                 && _resourceRefresher.TryStart(() => SampleSystemResources(nowUtc)))
             {
                 _lastResourceSampleUtc = nowUtc;
@@ -524,6 +529,7 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
     public IReadOnlyList<string> GetRunningProcessNames()
     {
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var enumerationFailed = false;
         try
         {
             if (ProcessSnapshot.TryReadCached(DateTimeOffset.UtcNow, out var cached, out _))
@@ -535,7 +541,13 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
                         names.Add(c.Name);
                     }
                 }
-                return names.OrderBy(n => n, StringComparer.OrdinalIgnoreCase).ToList();
+                if (names.Count > 0)
+                {
+                    var sortedCached = names.OrderBy(n => n, StringComparer.OrdinalIgnoreCase).ToList();
+                    _lastGoodRunningProcessNames = sortedCached;
+                    return sortedCached;
+                }
+                return ResolveRunningProcessNamesFallback([], _lastGoodRunningProcessNames);
             }
 
             foreach (var p in Process.GetProcesses())
@@ -559,11 +571,24 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
         }
         catch
         {
-            // Ignore snapshot enumeration errors
+            enumerationFailed = true;
         }
 
-        return names.OrderBy(n => n, StringComparer.OrdinalIgnoreCase).ToList();
+        var sorted = enumerationFailed
+            ? []
+            : names.OrderBy(n => n, StringComparer.OrdinalIgnoreCase).ToList();
+        var resolved = ResolveRunningProcessNamesFallback(sorted, _lastGoodRunningProcessNames);
+        if (sorted.Count > 0)
+        {
+            _lastGoodRunningProcessNames = sorted;
+        }
+        return resolved;
     }
+
+    internal static IReadOnlyList<string> ResolveRunningProcessNamesFallback(
+        IReadOnlyList<string>? currentSnapshot,
+        IReadOnlyList<string> lastGoodSnapshot) =>
+        currentSnapshot is { Count: > 0 } ? currentSnapshot : lastGoodSnapshot;
 
     private double SampleCpuPercent()
     {
@@ -611,6 +636,8 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
         var adapters = ReadCountedAdapters();
         if (adapters is null)
         {
+            _lastUploadKBps = 0;
+            _lastDownloadKBps = 0;
             return (0.0, new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase));
         }
         foreach (var (name, sent, received, isVirtual) in adapters)
@@ -623,8 +650,11 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
         if (!_hasNetBaseline)
         {
             _prevAdapterBytes = currentBytes;
+            _prevAdapterSplit = splitBytes.ToDictionary(kv => kv.Key, kv => (kv.Value.Sent, kv.Value.Received), StringComparer.OrdinalIgnoreCase);
             _prevNetSampleUtc = nowUtc;
             _hasNetBaseline = true;
+            _lastUploadKBps = 0;
+            _lastDownloadKBps = 0;
             return (0.0, new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase));
         }
 
@@ -665,6 +695,11 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
             }
             _lastUploadKBps = Math.Round(up, 1);
             _lastDownloadKBps = Math.Round(down, 1);
+        }
+        else
+        {
+            _lastUploadKBps = 0;
+            _lastDownloadKBps = 0;
         }
         _prevAdapterSplit = splitBytes.ToDictionary(kv => kv.Key, kv => (kv.Value.Sent, kv.Value.Received), StringComparer.OrdinalIgnoreCase);
 
@@ -984,7 +1019,7 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
 
             if (playing.Count > 0)
             {
-                maxPeak = playing.Max(s => (double)s.PeakLevel);
+                maxPeak = playing.Max(s => NormalizeAudioPeakLevel(s.PeakLevel));
                 isBluetoothAudio = playing.Any(s => s.IsBluetoothDevice);
                 playNames = playing
                     .Select(s => s.ProcessName.Trim())
@@ -1416,16 +1451,52 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
         return topo.ActiveDisplayCount == 0 ? null : topo.HasExternalMonitor;
     }
 
+    internal static double NormalizeAudioPeakLevel(float rawPeak) =>
+        float.IsFinite(rawPeak) ? Math.Clamp((double)rawPeak, 0.0, 1.0) : 0.0;
+
+    internal static bool IsValidGpuUtilizationSample(double value) =>
+        double.IsFinite(value) && value > 0.0;
+
+    internal static bool ShouldTriggerThermalResourceRefresh(
+        long lastThermalTicks,
+        long retryAfterUtcTicks,
+        DateTimeOffset nowUtc,
+        TimeSpan resourceInterval) =>
+        nowUtc.Ticks >= retryAfterUtcTicks
+        && (lastThermalTicks == DateTimeOffset.MinValue.Ticks
+            || nowUtc.Ticks - lastThermalTicks >= resourceInterval.Ticks);
+
+    internal const int DisplayConfigPathStride = 72;
+    internal const int DisplayConfigOutputTechOffset = 36;
+    internal const int DisplayConfigTargetAvailableOffset = 60;
+    internal const int DisplayConfigFlagsOffset = 68;
+    internal const int DisplayConfigPathActiveFlag = 0x00000001;
+
+    internal static bool TryReadActiveDisplayPathTech(ReadOnlySpan<byte> pathEntry, out int outputTech)
+    {
+        outputTech = 0;
+        if (pathEntry.Length < DisplayConfigPathStride)
+        {
+            return false;
+        }
+
+        var flags = BitConverter.ToInt32(pathEntry.Slice(DisplayConfigFlagsOffset, sizeof(int)));
+        var targetAvailable = BitConverter.ToInt32(pathEntry.Slice(DisplayConfigTargetAvailableOffset, sizeof(int)));
+        if ((flags & DisplayConfigPathActiveFlag) == 0 || targetAvailable == 0)
+        {
+            return false;
+        }
+
+        outputTech = BitConverter.ToInt32(pathEntry.Slice(DisplayConfigOutputTechOffset, sizeof(int)));
+        return true;
+    }
+
     internal static (int ActiveDisplayCount, bool HasExternalMonitor, bool HasInternalPanel, bool HasTvOrAvrDisplay) SampleDisplayTopology()
     {
         const uint qdcOnlyActivePaths = 0x00000002;
         const int errorInsufficientBuffer = 122;
-        const int pathStride = 72;
+        const int pathStride = DisplayConfigPathStride;
         const int modeStride = 64;
-        const int outputTechOffset = 36;
-        const int targetAvailOffset = 64;
-        const int flagsOffset = 68;
-        const int pathActiveFlag = 0x00000001;
         const int techOther = -1;
         const int techLvds = 6;
         const int techComposite = 2;
@@ -1464,34 +1535,34 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
                 var hasExternal = false;
                 var hasInternal = false;
                 var hasTvOrAvr = false;
-                for (var i = 0; i < (int)numPaths; i++)
+                unsafe
                 {
-                    var offset = i * pathStride;
-                    var flags = Marshal.ReadInt32(pathsBuf, offset + flagsOffset);
-                    var targetAvailable = Marshal.ReadInt32(pathsBuf, offset + targetAvailOffset);
-                    if ((flags & pathActiveFlag) == 0 || targetAvailable == 0)
+                    for (var i = 0; i < (int)numPaths; i++)
                     {
-                        continue;
-                    }
-
-                    var tech = Marshal.ReadInt32(pathsBuf, offset + outputTechOffset);
-                    if (tech == techOther || tech == techIndirectVirtual)
-                    {
-                        continue;
-                    }
-
-                    physicalCount++;
-                    var isInternal = tech is techLvds or techDisplayPortEmbedded or techUdiEmbedded or techInternal;
-                    if (isInternal)
-                    {
-                        hasInternal = true;
-                    }
-                    else
-                    {
-                        hasExternal = true;
-                        if (tech is techComposite or techSvideo or techComponent)
+                        var entry = new ReadOnlySpan<byte>((byte*)pathsBuf + i * pathStride, pathStride);
+                        if (!TryReadActiveDisplayPathTech(entry, out var tech))
                         {
-                            hasTvOrAvr = true;
+                            continue;
+                        }
+
+                        if (tech == techOther || tech == techIndirectVirtual)
+                        {
+                            continue;
+                        }
+
+                        physicalCount++;
+                        var isInternal = tech is techLvds or techDisplayPortEmbedded or techUdiEmbedded or techInternal;
+                        if (isInternal)
+                        {
+                            hasInternal = true;
+                        }
+                        else
+                        {
+                            hasExternal = true;
+                            if (tech is techComposite or techSvideo or techComponent)
+                            {
+                                hasTvOrAvr = true;
+                            }
                         }
                     }
                 }
@@ -1870,7 +1941,7 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
                 }
 
                 var val = item.FmtValue.DoubleValue;
-                if (val <= 0)
+                if (!IsValidGpuUtilizationSample(val))
                 {
                     continue;
                 }
@@ -2055,10 +2126,12 @@ public sealed partial class WindowsSystemTelemetryProvider : ISystemTelemetryPro
             if (_pdhThermalQuery == IntPtr.Zero || _pdhThermalCounter == IntPtr.Zero || PdhCollectQueryData(_pdhThermalQuery) != 0)
             {
                 RecordPdhFailure(ref _pdhThermalFailureCount, ref _pdhThermalRetryAfterUtc, ref _pdhThermalQuery, ref _pdhThermalCounter, nowUtc, resetInitFlag: () => _pdhThermalInitialized = false);
+                Volatile.Write(ref _pdhThermalRetryAfterUtcTicks, _pdhThermalRetryAfterUtc.Ticks);
                 return;
             }
 
             _pdhThermalFailureCount = 0;
+            Volatile.Write(ref _pdhThermalRetryAfterUtcTicks, DateTimeOffset.MinValue.Ticks);
 
             uint bufSize = 0;
             uint itemCount = 0;

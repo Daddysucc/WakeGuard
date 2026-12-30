@@ -16,7 +16,7 @@
                     <TextBlock Classes="page-title" Text="Auto-Sleep Guard" />
                     <TextBlock
                         Classes="card-subtitle"
-                        Text="Enforce custom idle display-off and sleep actions with WASAPI audio detection, fullscreen protection, game &amp; RDP awareness, and cancelable countdowns." />
+                        Text="Enforce custom idle display-off and sleep actions with live audio detection, fullscreen protection, game &amp; Remote Desktop awareness, and cancelable countdowns." />
                 </StackPanel>
                 <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
                     <Button
@@ -222,7 +222,7 @@
                         <TextBlock Classes="card-title" Text="Media, Controller &amp; Request Safety" />
 
                         <controls:SettingRowControl
-                            Title="Pause display-off &amp; sleep during audible audio playback (WASAPI)"
+                            Title="Pause display-off &amp; sleep during audible audio playback"
                             IsChecked="{Binding PauseDuringAudioPlayback}"
                             ToggleToolTip="{x:Static svc:PlainEnglishTooltips.PauseDuringAudioTooltip}" />
 

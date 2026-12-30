@@ -131,6 +131,17 @@ public sealed class SettingsChangeTracker
         }
     }
 
+    /// <summary>Discards any pending un-flushed setting changes (used by Factory Reset).</summary>
+    public void ClearPending()
+    {
+        lock (_gate)
+        {
+            _pending.Clear();
+            _order.Clear();
+            _lastEditUtc = DateTimeOffset.MinValue;
+        }
+    }
+
     public static Dictionary<string, string?> Flatten(SleepControlSettings settings)
     {
         var map = new Dictionary<string, string?>(StringComparer.Ordinal);

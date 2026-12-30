@@ -64,117 +64,72 @@ public sealed class StateExportService
         var doc = JsonSerializer.Deserialize<StateExportDocument>(json, JsonOptions)
                   ?? throw new InvalidDataException("Invalid WakeGuard export JSON.");
 
-        var entitiesImported = 0;
-        var instancesImported = 0;
-        foreach (var entity in doc.Entities ?? [])
+        // Validate and migrate any learned profile BEFORE mutating SQLite.
+        HeuristicBaselineState? migratedBaseline = null;
+        if (doc.LearnedProfile is not null && _configStore is not null)
         {
-            var upserted = _store.UpsertEntity(new RequestEntity
-            {
-                CallerType = entity.CallerType,
-                CanonicalName = entity.CanonicalName,
-                CanonicalKey = entity.CanonicalKey,
-                ResolvedPath = entity.ResolvedPath,
-                Status = entity.Status,
-                IsManaged = entity.IsManaged,
-                IsDrifted = entity.IsDrifted,
-                DesiredOverrideTypes = entity.DesiredOverrideTypes,
-                LastObservedOverrideTypes = entity.LastObservedOverrideTypes,
-                ObservedRequestTypes = entity.ObservedRequestTypes,
-                LastReason = entity.LastReason,
-                UserNote = entity.UserNote,
-                DateAddedUtc = entity.DateAddedUtc,
-                FirstSeenUtc = entity.FirstSeenUtc,
-                LastSeenUtc = entity.LastSeenUtc,
-                LastViolationUtc = entity.LastViolationUtc,
-                TotalViolationCount = entity.TotalViolationCount
-            });
-            entitiesImported++;
-
-            foreach (var inst in entity.Instances ?? [])
-            {
-                _store.UpsertEntityInstance(
-                    upserted.Id,
-                    inst.RawCallerName,
-                    inst.HardwareInstanceId,
-                    inst.ResolvedPath,
-                    inst.IsOverrideActive,
-                    inst.LastSeenUtc,
-                    incrementSeenCount: false);
-                instancesImported++;
-            }
+            migratedBaseline = LearnedProfileMigrator.MigrateToCurrent(doc.LearnedProfile, importedUtc);
         }
 
-        var settingsImported = 0;
-        foreach (var setting in doc.ManagedSettings ?? [])
-        {
-            _store.UpsertManagedSetting(new ManagedSetting
-            {
-                SettingKey = setting.SettingKey,
-                Category = setting.Category,
-                ScopeId = setting.ScopeId,
-                DisplayName = setting.DisplayName,
-                OriginalValue = setting.OriginalValue,
-                DesiredValue = setting.DesiredValue,
-                LastObservedValue = setting.LastObservedValue,
-                IsLocked = setting.IsLocked,
-                LockReason = setting.LockReason,
-                IsManaged = setting.IsManaged,
-                LastCheckedUtc = setting.LastCheckedUtc,
-                UpdatedUtc = setting.UpdatedUtc
-            });
-            settingsImported++;
-        }
-
-        var notesImported = 0;
-        foreach (var note in doc.ExternalNotes ?? [])
-        {
-            _store.UpsertExternalNote(new ExternalNote
-            {
-                NoteKey = note.NoteKey,
-                Title = note.Title,
-                Content = note.Content,
-                IsSeed = note.IsSeed,
-                UpdatedUtc = note.UpdatedUtc
-            });
-            notesImported++;
-        }
-
-        var appSettingsImported = 0;
+        var filteredAppSettings = new List<KeyValuePair<string, string>>();
         if (doc.AppSettings is not null)
         {
             foreach (var (key, value) in doc.AppSettings)
             {
-                _store.SetAppSetting(key, value, importedUtc);
-                appSettingsImported++;
+                // Never import machine-specific active temporary OS mitigations from a backup/another PC.
+                if (string.Equals(key, SleepControlConfigStore.HeuristicMitigationsKey, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (string.Equals(key, SleepControlConfigStore.HeuristicBaselineKey, StringComparison.OrdinalIgnoreCase))
+                {
+                    // Skip legacy SQLite baseline blob when a top-level LearnedProfile is present, or if corrupt/unreadable.
+                    if (migratedBaseline is not null || string.IsNullOrWhiteSpace(value))
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        var legacyBaseline = JsonSerializer.Deserialize<HeuristicBaselineState>(value, JsonOptions);
+                        if (legacyBaseline?.Signals is null)
+                        {
+                            continue;
+                        }
+
+                        var migratedLegacy = LearnedProfileMigrator.MigrateToCurrent(legacyBaseline, importedUtc);
+                        if (_configStore is not null)
+                        {
+                            migratedBaseline = migratedLegacy;
+                            // Will be saved via SaveHeuristicBaseline (clearing legacy SQLite blob).
+                            continue;
+                        }
+                    }
+                    catch
+                    {
+                        // Skip corrupt or unsupported legacy baseline blobs instead of persisting them in app_settings.
+                        continue;
+                    }
+                }
+
+                filteredAppSettings.Add(new KeyValuePair<string, string>(key, value));
             }
         }
 
+        var (entitiesImported, instancesImported, settingsImported, notesImported, appSettingsImported) =
+            _store.ImportStateTransaction(
+                doc.Entities ?? [],
+                doc.ManagedSettings ?? [],
+                doc.ExternalNotes ?? [],
+                filteredAppSettings,
+                importedUtc);
+
         var learnedProfileImported = false;
-        if (doc.LearnedProfile is not null && _configStore is not null)
+        if (migratedBaseline is not null && _configStore is not null)
         {
-            var migrated = LearnedProfileMigrator.MigrateToCurrent(doc.LearnedProfile, importedUtc);
-            _configStore.SaveHeuristicBaseline(migrated, importedUtc);
+            _configStore.SaveHeuristicBaseline(migratedBaseline, importedUtc);
             learnedProfileImported = true;
-        }
-        else if (_configStore is not null
-                 && doc.AppSettings is not null
-                 && doc.AppSettings.TryGetValue(SleepControlConfigStore.HeuristicBaselineKey, out var legacyBaselineJson)
-                 && !string.IsNullOrWhiteSpace(legacyBaselineJson))
-        {
-            try
-            {
-                var legacyBaseline = JsonSerializer.Deserialize<HeuristicBaselineState>(legacyBaselineJson, JsonOptions);
-                if (legacyBaseline?.Signals is not null)
-                {
-                    var migrated = LearnedProfileMigrator.MigrateToCurrent(legacyBaseline, importedUtc);
-                    _configStore.SaveHeuristicBaseline(migrated, importedUtc);
-                    learnedProfileImported = true;
-                }
-            }
-            catch
-            {
-                // Ignore malformed legacy baseline blobs so the rest of the state import still succeeds
-            }
         }
 
         return new StateImportResult(

@@ -171,25 +171,36 @@ public sealed class KeepAwakeRuleEvaluator
                 : rawTarget;
 
             var isConfigured = !string.IsNullOrWhiteSpace(normalizedTarget);
-            var isRunning = isConfigured && telemetry.RunningProcessNames.Any(p =>
+            var snapshotAvailable = telemetry.RunningProcessNames.Count > 0;
+            var isRunning = isConfigured && snapshotAvailable && telemetry.RunningProcessNames.Any(p =>
             {
                 var norm = p.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? p[..^4] : p;
                 return string.Equals(norm, normalizedTarget, StringComparison.OrdinalIgnoreCase);
             });
 
-            var satisfied = isConfigured && !isRunning;
+            var satisfied = isConfigured && snapshotAvailable && !isRunning;
             details.Add(new RuleEvaluationDetail(
                 RuleName: "Process",
                 IsEnabled: true,
                 IsSatisfied: satisfied,
-                CurrentReadingText: !isConfigured ? "No process selected" : isRunning ? $"{rawTarget} running" : $"{rawTarget} exited",
+                CurrentReadingText: !isConfigured
+                    ? "No process selected"
+                    : !snapshotAvailable
+                        ? "Process list unavailable"
+                        : isRunning ? $"{rawTarget} running" : $"{rawTarget} exited",
                 ThresholdText: isConfigured ? $"Release when {rawTarget} exits" : "Select a process",
-                SustainProgressText: satisfied ? "Exited" : isConfigured ? "Watching" : "Unconfigured",
+                SustainProgressText: satisfied
+                    ? "Exited"
+                    : !isConfigured
+                        ? "Unconfigured"
+                        : !snapshotAvailable ? "Waiting" : "Watching",
                 HoldingReasonText: !isConfigured
                     ? "Process rule is enabled, but no target process is selected"
-                    : isRunning
-                        ? $"Process {rawTarget} is still running"
-                        : $"Process {rawTarget} exited"));
+                    : !snapshotAvailable
+                        ? $"Waiting for running process list before checking {rawTarget}"
+                        : isRunning
+                            ? $"Process {rawTarget} is still running"
+                            : $"Process {rawTarget} exited"));
         }
 
         // 5. Battery rule (desktop-safe: never satisfies on AC or desktop without battery)

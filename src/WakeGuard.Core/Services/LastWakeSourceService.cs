@@ -35,36 +35,142 @@ public static class LastWakeParser
         string? type = null;
         string? wakeSourceCount = null;
         string? reason = null;
+        var countValues = new List<string>();
+        var sectionIndexCount = 0;
+        var inSourceSection = false;
+        var sourceFields = new List<(string Label, string Value)>();
 
         foreach (var line in lines)
         {
             if (line.StartsWith("Wake Source Count", StringComparison.OrdinalIgnoreCase))
             {
                 wakeSourceCount = ExtractColonValue(line);
+                if (wakeSourceCount is not null)
+                {
+                    countValues.Add(wakeSourceCount);
+                }
+                continue;
             }
-            else if (line.StartsWith("Type:", StringComparison.OrdinalIgnoreCase))
+
+            if (line.StartsWith("Type:", StringComparison.OrdinalIgnoreCase))
             {
+                inSourceSection = true;
                 type = ExtractColonValue(line);
+                if (type is not null) sourceFields.Add(("Type", type));
+                continue;
             }
-            else if (line.StartsWith("Friendly Name:", StringComparison.OrdinalIgnoreCase))
+
+            if (line.StartsWith("Friendly Name:", StringComparison.OrdinalIgnoreCase))
             {
+                inSourceSection = true;
                 friendlyName = ExtractColonValue(line);
+                if (friendlyName is not null) sourceFields.Add(("Friendly Name", friendlyName));
+                continue;
             }
-            else if (line.StartsWith("Description:", StringComparison.OrdinalIgnoreCase))
+
+            if (line.StartsWith("Description:", StringComparison.OrdinalIgnoreCase))
             {
+                inSourceSection = true;
                 description = ExtractColonValue(line);
+                if (description is not null) sourceFields.Add(("Description", description));
+                continue;
             }
-            else if (line.StartsWith("Owner Supplied Reason:", StringComparison.OrdinalIgnoreCase)
-                     || line.StartsWith("Reason:", StringComparison.OrdinalIgnoreCase))
+
+            if (line.StartsWith("Owner Supplied Reason:", StringComparison.OrdinalIgnoreCase)
+                || line.StartsWith("Reason:", StringComparison.OrdinalIgnoreCase))
             {
+                inSourceSection = true;
                 // Wake timers: names the scheduled task that set the timer
-                reason = line[(line.IndexOf(':') + 1)..].Trim();
+                reason = ExtractKeyValueAfterColon(line);
+                if (reason is not null) sourceFields.Add(("Reason", reason));
+                continue;
+            }
+
+            if (line.EndsWith("[0]", StringComparison.Ordinal))
+            {
+                sectionIndexCount++;
+                if (sectionIndexCount >= 2)
+                {
+                    inSourceSection = true;
+                }
+                continue;
+            }
+
+            var colonIdx = line.IndexOfAny([':', '：']);
+            if (colonIdx > 0 && colonIdx + 1 < line.Length)
+            {
+                var label = line[..colonIdx].Trim();
+                var value = line[(colonIdx + 1)..].Trim();
+                if (value.Length == 0)
+                {
+                    continue;
+                }
+
+                // Skip Windows drive/registry prefixes that happen to contain ':' on non-KV lines.
+                if (label.Length == 1 && char.IsLetter(label[0]))
+                {
+                    continue;
+                }
+
+                if (inSourceSection || sectionIndexCount >= 1)
+                {
+                    inSourceSection = true;
+                    sourceFields.Add((label, value));
+                    if (reason is null && value.Contains(@"NT TASK\", StringComparison.OrdinalIgnoreCase))
+                    {
+                        reason = value;
+                    }
+                    else if (type is null && IsLocalizedTypeLabel(label))
+                    {
+                        type = value;
+                    }
+                    else if (friendlyName is null && IsLocalizedFriendlyNameLabel(label))
+                    {
+                        friendlyName = value;
+                    }
+                    else if (description is null && IsLocalizedDescriptionLabel(label))
+                    {
+                        description = value;
+                    }
+                    else if (reason is null && IsLocalizedReasonLabel(label))
+                    {
+                        reason = value;
+                    }
+                }
+                continue;
+            }
+
+            if (!inSourceSection && sectionIndexCount < 2)
+            {
+                var dashVal = ExtractDashCountValue(line);
+                if (dashVal is not null)
+                {
+                    countValues.Add(dashVal);
+                }
             }
         }
 
-        if (wakeSourceCount == "0" && friendlyName is null && type is null)
+        var allCountsZero = (wakeSourceCount == "0")
+            || (sectionIndexCount == 0 && countValues.Count > 0 && countValues.All(v => v == "0"));
+        if (allCountsZero && friendlyName is null && description is null && type is null && sourceFields.Count == 0)
         {
             return new LastWakeInfo(null, "None recorded", "Wake History Count - 0 / Wake Source Count - 0", "powercfg");
+        }
+
+        // Locale-independent positional fallback when localized labels weren't recognized by name.
+        if (friendlyName is null && description is null && sourceFields.Count > 0)
+        {
+            type ??= sourceFields[0].Value;
+            foreach (var (_, value) in sourceFields.Skip(1))
+            {
+                if (IsPathOrProcessToken(value) || value.Contains(@"NT TASK\", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                friendlyName = value;
+                break;
+            }
         }
 
         var source = friendlyName ?? description ?? type ?? "Unknown";
@@ -74,7 +180,7 @@ public static class LastWakeParser
 
     private static string? ExtractColonValue(string line)
     {
-        var idx = line.IndexOfAny([':', '-']);
+        var idx = line.IndexOfAny([':', '：', '-']);
         if (idx < 0 || idx + 1 >= line.Length)
         {
             return null;
@@ -82,6 +188,86 @@ public static class LastWakeParser
         var val = line[(idx + 1)..].Trim();
         return val.Length == 0 ? null : val;
     }
+
+    private static string? ExtractKeyValueAfterColon(string line)
+    {
+        var idx = line.IndexOfAny([':', '：']);
+        if (idx < 0 || idx + 1 >= line.Length)
+        {
+            return null;
+        }
+        var val = line[(idx + 1)..].Trim();
+        return val.Length == 0 ? null : val;
+    }
+
+    private static string? ExtractDashCountValue(string line)
+    {
+        var idx = line.LastIndexOf('-');
+        if (idx < 0 || idx + 1 >= line.Length)
+        {
+            return null;
+        }
+        var val = line[(idx + 1)..].Trim();
+        return val.Length > 0 && val.All(char.IsAsciiDigit) ? val : null;
+    }
+
+    private static bool IsPathOrProcessToken(string value) =>
+        value.StartsWith("[", StringComparison.Ordinal)
+        || value.StartsWith(@"PCI\", StringComparison.OrdinalIgnoreCase)
+        || value.StartsWith(@"USB\", StringComparison.OrdinalIgnoreCase)
+        || value.StartsWith(@"HID\", StringComparison.OrdinalIgnoreCase)
+        || value.StartsWith(@"ACPI\", StringComparison.OrdinalIgnoreCase)
+        || value.StartsWith(@"SWD\", StringComparison.OrdinalIgnoreCase)
+        || value.StartsWith(@"BTH", StringComparison.OrdinalIgnoreCase)
+        || value.StartsWith(@"\Device\", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsLocalizedTypeLabel(string label) =>
+        label.Equals("Typ", StringComparison.OrdinalIgnoreCase)
+        || label.Equals("Tipo", StringComparison.OrdinalIgnoreCase)
+        || label.Equals("Type", StringComparison.OrdinalIgnoreCase)
+        || label.Equals("Тип", StringComparison.OrdinalIgnoreCase)
+        || label.Equals("種類", StringComparison.OrdinalIgnoreCase)
+        || label.Equals("类型", StringComparison.OrdinalIgnoreCase)
+        || label.Equals("類型", StringComparison.OrdinalIgnoreCase)
+        || label.Equals("유형", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsLocalizedFriendlyNameLabel(string label) =>
+        label.Equals("Anzeigename", StringComparison.OrdinalIgnoreCase)
+        || label.Equals("Nom convivial", StringComparison.OrdinalIgnoreCase)
+        || label.Equals("Nombre descriptivo", StringComparison.OrdinalIgnoreCase)
+        || label.Equals("Nome descrittivo", StringComparison.OrdinalIgnoreCase)
+        || label.Equals("Nome amigável", StringComparison.OrdinalIgnoreCase)
+        || label.Equals("Понятное имя", StringComparison.OrdinalIgnoreCase)
+        || label.Equals("フレンドリ名", StringComparison.OrdinalIgnoreCase)
+        || label.Equals("友好名称", StringComparison.OrdinalIgnoreCase)
+        || label.Equals("易記名稱", StringComparison.OrdinalIgnoreCase)
+        || label.Equals("이름", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsLocalizedDescriptionLabel(string label) =>
+        label.Equals("Beschreibung", StringComparison.OrdinalIgnoreCase)
+        || label.Equals("Description", StringComparison.OrdinalIgnoreCase)
+        || label.Equals("Descripción", StringComparison.OrdinalIgnoreCase)
+        || label.Equals("Descrizione", StringComparison.OrdinalIgnoreCase)
+        || label.Equals("Descrição", StringComparison.OrdinalIgnoreCase)
+        || label.Equals("Beschrijving", StringComparison.OrdinalIgnoreCase)
+        || label.Equals("Opis", StringComparison.OrdinalIgnoreCase)
+        || label.Equals("Описание", StringComparison.OrdinalIgnoreCase)
+        || label.Equals("説明", StringComparison.OrdinalIgnoreCase)
+        || label.Equals("说明", StringComparison.OrdinalIgnoreCase)
+        || label.Equals("說明", StringComparison.OrdinalIgnoreCase)
+        || label.Equals("설명", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsLocalizedReasonLabel(string label) =>
+        label.Contains("Grund", StringComparison.OrdinalIgnoreCase)
+        || label.Contains("Raison", StringComparison.OrdinalIgnoreCase)
+        || label.Contains("Motivo", StringComparison.OrdinalIgnoreCase)
+        || label.Contains("Razón", StringComparison.OrdinalIgnoreCase)
+        || label.Contains("Reden", StringComparison.OrdinalIgnoreCase)
+        || label.Contains("Powód", StringComparison.OrdinalIgnoreCase)
+        || label.Contains("Причина", StringComparison.OrdinalIgnoreCase)
+        || label.Contains("理由", StringComparison.OrdinalIgnoreCase)
+        || label.Contains("原因", StringComparison.OrdinalIgnoreCase)
+        || label.Contains("이유", StringComparison.OrdinalIgnoreCase);
 }
 
 /// <summary>

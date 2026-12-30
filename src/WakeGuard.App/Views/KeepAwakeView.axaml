@@ -289,7 +289,15 @@
                                 VerticalAlignment="Center" />
                             <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
                                 <CalendarDatePicker SelectedDate="{Binding TargetDate}" />
-                                <TextBox Width="96" Text="{Binding TargetTimeText}" ToolTip.Tip="Local time (e.g. 10:30 PM or 22:30)." />
+                                <TextBox
+                                    x:Name="TargetTimeBox"
+                                    Width="96"
+                                    Text="{Binding TargetTimeText, UpdateSourceTrigger=LostFocus}"
+                                    ToolTip.Tip="Local time (e.g. 10:30 PM or 22:30). Press Enter or click outside to apply.">
+                                    <TextBox.KeyBindings>
+                                        <KeyBinding Gesture="Enter" Command="{Binding CommitTargetTimeCommand}" CommandParameter="{Binding #TargetTimeBox.Text}" />
+                                    </TextBox.KeyBindings>
+                                </TextBox>
                             </StackPanel>
                         </Grid>
                     </StackPanel>
@@ -399,13 +407,18 @@
 
                         <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
                             <AutoCompleteBox
+                                x:Name="TargetProcessAutoCompleteBox"
                                 Grid.Column="0"
                                 HorizontalAlignment="Stretch"
                                 ItemsSource="{Binding ProcessNames}"
-                                Text="{Binding TargetProcessName}"
+                                Text="{Binding TargetProcessName, UpdateSourceTrigger=LostFocus}"
                                 FilterMode="ContainsOrdinal"
                                 PlaceholderText="e.g. setup.exe"
-                                ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.ProcessRuleTooltip}" />
+                                ToolTip.Tip="{x:Static svc:PlainEnglishTooltips.ProcessRuleTooltip}">
+                                <AutoCompleteBox.KeyBindings>
+                                    <KeyBinding Gesture="Enter" Command="{Binding CommitTargetProcessCommand}" CommandParameter="{Binding #TargetProcessAutoCompleteBox.Text}" />
+                                </AutoCompleteBox.KeyBindings>
+                            </AutoCompleteBox>
                             <Button
                                 Grid.Column="1"
                                 Theme="{StaticResource GhostButton}"

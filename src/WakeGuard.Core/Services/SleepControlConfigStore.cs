@@ -170,19 +170,12 @@ public sealed class SleepControlConfigStore
     {
         if (_userProfileStore is not null)
         {
-            try
+            // Let transient IOException propagate so callers distinguish a locked profile from an absent one
+            // and never overwrite the user's learned profile with cold-start defaults.
+            var perUser = _userProfileStore.Load();
+            if (perUser is not null)
             {
-                var perUser = _userProfileStore.Load();
-                if (perUser is not null)
-                {
-                    return perUser;
-                }
-            }
-            catch (IOException ex)
-            {
-                // Do not fall through to a stale legacy SQLite blob when the per-SID profile is transiently locked.
-                System.Diagnostics.Debug.WriteLine($"LoadHeuristicBaseline skipped due to I/O lock: {ex.Message}");
-                return null;
+                return perUser;
             }
         }
 

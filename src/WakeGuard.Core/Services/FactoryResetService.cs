@@ -79,7 +79,8 @@ public sealed class FactoryResetService
         // 5. Wipe SQLite tables cleanly in a single transaction.
         _store.ResetAllData();
 
-        // 6. Re-initialize coordinator to fresh just-installed defaults + hardware cold-start priors.
+        // 6. Re-initialize coordinator to fresh just-installed defaults + hardware cold-start priors
+        //    (also clears pending settings-change and heuristic-history queues).
         await _coordinator.ResetToFactoryDefaultsAsync(now).ConfigureAwait(false);
 
         return new FactoryResetResult(tempReverted, osReverted, osErrors, profilesDeleted, logsDeleted, errors);

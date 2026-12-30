@@ -31,6 +31,12 @@ public sealed class HeuristicHistoryRecorder
         set => _keepLiveEdgeCurrent = value;
     }
 
+    public void ClearPending()
+    {
+        _pending = null;
+        _lastFlushUtc = DateTimeOffset.MinValue;
+    }
+
     public void Observe(HeuristicEvaluationResult eval, bool isHolding, DateTimeOffset nowUtc)
     {
         var minute = new DateTimeOffset(nowUtc.UtcTicks - nowUtc.UtcTicks % TimeSpan.TicksPerMinute, TimeSpan.Zero);

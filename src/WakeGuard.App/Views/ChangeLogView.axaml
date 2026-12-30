@@ -9,17 +9,17 @@
     x:CompileBindings="True"
     x:DataType="vm:SettingsViewModel"
     Classes="window-surface">
-    <Grid Margin="22,18,22,22" ColumnDefinitions="*,Auto" ColumnSpacing="14">
-        <Grid Grid.Column="0" RowDefinitions="Auto,*">
-            <Grid Grid.Row="0" Margin="0,0,0,10" ColumnDefinitions="*,Auto" ColumnSpacing="12">
-                <StackPanel Grid.Column="0" Spacing="2">
+    <Grid Margin="22,18,22,22" RowDefinitions="Auto,*" ColumnDefinitions="*,Auto" ColumnSpacing="14">
+        <Grid Grid.Row="0" Grid.Column="0" Grid.ColumnSpan="2" Margin="0,0,0,10" RowDefinitions="Auto,Auto" RowSpacing="8">
+                <StackPanel Grid.Row="0" Spacing="2">
                     <TextBlock Classes="page-title" Text="Change Log" />
                     <TextBlock
                         Classes="card-subtitle"
+                        TextWrapping="Wrap"
                         Text="Every change WakeGuard made to Windows, newest first. Revert All undoes them in reverse order." />
                 </StackPanel>
 
-                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                <StackPanel Grid.Row="1" Orientation="Horizontal" Spacing="6" HorizontalAlignment="Right" VerticalAlignment="Center">
                     <Button
                         Content="Revert All Managed Changes"
                         Theme="{StaticResource SecondaryButton}"
@@ -40,7 +40,7 @@
             </Grid>
 
             <!-- Audit Change Log -->
-            <Border Grid.Row="1" Classes="table-shell">
+            <Border Grid.Row="1" Grid.Column="0" Classes="table-shell">
                 <controls:TableViewport
                     x:Name="ChangeLogHorizontalScrollViewer"
                     MinTableWidth="740">
@@ -182,10 +182,10 @@
                     </Grid>
                 </controls:TableViewport>
             </Border>
-        </Grid>
 
         <!-- Collapsible Technical Details Drawer (Default Closed) -->
         <controls:TechnicalDetailsDrawer
+            Grid.Row="1"
             Grid.Column="1"
             Title="Change Log Details"
             DetailsText="{Binding SelectedTechnicalDetails}"

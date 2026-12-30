@@ -24,14 +24,31 @@ internal static class TemporaryMitigationCleanup
             var db = new WakeGuardDatabase();
             db.Initialize();
             var configStore = new SleepControlConfigStore(new WakeGuardStore(db));
-            var state = configStore.LoadHeuristicMitigations();
             var controller = new WindowsSystemMitigationController(new ProcessRunner());
+            return Run(configStore, controller, DateTimeOffset.UtcNow);
+        }
+        catch (Exception ex)
+        {
+            CrashLogger.LogException("TemporaryMitigationCleanup.Run", ex);
+            return 1;
+        }
+    }
 
-            var failures = 0;
-            for (var i = state.ActiveMitigations.Count - 1; i >= 0; i--)
+    internal static int Run(
+        SleepControlConfigStore configStore,
+        ISystemMitigationController controller,
+        DateTimeOffset nowUtc)
+    {
+        var state = configStore.LoadHeuristicMitigations();
+
+        var failures = 0;
+        for (var i = state.ActiveMitigations.Count - 1; i >= 0; i--)
+        {
+            var m = state.ActiveMitigations[i];
+            PowerCommandResult? res;
+            try
             {
-                var m = state.ActiveMitigations[i];
-                PowerCommandResult? res = m.Kind switch
+                res = m.Kind switch
                 {
                     MitigationKind.TemporaryRequestOverride => controller
                         .RemoveTemporaryRequestOverrideAsync(m.CallerType, m.RawTargetName, m.PreviousOverrideFlags ?? PowerRequestTypeFlags.None)
@@ -44,23 +61,24 @@ internal static class TemporaryMitigationCleanup
                         .GetAwaiter().GetResult(),
                     _ => null
                 };
-
-                if (res is { Succeeded: false })
-                {
-                    failures++;
-                    continue;
-                }
-
-                state.ActiveMitigations.RemoveAt(i);
+            }
+            catch (Exception ex)
+            {
+                failures++;
+                CrashLogger.LogException($"TemporaryMitigationCleanup.Run({m.Kind}:{m.RawTargetName})", ex);
+                continue;
             }
 
-            configStore.SaveHeuristicMitigations(state, DateTimeOffset.UtcNow);
-            return failures == 0 ? 0 : 1;
+            if (res is { Succeeded: false })
+            {
+                failures++;
+                continue;
+            }
+
+            state.ActiveMitigations.RemoveAt(i);
         }
-        catch (Exception ex)
-        {
-            CrashLogger.LogException("TemporaryMitigationCleanup.Run", ex);
-            return 1;
-        }
+
+        configStore.SaveHeuristicMitigations(state, nowUtc);
+        return failures == 0 ? 0 : 1;
     }
 }
