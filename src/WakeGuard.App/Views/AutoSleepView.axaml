@@ -316,7 +316,7 @@
 
                         <Border Classes="divider" />
 
-                        <StackPanel Spacing="3" Background="Transparent" ToolTip.Tip="Live WASAPI audio sessions, fullscreen video/apps, and external Windows power requests currently pausing idle timers.">
+                        <StackPanel Spacing="3" Background="Transparent" ToolTip.Tip="Active Windows audio playback, fullscreen apps or video, and external wake requests currently pausing idle timers.">
                             <TextBlock
                                 Text="MEDIA / FULLSCREEN"
                                 FontSize="10.5"

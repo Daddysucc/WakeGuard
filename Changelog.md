@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.3.2
+
+A major reliability, safety, and cross-PC portability release building on `1.3.1`, adding ghost-wake HID protection, clearer learned-trust cues, and fixes from a whole-program audit pass.
+
+### Learned Trust & Ghost-Wake Safety
+- **Normalized learned `Trust` column & plain-English activity cues:** Heuristic signal rows now display a normalized `Trust` value alongside plain-English live activity scaling explanations so it is clear how learned feedback is influencing sleep decisions.
+- **HID/USB ghost-wake protection & 24-hour burst window:** Protected keyboards, mice, and other HID/USB input devices—plus the last remaining non-network wake device—from being automatically disarmed during ghost-wake mitigation, and moved burst tracking to a 24-hour window.
+
+### Cross-PC & Non-English Windows Portability
+- **Locale-independent overrides & PnP wake protection:** Added locale-independent Registry reading for wake-request overrides (falling back safely or failing closed when localized `powercfg` output is unrecognized), PnP class-GUID checks for localized HID/USB wake protection, Wake-on-LAN lock hardening, and broader non-English parsing in `powercfg /lastwake` and wake-timer scheduled task detection.
+
+### Whole-Program Reliability, Telemetry & UI Hardening
+- **Data-loss & storage protection:** Prevented transient `IOException` locks on `learned-profile.json` from overwriting the learned profile or legacy SQLite blob; moved `PRAGMA busy_timeout=5000` ahead of `PRAGMA journal_mode=WAL`; made backup imports run in a single SQLite transaction while stripping foreign active OS mitigations and corrupt legacy blobs; and cleared pending history/change-log queues and sleep-outcome snapshots on resets.
+- **Shutdown, countdown & OS-revert safety:** Split `WM_QUERYENDSESSION` from confirmed `WM_ENDSESSION` so cancelled shutdowns or Restart Manager probes no longer exit WakeGuard; closed/cancelled open countdown and toast windows before service teardown; restored Auto-Sleep power plans on exit; prevented duplicate/post-dispose/mode-switch countdown races; added per-item exception resilience across temporary mitigation cleanup, startup reconcile, `Revert All` (including multi-instance drivers), and `shutdown.exe` actions; and enforced `_stateLock`/`_learnedGate` snapshotting on UI reads and copy-on-write settings updates.
+- **Telemetry & heuristic guards:** Fixed `DISPLAYCONFIG_PATH_INFO` `targetAvailable` offset (`60` instead of `64`); stopped 1 Hz resource polling storms on closed-lid laptops during thermal PDH backoff; cleared stale split network rates and resource timestamps on zero/resume paths; sanitized non-finite GPU PDH and audio peak values; preserved last-known-good process snapshots on transient errors (holding Keep Awake Process-Exit rules when empty); and tightened forward clock-jump / post-suspend gap resets.
+- **UI polish & `780×640` layout fixes:** Committed Keep Awake target process and time fields on `LostFocus`/`Enter` (with 12-hour locale roll-forward), widened the *Blockers & Overrides* status column so `D`/`S` badges never clip, promoted *Power Settings* and *Change Log* headers above `Technical Details` (with wrapping subtitle and right-aligned buttons), bounded the Dashboard plan chip at `780×640`, and replaced remaining raw jargon/CLI flags outside *Technical Details* with plain-English wording.
+
 ## 1.3.1
 
 A focused maintenance and safety release hardening the **Heuristic Auto-Sleep** engine, enforcing mandatory cancelable warnings for destructive power actions, and adding opt-in AC power support for **Adaptive Hibernate**.

@@ -273,7 +273,7 @@ public sealed partial class KeepAwakeViewModel : ObservableObject
     public bool IsHibernateAvailable => _sleepControl.IsHibernateAvailable;
     public string HibernateQuickActionTooltip => IsHibernateAvailable
         ? "Release Keep Awake holds and hibernate the PC after a cancelable countdown."
-        : "Hibernate is unavailable on this PC (disabled via powercfg -h off or unsupported by firmware).";
+        : "Hibernate is unavailable on this PC because Windows Hibernate is disabled or unsupported by this hardware.";
 
     public static DateTimeOffset RollForwardTargetIfPast(DateTimeOffset targetLocal, DateTimeOffset nowLocal)
     {
