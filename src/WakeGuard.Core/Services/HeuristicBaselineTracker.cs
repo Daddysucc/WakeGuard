@@ -927,6 +927,7 @@ public sealed class HeuristicBaselineState
                 if (bwp.SilentGapCounts is not null) HourlyUsageProfile.SanitizeNonNegative(bwp.SilentGapCounts);
             }
         }
+        HeuristicBaselineTracker.SortAndTrimLearnedAdjustments(LearnedAdjustments);
         UndoneAdjustments ??= [];
         UndoneAdjustments.RemoveAll(u => u is null || string.IsNullOrWhiteSpace(u.Key));
         foreach (var u in UndoneAdjustments)
@@ -964,11 +965,8 @@ public sealed class HeuristicBaselineState
             {
                 RecentLearningChanges.Add(HeuristicBaselineTracker.BuildLearningChangeEvent(adj));
             }
-            if (RecentLearningChanges.Count > HeuristicBaselineTracker.MaxLearningChangeEvents)
-            {
-                RecentLearningChanges.RemoveRange(0, RecentLearningChanges.Count - HeuristicBaselineTracker.MaxLearningChangeEvents);
-            }
         }
+        HeuristicBaselineTracker.SortAndTrimRecentLearningChanges(RecentLearningChanges);
         RecentDailyOutcomes ??= [];
         RecentDailyOutcomes.RemoveAll(b => b is null || string.IsNullOrWhiteSpace(b.DayKey));
         foreach (var outcome in RecentDailyOutcomes)
@@ -5043,24 +5041,55 @@ public sealed partial class HeuristicBaselineTracker
     // Guards the lesson list and plain-English change feed, which the UI reads while the sleep loop adds to them
     private readonly object _learnedGate = new();
 
+    internal static void SortAndTrimLearnedAdjustments(List<LearnedAdjustment> list)
+    {
+        if (list.Count > 1)
+        {
+            var sorted = list
+                .Select((item, idx) => (item, idx))
+                .OrderBy(t => t.item.AtUtc)
+                .ThenBy(t => t.idx)
+                .Select(t => t.item)
+                .ToList();
+            list.Clear();
+            list.AddRange(sorted);
+        }
+        if (list.Count > MaxLearnedAdjustments)
+        {
+            list.RemoveRange(0, list.Count - MaxLearnedAdjustments);
+        }
+    }
+
+    internal static void SortAndTrimRecentLearningChanges(List<LearningChangeEvent> list)
+    {
+        if (list.Count > 1)
+        {
+            var sorted = list
+                .Select((item, idx) => (item, idx))
+                .OrderBy(t => t.item.AtUtc)
+                .ThenBy(t => t.idx)
+                .Select(t => t.item)
+                .ToList();
+            list.Clear();
+            list.AddRange(sorted);
+        }
+        if (list.Count > MaxLearningChangeEvents)
+        {
+            list.RemoveRange(0, list.Count - MaxLearningChangeEvents);
+        }
+    }
+
     private void NoteLearned(LearnedAdjustment adjustment)
     {
         lock (_learnedGate)
         {
             _state.LearnedAdjustments ??= [];
-            var list = _state.LearnedAdjustments;
-            list.Add(adjustment);
-            if (list.Count > MaxLearnedAdjustments)
-            {
-                list.RemoveRange(0, list.Count - MaxLearnedAdjustments);
-            }
+            _state.LearnedAdjustments.Add(adjustment);
+            SortAndTrimLearnedAdjustments(_state.LearnedAdjustments);
 
             _state.RecentLearningChanges ??= [];
             _state.RecentLearningChanges.Add(BuildLearningChangeEvent(adjustment));
-            if (_state.RecentLearningChanges.Count > MaxLearningChangeEvents)
-            {
-                _state.RecentLearningChanges.RemoveRange(0, _state.RecentLearningChanges.Count - MaxLearningChangeEvents);
-            }
+            SortAndTrimRecentLearningChanges(_state.RecentLearningChanges);
         }
     }
 
@@ -5080,10 +5109,7 @@ public sealed partial class HeuristicBaselineTracker
                 Title = title.Trim(),
                 PlainReason = plainReason.Trim()
             });
-            if (_state.RecentLearningChanges.Count > MaxLearningChangeEvents)
-            {
-                _state.RecentLearningChanges.RemoveRange(0, _state.RecentLearningChanges.Count - MaxLearningChangeEvents);
-            }
+            SortAndTrimRecentLearningChanges(_state.RecentLearningChanges);
         }
     }
 
@@ -5093,7 +5119,12 @@ public sealed partial class HeuristicBaselineTracker
         lock (_learnedGate)
         {
             var list = _state.RecentLearningChanges ?? [];
-            return Enumerable.Reverse(list).ToList();
+            return list
+                .Select((item, idx) => (item, idx))
+                .OrderByDescending(t => t.item.AtUtc)
+                .ThenByDescending(t => t.idx)
+                .Select(t => t.item)
+                .ToList();
         }
     }
 
@@ -5166,7 +5197,12 @@ public sealed partial class HeuristicBaselineTracker
         lock (_learnedGate)
         {
             var list = _state.LearnedAdjustments ?? [];
-            return Enumerable.Reverse(list).ToList();
+            return list
+                .Select((item, idx) => (item, idx))
+                .OrderByDescending(t => t.item.AtUtc)
+                .ThenByDescending(t => t.idx)
+                .Select(t => t.item)
+                .ToList();
         }
     }
 
@@ -5495,7 +5531,7 @@ public sealed partial class HeuristicBaselineTracker
                         "Ignored app",
                         subject,
                         $"Stopped recognizing {subject} as {nonGame} automatically.",
-                        rec.LastSeenUtc == default ? DateTimeOffset.UtcNow : rec.LastSeenUtc));
+                        rec.LastSeenUtc == default ? DateTimeOffset.MinValue : rec.LastSeenUtc));
                 }
             }
 
@@ -5524,10 +5560,13 @@ public sealed partial class HeuristicBaselineTracker
                     "Always Allowed",
                     subject,
                     $"Auto-ignore undone for {subject}; WakeGuard won't auto-ignore its power lock.",
-                    wp.LastUpdatedUtc == default ? DateTimeOffset.UtcNow : wp.LastUpdatedUtc));
+                    wp.LastUpdatedUtc == default ? DateTimeOffset.MinValue : wp.LastUpdatedUtc));
             }
 
-            return items;
+            return items
+                .OrderByDescending(i => i.LockedAtUtc)
+                .ThenBy(i => i.Subject, StringComparer.OrdinalIgnoreCase)
+                .ToList();
         }
     }
 
@@ -5845,16 +5884,7 @@ public sealed partial class HeuristicBaselineTracker
                         _state.LearnedAdjustments.Add(adj);
                     }
                 }
-                _state.LearnedAdjustments = _state.LearnedAdjustments
-                    .Select((item, idx) => (item, idx))
-                    .OrderBy(t => t.item.AtUtc)
-                    .ThenBy(t => t.idx)
-                    .Select(t => t.item)
-                    .ToList();
-                if (_state.LearnedAdjustments.Count > MaxLearnedAdjustments)
-                {
-                    _state.LearnedAdjustments.RemoveRange(0, _state.LearnedAdjustments.Count - MaxLearnedAdjustments);
-                }
+                SortAndTrimLearnedAdjustments(_state.LearnedAdjustments);
             }
 
             var eventsToRestore = snap.RemovedLearningChanges is { Count: > 0 }
@@ -5887,16 +5917,7 @@ public sealed partial class HeuristicBaselineTracker
                     }
                 }
 
-                _state.RecentLearningChanges = _state.RecentLearningChanges
-                    .Select((item, idx) => (item, idx))
-                    .OrderBy(t => t.item.AtUtc)
-                    .ThenBy(t => t.idx)
-                    .Select(t => t.item)
-                    .ToList();
-                if (_state.RecentLearningChanges.Count > MaxLearningChangeEvents)
-                {
-                    _state.RecentLearningChanges.RemoveRange(0, _state.RecentLearningChanges.Count - MaxLearningChangeEvents);
-                }
+                SortAndTrimRecentLearningChanges(_state.RecentLearningChanges);
             }
         }
     }

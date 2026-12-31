@@ -267,6 +267,7 @@ public sealed class HeuristicMitigationStoreState
     public List<GhostWakeIncident> GhostWakeIncidents { get; set; } = [];
     public List<TemporaryMitigationRecord> ActiveMitigations { get; set; } = [];
     public HashSet<string> AlwaysAllowedKeys { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public Dictionary<string, DateTimeOffset> AlwaysAllowedAddedUtc { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
     /// What Heuristic has learned about each wakelock over time (keyed by canonical caller key): how often it was

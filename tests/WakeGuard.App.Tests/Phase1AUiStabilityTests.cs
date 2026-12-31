@@ -1759,7 +1759,9 @@ public sealed class Phase1AUiStabilityTests(AvaloniaHeadlessFixture fx)
 
                 Assert.Equal(2, blockersVm.ActiveMitigations.Count);
                 Assert.Equal("Activity & Locks (2)", heurVm.ActivityTabLabel);
-                Assert.Contains("23h 58m", blockersVm.ActiveMitigations[0].RemainingText, StringComparison.Ordinal);
+                Assert.Equal("mit-undo-1", blockersVm.ActiveMitigations[0].MitigationId);
+                Assert.Equal("mit-allow-1", blockersVm.ActiveMitigations[1].MitigationId);
+                Assert.Contains("23h 58m", blockersVm.ActiveMitigations[1].RemainingText, StringComparison.Ordinal);
 
                 // BlockersView populated render, zero clipping, zero-jitter inline confirm, tab-switch disarm
                 var bView = new BlockersView { DataContext = blockersVm };
@@ -1786,9 +1788,9 @@ public sealed class Phase1AUiStabilityTests(AvaloniaHeadlessFixture fx)
                         $"BlockersActiveMitigationsCard button '{btn.Content}' clips at 780x640.");
                 }
 
-                var firstAllow = allowBtns[0];
-                var firstUndo = undoBtns[0];
-                var firstRecheck = recheckBtns[0];
+                var firstAllow = allowBtns[1];
+                var firstUndo = undoBtns[1];
+                var firstRecheck = recheckBtns[1];
                 var wAllow0 = firstAllow.Bounds.Width;
                 var wUndo0 = firstUndo.Bounds.Width;
                 var xAllow0 = firstAllow.TranslatePoint(default, bCard)?.X ?? 0;

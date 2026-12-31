@@ -562,7 +562,9 @@ public sealed partial class BlockersViewModel : ObservableObject
             });
         }
 
-        foreach (var log in _store.GetChangeLogForEntity(row.Id))
+        foreach (var log in _store.GetChangeLogForEntity(row.Id)
+                     .OrderByDescending(l => l.TimestampUtc)
+                     .ThenByDescending(l => l.Id))
         {
             var prev = string.IsNullOrWhiteSpace(log.PreviousValue) ? "none" : log.PreviousValue;
             var next = string.IsNullOrWhiteSpace(log.NewValue) ? "none" : log.NewValue;

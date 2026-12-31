@@ -395,13 +395,27 @@ public sealed partial class LearningChangeRowViewModel(LearningChangeEvent evt, 
 }
 
 /// <summary>One active suppression, undone adjustment, ignored game, or Always Allow pin in "Locked &amp; Ignored".</summary>
-public sealed class LockedOrIgnoredRowViewModel(LockedOrIgnoredItem item)
+public sealed class LockedOrIgnoredRowViewModel(LockedOrIgnoredItem item) : ObservableObject
 {
-    public string Key => item.Key;
-    public string CategoryLabel => item.CategoryLabel;
-    public string Subject => item.Subject;
-    public string PlainSummary => item.PlainSummary;
-    public string WhenText => DisplayFormatHelper.FormatLocalTimestamp(item.LockedAtUtc);
+    private LockedOrIgnoredItem _item = item;
+
+    public string Key => _item.Key;
+    public string CategoryLabel => _item.CategoryLabel;
+    public string Subject => _item.Subject;
+    public string PlainSummary => _item.PlainSummary;
+    public string WhenText => _item.LockedAtUtc == default || _item.LockedAtUtc == DateTimeOffset.MinValue
+        ? "Earlier"
+        : DisplayFormatHelper.FormatLocalTimestamp(_item.LockedAtUtc);
+
+    public void UpdateFrom(LockedOrIgnoredItem item)
+    {
+        if (_item == item)
+        {
+            return;
+        }
+        _item = item;
+        OnPropertyChanged(string.Empty);
+    }
 }
 
 public sealed class HeuristicMitigationRowViewModel : ObservableObject
@@ -1012,7 +1026,7 @@ public sealed partial class HeuristicViewModel : ObservableObject
             LockedOrIgnoredItems, _sleepControl.GetLockedOrIgnoredItems(),
             i => i.Key, r => r.Key,
             i => new LockedOrIgnoredRowViewModel(i),
-            (_, _) => { });
+            (r, i) => r.UpdateFrom(i));
         LockedOrIgnoredCount = LockedOrIgnoredItems.Count;
         HasLockedOrIgnored = LockedOrIgnoredCount > 0;
         HasNoLockedOrIgnored = !HasLockedOrIgnored;

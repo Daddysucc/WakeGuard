@@ -429,6 +429,9 @@ public sealed class SleepControlCoordinator : IDisposable
         {
             return _heuristicEvaluator.Mitigations.ActiveMitigations
                 .Where(m => m.State is MitigationState.Active or MitigationState.Probing)
+                .OrderByDescending(m => m.CreatedUtc)
+                .ThenByDescending(m => m.ExpiresUtc)
+                .ThenBy(m => m.MitigationId, StringComparer.OrdinalIgnoreCase)
                 .ToList();
         }
     }
@@ -912,7 +915,7 @@ public sealed class SleepControlCoordinator : IDisposable
             var appKey = HeuristicBaselineTracker.AppKey(exe);
             var at = _baselineTracker.State.LearnedAppKinds.TryGetValue(appKey, out var rec) && rec.LastSeenUtc != default
                 ? rec.LastSeenUtc
-                : _baselineTracker.State.LastSavedUtc != default ? _baselineTracker.State.LastSavedUtc : DateTimeOffset.UtcNow;
+                : _baselineTracker.State.LastSavedUtc != default ? _baselineTracker.State.LastSavedUtc : DateTimeOffset.MinValue;
             result.Add(new LockedOrIgnoredItem(
                 key,
                 LockedOverrideKind.IgnoredGame,
@@ -950,16 +953,24 @@ public sealed class SleepControlCoordinator : IDisposable
             {
                 continue;
             }
+            var pinnedAt = _heuristicEvaluator.Mitigations.AlwaysAllowedAddedUtc.TryGetValue(alwaysKey, out var storedPinnedAt)
+                           && storedPinnedAt != default
+                           && storedPinnedAt != DateTimeOffset.MinValue
+                ? storedPinnedAt
+                : DateTimeOffset.MinValue;
             result.Add(new LockedOrIgnoredItem(
                 HeuristicBaselineTracker.BuildAlwaysAllowKey(alwaysKey),
                 LockedOverrideKind.AlwaysAllowedCaller,
                 "Always Allowed",
                 friendly,
                 $"Power lock from {friendly} is pinned Always Allowed; Heuristic will never auto-ignore it.",
-                DateTimeOffset.UtcNow));
+                pinnedAt));
         }
 
-        return result.OrderByDescending(i => i.LockedAtUtc).ToList();
+        return result
+            .OrderByDescending(i => i.LockedAtUtc)
+            .ThenBy(i => i.Subject, StringComparer.OrdinalIgnoreCase)
+            .ToList();
     }
 
     /// <summary>Returns union of Always Allowed keys and callers whose wakelock auto-ignore was undone.</summary>
@@ -1306,6 +1317,7 @@ public sealed class SleepControlCoordinator : IDisposable
             lock (_stateLock)
             {
                 _heuristicEvaluator.Mitigations.AlwaysAllowedKeys.Clear();
+                _heuristicEvaluator.Mitigations.AlwaysAllowedAddedUtc.Clear();
                 _configStore.SaveHeuristicMitigations(_heuristicEvaluator.Mitigations, now);
             }
 
@@ -1389,6 +1401,7 @@ public sealed class SleepControlCoordinator : IDisposable
                 }
                 _heuristicEvaluator.Mitigations.GhostWakeIncidents.Clear();
                 _heuristicEvaluator.Mitigations.AlwaysAllowedKeys.Clear();
+                _heuristicEvaluator.Mitigations.AlwaysAllowedAddedUtc.Clear();
                 _heuristicEvaluator.Mitigations.WakelockHistory.Clear();
                 _heuristicEvaluator.Reset(now, clearPendingSleepOutcome: true);
                 _keepAwakeEvaluator.Reset(now, new KeepAwakeConfig());
@@ -1620,6 +1633,11 @@ public sealed class SleepControlCoordinator : IDisposable
                 {
                     _heuristicEvaluator.Mitigations.AlwaysAllowedKeys.Add(k);
                 }
+                _heuristicEvaluator.Mitigations.AlwaysAllowedAddedUtc.Clear();
+                foreach (var kv in reloadedMitigations.AlwaysAllowedAddedUtc)
+                {
+                    _heuristicEvaluator.Mitigations.AlwaysAllowedAddedUtc[kv.Key] = kv.Value;
+                }
                 _heuristicEvaluator.Mitigations.WakelockHistory.Clear();
                 foreach (var kv in reloadedMitigations.WakelockHistory)
                 {
@@ -1792,7 +1810,7 @@ public sealed class SleepControlCoordinator : IDisposable
                 var byId = _heuristicEvaluator.Mitigations.ActiveMitigations
                     .FirstOrDefault(m => string.Equals(m.MitigationId, mitigationIdOrKey, StringComparison.OrdinalIgnoreCase));
                 var targetKey = !string.IsNullOrWhiteSpace(byId?.CanonicalKey) ? byId!.CanonicalKey : mitigationIdOrKey;
-                removed = _heuristicEvaluator.MarkAlwaysAllowed(targetKey).ToList();
+                removed = _heuristicEvaluator.MarkAlwaysAllowed(targetKey, now).ToList();
             }
             foreach (var r in removed)
             {

@@ -912,7 +912,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             StringComparer.OrdinalIgnoreCase);
 
         ChangeLogEntries.Clear();
-        foreach (var e in entries)
+        foreach (var e in entries.OrderByDescending(e => e.TimestampUtc).ThenByDescending(e => e.Id))
         {
             var isRestored = false;
             if (e.SettingKey is not null && e.SettingKey.StartsWith("rev:", StringComparison.OrdinalIgnoreCase))

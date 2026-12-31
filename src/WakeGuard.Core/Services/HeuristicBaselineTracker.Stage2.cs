@@ -52,10 +52,15 @@ public sealed partial class HeuristicBaselineTracker
         return Math.Clamp(baseLambda + offset, minLambda, maxLambda);
     }
 
-    public void RecordSleepLambdaOutcome(DateTimeOffset sleepStartUtc, bool prematureOrCancelled, double regretWeight = 1.0)
+    public void RecordSleepLambdaOutcome(
+        DateTimeOffset sleepStartUtc,
+        bool prematureOrCancelled,
+        double regretWeight = 1.0,
+        DateTimeOffset? recordedAtUtc = null)
     {
+        var eventAtUtc = recordedAtUtc ?? sleepStartUtc;
         _state.EnsureRoutinesNormalized();
-        DecayLambdaOffsetsIfNeeded(sleepStartUtc);
+        DecayLambdaOffsetsIfNeeded(eventAtUtc);
         var dp = GetDaypartIndex(sleepStartUtc);
         var current = _state.AdaptiveLambdaOffsetByDaypart[dp];
         if (prematureOrCancelled)
@@ -70,7 +75,7 @@ public sealed partial class HeuristicBaselineTracker
                 lock (_learnedGate)
                 {
                     recentSleepNudge = _state.RecentLearningChanges is { Count: > 0 } changes
-                        && changes.Any(c => (sleepStartUtc - c.AtUtc).Duration() <= TimeSpan.FromSeconds(10)
+                        && changes.Any(c => (eventAtUtc - c.AtUtc).Duration() <= TimeSpan.FromSeconds(10)
                                             && c.CategoryLabel == "Wait time");
                 }
                 if (!recentSleepNudge)
@@ -86,7 +91,7 @@ public sealed partial class HeuristicBaselineTracker
                         "Wait time",
                         $"Added extra patience for {dpLabel} breaks",
                         $"You came back soon after a sleep or cancelled a countdown, so WakeGuard will wait slightly longer during {dpLabel} hours.",
-                        sleepStartUtc);
+                        eventAtUtc);
                 }
             }
         }
@@ -94,11 +99,11 @@ public sealed partial class HeuristicBaselineTracker
         {
             _state.AdaptiveLambdaOffsetByDaypart[dp] = Math.Clamp(current + 0.003, -0.10, 0.025);
         }
-        if (_state.LastLambdaUpdatedUtc == default || sleepStartUtc > _state.LastLambdaUpdatedUtc)
+        if (_state.LastLambdaUpdatedUtc == default || eventAtUtc > _state.LastLambdaUpdatedUtc)
         {
-            _state.LastLambdaUpdatedUtc = sleepStartUtc;
+            _state.LastLambdaUpdatedUtc = eventAtUtc;
         }
-        _state.LastSavedUtc = sleepStartUtc;
+        _state.LastSavedUtc = eventAtUtc;
     }
 
     private void DecayLambdaOffsetsIfNeeded(DateTimeOffset nowUtc)

@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.3.4
+
+A focused correctness release enforcing strict **most-recent-to-least-recent** timestamp ordering across every timestamped list in WakeGuard.
+
+### Newest-First Timestamp Ordering
+- **What Changed & Why → Recent & Learned Adjustments:** Kept `sleepStartUtc` strictly for selecting the daypart bucket while stamping `"Added extra patience for … breaks"` entries with the actual recording time (`nowUtc`). Explicitly sorted `GetRecentLearningChanges()` and `GetLearnedAdjustments()` by `AtUtc` descending (tie-breaking on insertion index descending) and kept the backing lists sorted ascending before cap-trimming across inserts, normalization, and restored snapshots so out-of-order timestamps never appear above newer entries or evict newer history.
+- **What Changed & Why → Locked & Ignored:** Persisted `AlwaysAllowedAddedUtc` per key for newly pinned items (cleared on remove/reset), sorted `GetLockedOrIgnoredItemsFromBaseline()` by `LockedAtUtc` descending, and updated `LockedOrIgnoredRowViewModel` in place via `CollectionSync` so displayed timestamps always match sort order. Legacy `Always Allowed` pins saved without a timestamp now stay at `DateTimeOffset.MinValue` and render `"Earlier"` at the bottom instead of jumping to the top with `UtcNow`.
+- **Active Temporary Mitigations:** Sorted active mitigations by `CreatedUtc` descending (then `ExpiresUtc` descending, then `MitigationId`) in both `SleepControlCoordinator.GetActiveTemporaryMitigations()` and all `HeuristicAutoSleepEvaluator` result paths covering **Heuristic → Activity & Locks** and **Blockers & Overrides**.
+- **Change Log & Override Change History:** Defensively sorted `ChangeLogEntries` and `SelectedChangeLog` by `TimestampUtc` descending then `Id` descending to handle backward clock shifts while keeping `Revert All` strictly on execution `Id` order.
+
 ## 1.3.3
 
 A focused usability and correctness release making **Restore** in **Heuristic → What Changed & Why → Locked & Ignored** truly reversible.

@@ -671,7 +671,7 @@ public sealed partial class HeuristicAutoSleepEvaluator
             {
                 CreditSignals(_signalsActiveAtSleep, cared: false, resumedUtc, _deferredAdaptationEvents);
             }
-            _tracker.RecordSleepLambdaOutcome(slept, prematureOrCancelled: false);
+            _tracker.RecordSleepLambdaOutcome(slept, prematureOrCancelled: false, recordedAtUtc: resumedUtc);
             foreach (var (mitKey, mitReq) in _mitigatedSystemCallersAtSleep)
             {
                 _tracker.RecordWakelockSilentOverrideClean(mitReq, mitKey, WakelockRequestScope.SystemSleep, resumedUtc);
@@ -893,12 +893,19 @@ public sealed partial class HeuristicAutoSleepEvaluator
         return rec;
     }
 
-    public IReadOnlyList<TemporaryMitigationRecord> MarkAlwaysAllowed(string canonicalKeyOrTarget)
+    public IReadOnlyList<TemporaryMitigationRecord> MarkAlwaysAllowed(string canonicalKeyOrTarget, DateTimeOffset? addedAtUtc = null)
     {
+        var ts = addedAtUtc ?? _lastTickUtc ?? DateTimeOffset.UtcNow;
         var key = canonicalKeyOrTarget.Trim();
         if (!string.IsNullOrWhiteSpace(key))
         {
             _mitigationState.AlwaysAllowedKeys.Add(key);
+            if (!_mitigationState.AlwaysAllowedAddedUtc.TryGetValue(key, out var existingTs)
+                || existingTs == default
+                || existingTs == DateTimeOffset.MinValue)
+            {
+                _mitigationState.AlwaysAllowedAddedUtc[key] = ts;
+            }
         }
 
         var removed = _mitigationState.ActiveMitigations
@@ -910,6 +917,12 @@ public sealed partial class HeuristicAutoSleepEvaluator
         {
             _mitigationState.ActiveMitigations.Remove(r);
             _mitigationState.AlwaysAllowedKeys.Add(r.CanonicalKey);
+            if (!_mitigationState.AlwaysAllowedAddedUtc.TryGetValue(r.CanonicalKey, out var existingTs)
+                || existingTs == default
+                || existingTs == DateTimeOffset.MinValue)
+            {
+                _mitigationState.AlwaysAllowedAddedUtc[r.CanonicalKey] = ts;
+            }
             ClearCallerTracking(r.CanonicalKey);
         }
 
@@ -919,13 +932,17 @@ public sealed partial class HeuristicAutoSleepEvaluator
     public bool RemoveAlwaysAllowedKey(string? canonicalKey, string? canonicalName)
     {
         var changed = false;
-        if (!string.IsNullOrWhiteSpace(canonicalKey) && _mitigationState.AlwaysAllowedKeys.Remove(canonicalKey.Trim()))
+        if (!string.IsNullOrWhiteSpace(canonicalKey))
         {
-            changed = true;
+            var trimmedKey = canonicalKey.Trim();
+            if (_mitigationState.AlwaysAllowedKeys.Remove(trimmedKey)) changed = true;
+            if (_mitigationState.AlwaysAllowedAddedUtc.Remove(trimmedKey)) changed = true;
         }
-        if (!string.IsNullOrWhiteSpace(canonicalName) && _mitigationState.AlwaysAllowedKeys.Remove(canonicalName.Trim()))
+        if (!string.IsNullOrWhiteSpace(canonicalName))
         {
-            changed = true;
+            var trimmedName = canonicalName.Trim();
+            if (_mitigationState.AlwaysAllowedKeys.Remove(trimmedName)) changed = true;
+            if (_mitigationState.AlwaysAllowedAddedUtc.Remove(trimmedName)) changed = true;
         }
         return changed;
     }
@@ -945,7 +962,7 @@ public sealed partial class HeuristicAutoSleepEvaluator
         _nonGameFullscreenQuietElapsed = TimeSpan.Zero;
         _silentCaptureQuietElapsed = TimeSpan.Zero;
         _tracker.RecordRoutineCancelOrDelay(nowUtc);
-        _tracker.RecordSleepLambdaOutcome(nowUtc, prematureOrCancelled: true, regretWeight: 0.75);
+        _tracker.RecordSleepLambdaOutcome(nowUtc, prematureOrCancelled: true, regretWeight: 0.75, recordedAtUtc: nowUtc);
         foreach (var (k, entry) in _mitigatedSystemCallersThisAbsence)
         {
             _tracker.RecordWakelockRegret(entry.Req, k, WakelockRequestScope.SystemSleep, 0.75, nowUtc);
@@ -1218,7 +1235,7 @@ public sealed partial class HeuristicAutoSleepEvaluator
                 AllowedExternalRequestNote: null,
                 Signals: [],
                 AdaptationEvents: adaptationEvents,
-                ActiveMitigations: _mitigationState.ActiveMitigations.ToList(),
+                ActiveMitigations: GetOrderedActiveMitigations(),
                 RecentGhostWakes: GetRecentGhostWakes(config, nowUtc),
                 PostWakeObservationNote: _lastPostWakeOutcomeNote,
                 MitigationEvents: mitigationEvents,
@@ -3265,7 +3282,7 @@ public sealed partial class HeuristicAutoSleepEvaluator
                 AllowedExternalRequestNote: allowedNote,
                 Signals: signalScores,
                 AdaptationEvents: adaptationEvents,
-                ActiveMitigations: _mitigationState.ActiveMitigations.ToList(),
+                ActiveMitigations: GetOrderedActiveMitigations(),
                 RecentGhostWakes: GetRecentGhostWakes(config, nowUtc),
                 PostWakeObservationNote: _lastPostWakeOutcomeNote,
                 MitigationEvents: mitigationEvents,
@@ -3689,7 +3706,7 @@ public sealed partial class HeuristicAutoSleepEvaluator
                 AllowedExternalRequestNote: allowedNote,
                 Signals: signalScores,
                 AdaptationEvents: adaptationEvents,
-                ActiveMitigations: _mitigationState.ActiveMitigations.ToList(),
+                ActiveMitigations: GetOrderedActiveMitigations(),
                 RecentGhostWakes: GetRecentGhostWakes(config, nowUtc),
                 PostWakeObservationNote: _lastPostWakeOutcomeNote,
                 MitigationEvents: mitigationEvents,
@@ -3760,7 +3777,7 @@ public sealed partial class HeuristicAutoSleepEvaluator
                     AllowedExternalRequestNote: allowedNote,
                     Signals: signalScores,
                     AdaptationEvents: adaptationEvents,
-                    ActiveMitigations: _mitigationState.ActiveMitigations.ToList(),
+                    ActiveMitigations: GetOrderedActiveMitigations(),
                     RecentGhostWakes: GetRecentGhostWakes(config, nowUtc),
                     PostWakeObservationNote: _lastPostWakeOutcomeNote,
                     MitigationEvents: mitigationEvents,
@@ -4377,7 +4394,7 @@ public sealed partial class HeuristicAutoSleepEvaluator
             AllowedExternalRequestNote: allowedNote,
             Signals: signalScores,
             AdaptationEvents: adaptationEvents,
-            ActiveMitigations: _mitigationState.ActiveMitigations.ToList(),
+            ActiveMitigations: GetOrderedActiveMitigations(),
             RecentGhostWakes: GetRecentGhostWakes(config, nowUtc),
             PostWakeObservationNote: _lastPostWakeOutcomeNote,
             MitigationEvents: mitigationEvents,
@@ -5227,7 +5244,7 @@ public sealed partial class HeuristicAutoSleepEvaluator
                     CreditApps(_appsBusyAtSleep, cared: false, nowUtc, adaptationEvents);
                     CreditSignals(_signalsActiveAtSleep, cared: false, nowUtc, adaptationEvents);
                 }
-                _tracker.RecordSleepLambdaOutcome(_prematureSleepAtUtc, prematureOrCancelled: false);
+                _tracker.RecordSleepLambdaOutcome(_prematureSleepAtUtc, prematureOrCancelled: false, recordedAtUtc: nowUtc);
                 foreach (var (k, req) in _mitigatedSystemCallersAtSleep)
                 {
                     _tracker.RecordWakelockSilentOverrideClean(req, k, WakelockRequestScope.SystemSleep, nowUtc);
@@ -5270,7 +5287,7 @@ public sealed partial class HeuristicAutoSleepEvaluator
                     var patienceAdded = PrematureSleepPatienceMinutes * regret;
                     _sessionExtraPatienceMinutes = Math.Min(MaxSessionPatienceMinutes, _sessionExtraPatienceMinutes + patienceAdded);
                     _tracker.RecordRoutineCancelOrDelay(_prematureSleepAtUtc, regret);
-                    _tracker.RecordSleepLambdaOutcome(_prematureSleepAtUtc, prematureOrCancelled: true, regret);
+                    _tracker.RecordSleepLambdaOutcome(_prematureSleepAtUtc, prematureOrCancelled: true, regret, recordedAtUtc: nowUtc);
                     foreach (var (k, req) in _mitigatedSystemCallersAtSleep)
                     {
                         _tracker.RecordWakelockRegret(req, k, WakelockRequestScope.SystemSleep, regret, nowUtc);
@@ -5287,7 +5304,7 @@ public sealed partial class HeuristicAutoSleepEvaluator
                         CreditApps(_appsBusyAtSleep, cared: false, nowUtc, adaptationEvents);
                         CreditSignals(_signalsActiveAtSleep, cared: false, nowUtc, adaptationEvents);
                     }
-                    _tracker.RecordSleepLambdaOutcome(_prematureSleepAtUtc, prematureOrCancelled: false);
+                    _tracker.RecordSleepLambdaOutcome(_prematureSleepAtUtc, prematureOrCancelled: false, recordedAtUtc: nowUtc);
                     foreach (var (k, req) in _mitigatedSystemCallersAtSleep)
                     {
                         _tracker.RecordWakelockSilentOverrideClean(req, k, WakelockRequestScope.SystemSleep, nowUtc);
@@ -5635,6 +5652,13 @@ public sealed partial class HeuristicAutoSleepEvaluator
         _mitigatedDisplayCallersThisAbsence.Remove(canonicalKey);
         _silentAudioHeldElapsed.Remove(canonicalKey);
     }
+
+    private List<TemporaryMitigationRecord> GetOrderedActiveMitigations() =>
+        _mitigationState.ActiveMitigations
+            .OrderByDescending(m => m.CreatedUtc)
+            .ThenByDescending(m => m.ExpiresUtc)
+            .ThenBy(m => m.MitigationId, StringComparer.OrdinalIgnoreCase)
+            .ToList();
 
     private IReadOnlyList<GhostWakeIncident> GetRecentGhostWakes(HeuristicConfig config, DateTimeOffset nowUtc)
     {

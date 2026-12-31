@@ -273,6 +273,21 @@ public sealed class SleepControlConfigStore
             parsed.AlwaysAllowedKeys = parsed.AlwaysAllowedKeys is not null
                 ? new HashSet<string>(parsed.AlwaysAllowedKeys.Where(k => !string.IsNullOrWhiteSpace(k)), StringComparer.OrdinalIgnoreCase)
                 : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var alwaysAllowedAdded = new Dictionary<string, DateTimeOffset>(StringComparer.OrdinalIgnoreCase);
+            if (parsed.AlwaysAllowedAddedUtc is not null)
+            {
+                foreach (var kv in parsed.AlwaysAllowedAddedUtc)
+                {
+                    if (!string.IsNullOrWhiteSpace(kv.Key)
+                        && parsed.AlwaysAllowedKeys.Contains(kv.Key)
+                        && kv.Value != default
+                        && kv.Value != DateTimeOffset.MinValue)
+                    {
+                        alwaysAllowedAdded[kv.Key] = kv.Value;
+                    }
+                }
+            }
+            parsed.AlwaysAllowedAddedUtc = alwaysAllowedAdded;
             var history = new Dictionary<string, WakelockVerdictHistory>(StringComparer.OrdinalIgnoreCase);
             if (parsed.WakelockHistory is not null)
             {
@@ -331,14 +346,21 @@ public sealed class SleepControlConfigStore
             }
 
             var set = new HashSet<string>(state.AlwaysAllowedKeys, StringComparer.OrdinalIgnoreCase);
+            var addedMap = state.AlwaysAllowedAddedUtc is not null
+                ? new Dictionary<string, DateTimeOffset>(state.AlwaysAllowedAddedUtc, StringComparer.OrdinalIgnoreCase)
+                : new Dictionary<string, DateTimeOffset>(StringComparer.OrdinalIgnoreCase);
             var changed = false;
-            if (!string.IsNullOrWhiteSpace(canonicalKey) && set.Remove(canonicalKey.Trim()))
+            if (!string.IsNullOrWhiteSpace(canonicalKey))
             {
-                changed = true;
+                var trimmedKey = canonicalKey.Trim();
+                if (set.Remove(trimmedKey)) changed = true;
+                if (addedMap.Remove(trimmedKey)) changed = true;
             }
-            if (!string.IsNullOrWhiteSpace(canonicalName) && set.Remove(canonicalName.Trim()))
+            if (!string.IsNullOrWhiteSpace(canonicalName))
             {
-                changed = true;
+                var trimmedName = canonicalName.Trim();
+                if (set.Remove(trimmedName)) changed = true;
+                if (addedMap.Remove(trimmedName)) changed = true;
             }
 
             if (!changed)
@@ -347,6 +369,7 @@ public sealed class SleepControlConfigStore
             }
 
             state.AlwaysAllowedKeys = set;
+            state.AlwaysAllowedAddedUtc = addedMap;
             store.SetAppSetting(HeuristicMitigationsKey, JsonSerializer.Serialize(state, JsonOptions), nowUtc);
             return true;
         }
